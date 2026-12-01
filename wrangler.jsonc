@@ -6,6 +6,13 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "cf-rss",
 	"main": "src/worker/index.ts",
+	"workers_dev": false,
+	"routes": [
+		{
+			"pattern": "reader.hestudy.org",
+			"custom_domain": true
+		}
+	],
 	"compatibility_date": "2026-11-30",
 	"compatibility_flags": [
 		"nodejs_compat",
@@ -68,7 +75,7 @@
 		"EXTERNAL_AI_BASE_URL": "",
 		"EXTERNAL_AI_MODEL": "",
 		"TARGET_LANGUAGE": "zh-CN",
-		"NEWSLETTER_DOMAIN": ""
+		"NEWSLETTER_DOMAIN": "hestudy.org"
 	}
 	// Secrets (set via `pnpm wrangler secret put <NAME>` or `.dev.vars` locally):
 	// - IMAGE_PROXY_SECRET: HMAC key for signing image proxy URLs
