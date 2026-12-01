@@ -3,22 +3,33 @@ import { useState } from "react";
 import type { AppSettings, Feed, Folder, FulltextMode } from "../../shared/types";
 import { api, type Capabilities } from "../lib/api";
 
+const labelClass = "mb-1.5 block text-xs font-medium text-stone-600 dark:text-stone-300";
+const inputClass =
+	"h-10 w-full rounded-xl border border-stone-200/90 bg-stone-50/80 px-3.5 text-sm text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20";
+const checkboxBoxClass =
+	"space-y-2.5 rounded-xl border border-stone-200/70 bg-stone-50/70 p-3.5 text-[13px] leading-snug text-stone-700 dark:border-stone-800/80 dark:bg-stone-800/50 dark:text-stone-300";
+const primaryBtnClass =
+	"flex h-9 items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-4 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-50";
+const secondaryBtnClass =
+	"flex h-9 items-center justify-center rounded-xl px-4 text-xs font-semibold text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-stone-100";
+
 function ModalShell({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
 	return (
 		<div
-			className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4 backdrop-blur-xs"
+			className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs sm:items-center sm:p-4"
 			onClick={onClose}
 		>
 			<div
-				className="safe-bottom max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-stone-200 bg-white p-5 shadow-xl sm:rounded-2xl dark:border-stone-800 dark:bg-stone-900"
+				className="safe-bottom max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-stone-200/80 bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6 dark:border-stone-800 dark:bg-stone-900"
 				onClick={(e) => e.stopPropagation()}
 			>
-				<div className="mb-4 flex items-center justify-between">
-					<h3 className="text-base font-bold text-stone-900 dark:text-stone-100">{title}</h3>
+				<div className="mb-5 flex items-center justify-between gap-3 border-b border-stone-100 pb-4 dark:border-stone-800/80">
+					<h3 className="text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">{title}</h3>
 					<button
 						type="button"
 						onClick={onClose}
-						className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800"
+						aria-label="关闭弹窗"
+						className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-400 transition hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
 					>
 						<X className="h-4 w-4" />
 					</button>
@@ -80,7 +91,7 @@ export function AddFeedModal({
 		<ModalShell title="添加 RSS / Atom / JSON Feed" onClose={onClose}>
 			<form onSubmit={handleSubmit} className="space-y-4">
 				<div>
-					<label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">Feed URL *</label>
+					<label className={labelClass}>Feed URL *</label>
 					<input
 						type="url"
 						required
@@ -88,28 +99,24 @@ export function AddFeedModal({
 						placeholder="https://blog.cloudflare.com/rss/"
 						value={feedUrl}
 						onChange={(e) => setFeedUrl(e.target.value)}
-						className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm outline-none focus:border-orange-500 focus:bg-white dark:border-stone-700 dark:bg-stone-800"
+						className={inputClass}
 					/>
 				</div>
 
-				<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+				<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
 					<div>
-						<label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">自定义名称（可选）</label>
+						<label className={labelClass}>自定义名称（可选）</label>
 						<input
 							type="text"
 							placeholder="留空自动识别"
 							value={title}
 							onChange={(e) => setTitle(e.target.value)}
-							className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm outline-none focus:border-orange-500 dark:border-stone-700 dark:bg-stone-800"
+							className={inputClass}
 						/>
 					</div>
 					<div>
-						<label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">分组</label>
-						<select
-							value={folderId}
-							onChange={(e) => setFolderId(e.target.value)}
-							className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm outline-none focus:border-orange-500 dark:border-stone-700 dark:bg-stone-800"
-						>
+						<label className={labelClass}>分组</label>
+						<select value={folderId} onChange={(e) => setFolderId(e.target.value)} className={inputClass}>
 							<option value="">未分组</option>
 							{folders.map((f) => (
 								<option key={f.id} value={f.id}>
@@ -121,11 +128,11 @@ export function AddFeedModal({
 				</div>
 
 				<div>
-					<label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">全文抓取策略</label>
+					<label className={labelClass}>全文抓取策略</label>
 					<select
 						value={fulltextMode}
 						onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
-						className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm outline-none focus:border-orange-500 dark:border-stone-700 dark:bg-stone-800"
+						className={inputClass}
 					>
 						<option value="auto">智能判断（摘要过短时自动抓取全文）</option>
 						<option value="always">总是抓取原文全文</option>
@@ -134,40 +141,32 @@ export function AddFeedModal({
 					</select>
 				</div>
 
-				<div className="flex flex-col gap-2 rounded-xl bg-stone-50 p-3 text-xs dark:bg-stone-800/60">
-					<label className="flex items-center gap-2">
+				<div className={checkboxBoxClass}>
+					<label className="flex cursor-pointer items-start gap-2.5">
 						<input
 							type="checkbox"
 							checked={aiEnabled}
 							onChange={(e) => setAiEnabled(e.target.checked)}
-							className="accent-orange-500"
+							className="mt-0.5 accent-orange-500"
 						/>
 						<span>新文章入库自动生成 AI 摘要、中文标题与推荐度评分</span>
 					</label>
-					<label className="flex items-center gap-2">
+					<label className="flex cursor-pointer items-start gap-2.5">
 						<input
 							type="checkbox"
 							checked={autoTranslate}
 							onChange={(e) => setAutoTranslate(e.target.checked)}
-							className="accent-orange-500"
+							className="mt-0.5 accent-orange-500"
 						/>
 						<span>自动翻译全文（建议仅对高价值英文精读源开启，以节省免费 AI 额度）</span>
 					</label>
 				</div>
 
-				<div className="flex justify-end gap-2 pt-2">
-					<button
-						type="button"
-						onClick={onClose}
-						className="rounded-xl px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-800"
-					>
+				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+					<button type="button" onClick={onClose} className={secondaryBtnClass}>
 						取消
 					</button>
-					<button
-						type="submit"
-						disabled={submitting}
-						className="flex items-center gap-1.5 rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
-					>
+					<button type="submit" disabled={submitting} className={primaryBtnClass}>
 						{submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
 						<span>订阅并拉取</span>
 					</button>
@@ -231,33 +230,24 @@ export function EditFeedModal({
 	return (
 		<ModalShell title={`编辑订阅源 · ${feed.type === "newsletter" ? "Newsletter" : "RSS"}`} onClose={onClose}>
 			<form onSubmit={handleSave} className="space-y-4">
-				<div className="rounded-lg bg-stone-100 px-3 py-2 text-xs break-all text-stone-500 dark:bg-stone-800 dark:text-stone-400">
+				<div className="rounded-xl border border-stone-200/70 bg-stone-50 px-3.5 py-2.5 font-mono text-xs break-all text-stone-500 dark:border-stone-800 dark:bg-stone-800/70 dark:text-stone-400">
 					{feed.feed_url}
 				</div>
 
 				{feed.last_error && (
-					<div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+					<div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs leading-relaxed text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
 						最近错误（连续 {feed.error_count} 次）：{feed.last_error}
 					</div>
 				)}
 
-				<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+				<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
 					<div>
-						<label className="mb-1 block text-xs font-semibold">名称</label>
-						<input
-							type="text"
-							value={title}
-							onChange={(e) => setTitle(e.target.value)}
-							className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm dark:border-stone-700 dark:bg-stone-800"
-						/>
+						<label className={labelClass}>名称</label>
+						<input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className={inputClass} />
 					</div>
 					<div>
-						<label className="mb-1 block text-xs font-semibold">分组</label>
-						<select
-							value={folderId}
-							onChange={(e) => setFolderId(e.target.value)}
-							className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm dark:border-stone-700 dark:bg-stone-800"
-						>
+						<label className={labelClass}>分组</label>
+						<select value={folderId} onChange={(e) => setFolderId(e.target.value)} className={inputClass}>
 							<option value="">未分组</option>
 							{folders.map((f) => (
 								<option key={f.id} value={f.id}>
@@ -270,11 +260,11 @@ export function EditFeedModal({
 
 				{feed.type === "rss" && (
 					<div>
-						<label className="mb-1 block text-xs font-semibold">全文抓取策略</label>
+						<label className={labelClass}>全文抓取策略</label>
 						<select
 							value={fulltextMode}
 							onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
-							className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm dark:border-stone-700 dark:bg-stone-800"
+							className={inputClass}
 						>
 							<option value="auto">智能判断</option>
 							<option value="always">总是抓取原文全文</option>
@@ -284,40 +274,52 @@ export function EditFeedModal({
 					</div>
 				)}
 
-				<div className="space-y-2 rounded-xl bg-stone-50 p-3 text-xs dark:bg-stone-800/60">
-					<label className="flex items-center gap-2">
-						<input type="checkbox" checked={aiEnabled} onChange={(e) => setAiEnabled(e.target.checked)} className="accent-orange-500" />
+				<div className={checkboxBoxClass}>
+					<label className="flex cursor-pointer items-center gap-2.5">
+						<input
+							type="checkbox"
+							checked={aiEnabled}
+							onChange={(e) => setAiEnabled(e.target.checked)}
+							className="accent-orange-500"
+						/>
 						<span>开启入库自动 AI 摘要</span>
 					</label>
-					<label className="flex items-center gap-2">
-						<input type="checkbox" checked={autoTranslate} onChange={(e) => setAutoTranslate(e.target.checked)} className="accent-orange-500" />
+					<label className="flex cursor-pointer items-center gap-2.5">
+						<input
+							type="checkbox"
+							checked={autoTranslate}
+							onChange={(e) => setAutoTranslate(e.target.checked)}
+							className="accent-orange-500"
+						/>
 						<span>开启入库自动全文翻译</span>
 					</label>
-					<label className="flex items-center gap-2">
-						<input type="checkbox" checked={isPaused} onChange={(e) => setIsPaused(e.target.checked)} className="accent-orange-500" />
+					<label className="flex cursor-pointer items-center gap-2.5">
+						<input
+							type="checkbox"
+							checked={isPaused}
+							onChange={(e) => setIsPaused(e.target.checked)}
+							className="accent-orange-500"
+						/>
 						<span>暂停定时抓取</span>
 					</label>
 				</div>
 
-				<div className="flex items-center justify-between pt-2">
+				<div className="flex items-center justify-between border-t border-stone-100 pt-4 dark:border-stone-800/80">
 					<button
 						type="button"
 						onClick={handleDelete}
-						className="flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+						className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
 					>
 						<Trash2 className="h-3.5 w-3.5" />
-						取消订阅
+						<span>取消订阅</span>
 					</button>
-					<div className="flex gap-2">
-						<button type="button" onClick={onClose} className="rounded-xl px-4 py-2 text-xs font-semibold text-stone-500">
+					<div className="flex items-center gap-2.5">
+						<button type="button" onClick={onClose} className={secondaryBtnClass}>
 							取消
 						</button>
-						<button
-							type="submit"
-							disabled={saving}
-							className="rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
-						>
-							保存
+						<button type="submit" disabled={saving} className={primaryBtnClass}>
+							{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+							<span>保存</span>
 						</button>
 					</div>
 				</div>
@@ -362,49 +364,49 @@ export function OpmlModal({
 
 	return (
 		<ModalShell title="OPML 导入与导出" onClose={onClose}>
-			<div className="space-y-4">
-				<div className="flex items-center justify-between rounded-xl border border-stone-200 bg-stone-50 p-3 dark:border-stone-800 dark:bg-stone-800/50">
-					<div>
-						<p className="text-xs font-semibold text-stone-800 dark:text-stone-100">导出当前订阅</p>
-						<p className="text-[11px] text-stone-500">下载标准 OPML 2.0 文件作为备份</p>
+			<div className="space-y-5">
+				<div className="flex items-center justify-between gap-4 rounded-xl border border-stone-200/80 bg-stone-50/80 p-4 dark:border-stone-800 dark:bg-stone-800/50">
+					<div className="min-w-0">
+						<p className="text-[13px] font-semibold text-stone-800 dark:text-stone-100">导出当前订阅</p>
+						<p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">下载标准 OPML 2.0 文件作为备份</p>
 					</div>
 					<a
 						href="/api/opml/export"
 						download="cf-rss-subscriptions.opml"
-						className="flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+						className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 text-xs font-semibold text-stone-700 shadow-2xs transition hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
 					>
 						<Download className="h-3.5 w-3.5" />
-						导出 OPML
+						<span>导出 OPML</span>
 					</a>
 				</div>
 
 				<div>
-					<label className="mb-1.5 flex items-center justify-between text-xs font-semibold">
-						<span>导入 OPML 文件或粘贴 XML</span>
-						<label className="flex cursor-pointer items-center gap-1 text-orange-600 hover:underline">
+					<div className="mb-1.5 flex items-center justify-between">
+						<span className="text-xs font-medium text-stone-600 dark:text-stone-300">导入 OPML 文件或粘贴 XML</span>
+						<label className="flex cursor-pointer items-center gap-1 text-xs font-medium text-orange-600 transition hover:text-orange-700 hover:underline dark:text-orange-400">
 							<Upload className="h-3.5 w-3.5" />
-							选择文件
+							<span>选择文件</span>
 							<input type="file" accept=".opml,.xml,text/xml" onChange={handleFile} className="hidden" />
 						</label>
-					</label>
+					</div>
 					<textarea
 						rows={7}
 						value={xmlText}
 						onChange={(e) => setXmlText(e.target.value)}
 						placeholder='<opml version="2.0"><body>...</body></opml>'
-						className="w-full rounded-xl border border-stone-200 bg-stone-50 p-3 font-mono text-xs outline-none focus:border-orange-500 dark:border-stone-700 dark:bg-stone-800"
+						className="w-full rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 font-mono text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20"
 					/>
 				</div>
 
-				<div className="flex justify-end gap-2">
-					<button type="button" onClick={onClose} className="rounded-xl px-4 py-2 text-xs font-semibold text-stone-500">
+				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+					<button type="button" onClick={onClose} className={secondaryBtnClass}>
 						关闭
 					</button>
 					<button
 						type="button"
 						onClick={handleImport}
 						disabled={importing || !xmlText.trim()}
-						className="flex items-center gap-1.5 rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+						className={primaryBtnClass}
 					>
 						{importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
 						<span>开始导入</span>
@@ -473,36 +475,36 @@ export function SettingsModal({
 		<ModalShell title="设置 · AI 模型与 Newsletter 邮件接入" onClose={onClose}>
 			<form onSubmit={handleSave} className="space-y-5">
 				{/* Newsletter Setup Card */}
-				<div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 dark:border-amber-500/30 dark:bg-amber-950/20">
-					<div className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
-						<Mail className="h-4 w-4" />
-						Newsletter 邮件转 RSS（Cloudflare Email Routing）
+				<div className="rounded-xl border border-amber-200/80 bg-amber-50/60 p-4 dark:border-amber-500/25 dark:bg-amber-950/20">
+					<div className="mb-2 flex items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-300">
+						<Mail className="h-4 w-4 shrink-0" />
+						<span>Newsletter 邮件转 RSS（Cloudflare Email Routing）</span>
 					</div>
-					<p className="text-[11px] leading-relaxed text-amber-900/80 dark:text-amber-200/80">
+					<p className="text-xs leading-relaxed text-amber-900/80 dark:text-amber-200/80">
 						在 Cloudflare Dashboard 开启域名的 <strong>Email Routing</strong>，将收件地址（或 Catch-all）路由到本 Worker（
 						<code>cf-rss</code>），发往该邮箱的所有 Newsletter 将自动剥离追踪像素并生成 AI 摘要。
 					</p>
-					<div className="mt-2.5 flex items-center gap-2">
+					<div className="mt-3 flex items-center gap-2">
 						<input
 							type="text"
 							value={form.newsletter_address}
 							onChange={(e) => setForm({ ...form, newsletter_address: e.target.value })}
-							className="flex-1 rounded-lg border border-amber-300/80 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-amber-500/30 dark:bg-stone-900"
+							className="h-9 flex-1 rounded-lg border border-amber-300/80 bg-white px-3 font-mono text-xs text-stone-800 outline-none transition focus:border-amber-500 focus:ring-2 focus:ring-amber-500/15 dark:border-amber-500/30 dark:bg-stone-900 dark:text-stone-100"
 						/>
 						<button
 							type="button"
 							onClick={copyAddress}
-							className="flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-stone-900 dark:text-amber-200"
+							className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-amber-300/80 bg-white px-3 text-xs font-medium text-amber-800 transition hover:bg-amber-100/80 dark:border-amber-500/30 dark:bg-stone-900 dark:text-amber-200 dark:hover:bg-amber-950/50"
 						>
 							{copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-							{copied ? "已复制" : "复制"}
+							<span>{copied ? "已复制" : "复制"}</span>
 						</button>
 					</div>
 					<button
 						type="button"
 						onClick={handleSimulateNewsletter}
 						disabled={simulating}
-						className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+						className="mt-3 flex h-8 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
 					>
 						{simulating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
 						<span>发送一封测试 Newsletter（本地联调）</span>
@@ -510,37 +512,41 @@ export function SettingsModal({
 				</div>
 
 				{/* AI Settings */}
-				<div className="space-y-3">
-					<h4 className="text-xs font-bold tracking-wider text-stone-500 uppercase">AI 摘要与翻译配置</h4>
+				<div className="space-y-4">
+					<h4 className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
+						AI 摘要与翻译配置
+					</h4>
 
-					<label className="flex items-center gap-2 text-xs">
-						<input
-							type="checkbox"
-							checked={form.ai_enabled === "true"}
-							onChange={(e) => setForm({ ...form, ai_enabled: e.target.checked ? "true" : "false" })}
-							className="accent-orange-500"
-						/>
-						<span>启用新文章自动 AI 摘要 / 标题翻译 / 推荐度评分</span>
-					</label>
+					<div className={checkboxBoxClass}>
+						<label className="flex cursor-pointer items-center gap-2.5">
+							<input
+								type="checkbox"
+								checked={form.ai_enabled === "true"}
+								onChange={(e) => setForm({ ...form, ai_enabled: e.target.checked ? "true" : "false" })}
+								className="accent-orange-500"
+							/>
+							<span>启用新文章自动 AI 摘要 / 标题翻译 / 推荐度评分</span>
+						</label>
+					</div>
 
-					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
 						<div>
-							<label className="mb-1 block text-xs font-semibold">AI 引擎</label>
+							<label className={labelClass}>AI 引擎</label>
 							<select
 								value={form.ai_provider}
 								onChange={(e) => setForm({ ...form, ai_provider: e.target.value as AppSettings["ai_provider"] })}
-								className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-800"
+								className={inputClass}
 							>
 								<option value="workers-ai">Workers AI（免费额度优先）</option>
 								<option value="openai-compatible">外部 OpenAI 兼容 / AI Gateway</option>
 							</select>
 						</div>
 						<div>
-							<label className="mb-1 block text-xs font-semibold">目标语言</label>
+							<label className={labelClass}>目标语言</label>
 							<select
 								value={form.target_language}
 								onChange={(e) => setForm({ ...form, target_language: e.target.value })}
-								className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-800"
+								className={inputClass}
 							>
 								<option value="zh-CN">简体中文 (zh-CN)</option>
 								<option value="zh-TW">繁體中文 (zh-TW)</option>
@@ -551,42 +557,42 @@ export function SettingsModal({
 
 					{form.ai_provider === "workers-ai" ? (
 						<div>
-							<label className="mb-1 block text-xs font-semibold">Workers AI 模型</label>
+							<label className={labelClass}>Workers AI 模型</label>
 							<input
 								type="text"
 								value={form.ai_model}
 								onChange={(e) => setForm({ ...form, ai_model: e.target.value })}
-								className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 font-mono text-xs dark:border-stone-700 dark:bg-stone-800"
+								className={`${inputClass} font-mono text-[13px]`}
 							/>
-							<p className="mt-1 text-[11px] text-stone-400">
+							<p className="mt-1.5 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
 								性价比首选：<code>@cf/zai-org/glm-4.7-flash</code>（$0.06/M 输入，Free 套餐可用）；进阶可选{" "}
 								<code>@cf/deepseek-ai/deepseek-v4.1-flash-1017</code>（需 Paid）或 <code>@cf/qwen/qwen3.8-27b</code>
 							</p>
 						</div>
 					) : (
-						<div className="space-y-2.5">
+						<div className="space-y-3.5">
 							<div>
-								<label className="mb-1 block text-xs font-semibold">OpenAI 兼容 Base URL（推荐填 AI Gateway 地址）</label>
+								<label className={labelClass}>OpenAI 兼容 Base URL（推荐填 AI Gateway 地址）</label>
 								<input
 									type="url"
 									placeholder="https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/deepseek"
 									value={form.external_ai_base_url}
 									onChange={(e) => setForm({ ...form, external_ai_base_url: e.target.value })}
-									className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 font-mono text-xs dark:border-stone-700 dark:bg-stone-800"
+									className={`${inputClass} font-mono text-[13px]`}
 								/>
 							</div>
 							<div>
-								<label className="mb-1 block text-xs font-semibold">模型 ID</label>
+								<label className={labelClass}>模型 ID</label>
 								<input
 									type="text"
 									placeholder="deepseek-chat / gemini-2.5-flash"
 									value={form.external_ai_model}
 									onChange={(e) => setForm({ ...form, external_ai_model: e.target.value })}
-									className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 font-mono text-xs dark:border-stone-700 dark:bg-stone-800"
+									className={`${inputClass} font-mono text-[13px]`}
 								/>
 							</div>
 							{!capabilities.hasExternalAiKey && (
-								<p className="text-[11px] text-amber-600">
+								<p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-400">
 									提示：尚未检测到 <code>EXTERNAL_AI_API_KEY</code> Secret，请通过{" "}
 									<code>pnpm wrangler secret put EXTERNAL_AI_API_KEY</code> 配置。
 								</p>
@@ -594,13 +600,13 @@ export function SettingsModal({
 						</div>
 					)}
 
-					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
 						<div>
-							<label className="mb-1 block text-xs font-semibold">每日简报最低评分</label>
+							<label className={labelClass}>每日简报最低评分</label>
 							<select
 								value={form.digest_min_score}
 								onChange={(e) => setForm({ ...form, digest_min_score: e.target.value })}
-								className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-800"
+								className={inputClass}
 							>
 								<option value="3">3★ 及以上</option>
 								<option value="4">4★ 及以上（推荐）</option>
@@ -608,11 +614,11 @@ export function SettingsModal({
 							</select>
 						</div>
 						<div>
-							<label className="mb-1 block text-xs font-semibold">新订阅默认全文模式</label>
+							<label className={labelClass}>新订阅默认全文模式</label>
 							<select
 								value={form.default_fulltext_mode}
 								onChange={(e) => setForm({ ...form, default_fulltext_mode: e.target.value as FulltextMode })}
-								className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-800"
+								className={inputClass}
 							>
 								<option value="auto">智能判断</option>
 								<option value="always">总是抓全文</option>
@@ -624,24 +630,21 @@ export function SettingsModal({
 				</div>
 
 				{/* Runtime Capabilities */}
-				<div className="flex flex-wrap gap-2 border-t border-stone-200 pt-3 text-[11px] text-stone-500 dark:border-stone-800">
+				<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-stone-50/80 px-3.5 py-2.5 text-[11px] text-stone-500 dark:bg-stone-800/50 dark:text-stone-400">
 					<span>Browser Run: {capabilities.hasBrowserBinding ? "✅ 已绑定" : "⚠️ 未绑定"}</span>
-					<span>·</span>
+					<span className="text-stone-300 dark:text-stone-700">·</span>
 					<span>图片代理签名: {capabilities.hasImageProxySecret ? "✅ 已启用" : "⚠️ 未设 Secret"}</span>
-					<span>·</span>
+					<span className="text-stone-300 dark:text-stone-700">·</span>
 					<span>AI Gateway: {capabilities.hasAiGateway ? "✅ 已配置" : "直连模式"}</span>
 				</div>
 
-				<div className="flex justify-end gap-2 pt-1">
-					<button type="button" onClick={onClose} className="rounded-xl px-4 py-2 text-xs font-semibold text-stone-500">
+				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+					<button type="button" onClick={onClose} className={secondaryBtnClass}>
 						取消
 					</button>
-					<button
-						type="submit"
-						disabled={saving}
-						className="rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
-					>
-						保存设置
+					<button type="submit" disabled={saving} className={primaryBtnClass}>
+						{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+						<span>保存设置</span>
 					</button>
 				</div>
 			</form>

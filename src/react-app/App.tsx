@@ -241,7 +241,7 @@ export function App() {
 			{mobileDrawerOpen && (
 				<div className="fixed inset-0 z-40 flex md:hidden">
 					<div className="relative z-10 h-full shadow-2xl">{sidebarNode}</div>
-					<div className="flex-1 bg-black/40" onClick={() => setMobileDrawerOpen(false)} />
+					<div className="flex-1 bg-black/45 backdrop-blur-[1px]" onClick={() => setMobileDrawerOpen(false)} />
 				</div>
 			)}
 
@@ -343,7 +343,7 @@ export function App() {
 			{/* Toast Banner */}
 			{toast && (
 				<div
-					className={`fixed right-4 bottom-20 left-4 z-50 rounded-xl px-4 py-2.5 text-center text-xs font-medium text-white shadow-lg transition sm:right-5 sm:bottom-5 sm:left-auto sm:text-left ${
+					className={`fixed right-4 bottom-20 left-4 z-50 rounded-xl px-4 py-2.5 text-center text-xs font-medium text-white shadow-lg ring-1 ring-black/10 transition sm:right-6 sm:bottom-6 sm:left-auto sm:text-left ${
 						toast.tone === "error" ? "bg-red-600" : "bg-stone-900 dark:bg-orange-600"
 					}`}
 				>

@@ -81,44 +81,46 @@ export function Sidebar({
 	const ungroupedFeeds = feeds.filter((f) => !f.folder_id);
 
 	return (
-		<aside className="flex h-full w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-100/95 md:w-64 md:bg-stone-100/70 dark:border-stone-800 dark:bg-stone-900/95 md:dark:bg-stone-900/80">
-			{/* Top Brand Bar */}
-			<div className="safe-top flex items-center justify-between border-b border-stone-200 px-3.5 py-3 dark:border-stone-800">
-				<div className="flex items-center gap-2">
-					<img src="/icon.svg" alt="cf-rss" className="h-6 w-6 rounded-md shadow-xs" />
-					<span className="text-sm font-bold tracking-tight text-stone-900 dark:text-stone-100">cf-rss</span>
-				</div>
-				<div className="flex items-center gap-1">
-					<button
-						type="button"
-						onClick={onRefreshAll}
-						disabled={isRefreshingAll}
-						title="刷新全部订阅源"
-						className="rounded-lg p-1.5 text-stone-500 transition hover:bg-stone-200/80 hover:text-stone-900 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
-					>
-						<RefreshCw className={`h-4 w-4 ${isRefreshingAll ? "animate-spin text-orange-500" : ""}`} />
-					</button>
-					<button
-						type="button"
-						onClick={onToggleDarkMode}
-						title={darkMode ? "切换浅色模式" : "切换深色模式"}
-						className="rounded-lg p-1.5 text-stone-500 transition hover:bg-stone-200/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
-					>
-						{darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-					</button>
-					<button
-						type="button"
-						onClick={onOpenAddFeed}
-						title="添加订阅源"
-						className="rounded-lg bg-orange-500 p-1.5 text-white shadow-xs transition hover:bg-orange-600"
-					>
-						<Plus className="h-4 w-4" />
-					</button>
+		<aside className="flex h-full w-72 shrink-0 flex-col border-r border-stone-200/80 bg-stone-100 md:w-60 md:bg-stone-100/80 lg:w-64 dark:border-stone-800/80 dark:bg-stone-900 md:dark:bg-stone-900/90">
+			{/* Top Brand Bar (fixed 56px datum height) */}
+			<div className="safe-top shrink-0 border-b border-stone-200/80 dark:border-stone-800/80">
+				<div className="flex h-14 items-center justify-between px-4">
+					<div className="flex items-center gap-2.5">
+						<img src="/icon.svg" alt="cf-rss" className="h-6 w-6 rounded-md shadow-xs" />
+						<span className="text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">cf-rss</span>
+					</div>
+					<div className="flex items-center gap-1">
+						<button
+							type="button"
+							onClick={onRefreshAll}
+							disabled={isRefreshingAll}
+							title="刷新全部订阅源"
+							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/80 hover:text-stone-900 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+						>
+							<RefreshCw className={`h-4 w-4 ${isRefreshingAll ? "animate-spin text-orange-500" : ""}`} />
+						</button>
+						<button
+							type="button"
+							onClick={onToggleDarkMode}
+							title={darkMode ? "切换浅色模式" : "切换深色模式"}
+							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+						>
+							{darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+						</button>
+						<button
+							type="button"
+							onClick={onOpenAddFeed}
+							title="添加订阅源"
+							className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-500 text-white shadow-xs transition hover:bg-orange-600"
+						>
+							<Plus className="h-4 w-4" />
+						</button>
+					</div>
 				</div>
 			</div>
 
 			{/* Scrollable Navigation */}
-			<nav className="flex-1 overflow-y-auto px-2 py-2.5">
+			<nav className="flex-1 overflow-y-auto px-3 py-3">
 				{/* Smart Views */}
 				<div className="space-y-0.5">
 					{smartViews.map((item) => {
@@ -129,18 +131,22 @@ export function Sidebar({
 								key={item.id}
 								type="button"
 								onClick={() => onSelect({ kind: "view", view: item.id })}
-								className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-sm transition ${
+								className={`flex h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13.5px] transition ${
 									active
 										? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
 										: "text-stone-700 hover:bg-stone-200/70 dark:text-stone-300 dark:hover:bg-stone-800/80"
 								}`}
 							>
-								<span className="flex items-center gap-2 truncate">
+								<span className="flex min-w-0 items-center gap-2.5">
 									<Icon className={`h-4 w-4 shrink-0 ${item.accent && !active ? "text-orange-500" : ""}`} />
 									<span className="truncate">{item.label}</span>
 								</span>
 								{typeof item.count === "number" && item.count > 0 && (
-									<span className="ml-2 rounded-full bg-stone-200/80 px-1.5 py-0.5 text-[11px] font-medium text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+									<span
+										className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
+											active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+										}`}
+									>
 										{item.count}
 									</span>
 								)}
@@ -149,14 +155,17 @@ export function Sidebar({
 					})}
 				</div>
 
-				{/* Divider */}
-				<div className="my-3 border-t border-stone-200/80 dark:border-stone-800" />
-
-				{/* Folders & Feeds */}
-				<div className="mb-1.5 flex items-center justify-between px-2.5">
-					<span className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase">订阅源 ({feeds.length})</span>
+				{/* Section Header */}
+				<div className="mt-5 mb-2 flex items-center justify-between border-t border-stone-200/70 px-2.5 pt-4 dark:border-stone-800/80">
+					<span className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
+						订阅源
+					</span>
+					<span className="text-[11px] font-medium tabular-nums text-stone-400 dark:text-stone-500">
+						{feeds.length}
+					</span>
 				</div>
 
+				{/* Folders & Feeds */}
 				<div className="space-y-1">
 					{folders.map((folder) => {
 						const folderFeeds = feeds.filter((f) => f.folder_id === folder.id);
@@ -166,40 +175,48 @@ export function Sidebar({
 						return (
 							<div key={folder.id}>
 								<div
-									className={`group flex items-center justify-between rounded-lg px-1.5 py-1 text-sm transition ${
+									className={`group flex h-8 items-center justify-between gap-2 rounded-lg px-2.5 text-[13.5px] transition ${
 										folderActive
 											? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
 											: "text-stone-700 hover:bg-stone-200/70 dark:text-stone-300 dark:hover:bg-stone-800/80"
 									}`}
 								>
-									<button
-										type="button"
-										onClick={() => toggleFolder(folder.id)}
-										className="rounded p-0.5 text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
-									>
-										{isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-									</button>
-									<button
-										type="button"
-										onClick={() => onSelect({ kind: "folder", folderId: folder.id, name: folder.name })}
-										className="flex flex-1 items-center gap-1.5 truncate py-0.5 text-left"
-									>
-										<FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-										<span className="truncate">{folder.name}</span>
-									</button>
+									<div className="flex min-w-0 flex-1 items-center gap-1.5">
+										<button
+											type="button"
+											onClick={() => toggleFolder(folder.id)}
+											aria-label={isCollapsed ? `展开 ${folder.name}` : `收起 ${folder.name}`}
+											className="-ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-stone-400 transition hover:text-stone-700 dark:hover:text-stone-200"
+										>
+											{isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+										</button>
+										<button
+											type="button"
+											onClick={() => onSelect({ kind: "folder", folderId: folder.id, name: folder.name })}
+											className="flex min-w-0 flex-1 items-center gap-2 text-left"
+										>
+											<FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+											<span className="truncate">{folder.name}</span>
+										</button>
+									</div>
 									{(folder.unread_count ?? 0) > 0 && (
-										<span className="mr-1 text-[11px] font-medium text-stone-500 dark:text-stone-400">
+										<span
+											className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
+												folderActive ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+											}`}
+										>
 											{folder.unread_count}
 										</span>
 									)}
 								</div>
 
 								{!isCollapsed && folderFeeds.length > 0 && (
-									<div className="mt-0.5 space-y-0.5 pl-4">
+									<div className="mt-0.5 ml-3.5 space-y-0.5 border-l border-stone-200/80 pl-2.5 dark:border-stone-800/80">
 										{folderFeeds.map((feed) => (
 											<FeedNavItem
 												key={feed.id}
 												feed={feed}
+												nested
 												active={selection.kind === "feed" && selection.feedId === feed.id}
 												onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
 												onEdit={() => onEditFeed(feed)}
@@ -212,7 +229,7 @@ export function Sidebar({
 					})}
 
 					{ungroupedFeeds.length > 0 && (
-						<div className="space-y-0.5 pt-1">
+						<div className={`space-y-0.5 ${folders.length > 0 ? "pt-1.5" : ""}`}>
 							{ungroupedFeeds.map((feed) => (
 								<FeedNavItem
 									key={feed.id}
@@ -226,12 +243,12 @@ export function Sidebar({
 					)}
 
 					{feeds.length === 0 && (
-						<div className="mx-2 mt-4 rounded-xl border border-dashed border-stone-300 p-3 text-center text-xs text-stone-500 dark:border-stone-700 dark:text-stone-400">
-							还没有订阅源
+						<div className="mt-3 rounded-xl border border-dashed border-stone-300/90 bg-white/50 p-4 text-center text-xs text-stone-500 dark:border-stone-700/80 dark:bg-stone-900/40 dark:text-stone-400">
+							<p>还没有订阅源</p>
 							<button
 								type="button"
 								onClick={onOpenAddFeed}
-								className="mt-2 block w-full rounded-lg bg-orange-500 px-2.5 py-1.5 font-medium text-white hover:bg-orange-600"
+								className="mt-3 flex h-8 w-full items-center justify-center rounded-lg bg-orange-500 px-3 text-xs font-medium text-white transition hover:bg-orange-600"
 							>
 								+ 添加第一个 RSS 源
 							</button>
@@ -241,23 +258,25 @@ export function Sidebar({
 			</nav>
 
 			{/* Bottom Utilities */}
-			<div className="safe-bottom flex items-center justify-between border-t border-stone-200 px-2.5 py-2 dark:border-stone-800">
-				<button
-					type="button"
-					onClick={onOpenOpml}
-					className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-200/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
-				>
-					<Download className="h-3.5 w-3.5" />
-					OPML
-				</button>
-				<button
-					type="button"
-					onClick={onOpenSettings}
-					className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-200/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
-				>
-					<Settings className="h-3.5 w-3.5" />
-					设置 & 邮件
-				</button>
+			<div className="safe-bottom shrink-0 border-t border-stone-200/80 dark:border-stone-800/80">
+				<div className="flex h-12 items-center justify-between gap-2 px-3">
+					<button
+						type="button"
+						onClick={onOpenOpml}
+						className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-200/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+					>
+						<Download className="h-3.5 w-3.5" />
+						<span>OPML</span>
+					</button>
+					<button
+						type="button"
+						onClick={onOpenSettings}
+						className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-200/80 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+					>
+						<Settings className="h-3.5 w-3.5" />
+						<span>设置 & 邮件</span>
+					</button>
+				</div>
 			</div>
 		</aside>
 	);
@@ -266,46 +285,61 @@ export function Sidebar({
 function FeedNavItem({
 	feed,
 	active,
+	nested = false,
 	onSelect,
 	onEdit,
 }: {
 	feed: Feed;
 	active: boolean;
+	nested?: boolean;
 	onSelect: () => void;
 	onEdit: () => void;
 }) {
 	return (
 		<div
-			className={`group flex items-center justify-between rounded-lg px-2 py-1 text-[13px] transition ${
+			className={`group flex h-8 items-center justify-between gap-2 rounded-lg text-[13px] transition ${
+				nested ? "px-2" : "px-2.5"
+			} ${
 				active
 					? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
 					: "text-stone-600 hover:bg-stone-200/70 dark:text-stone-400 dark:hover:bg-stone-800/80"
 			}`}
 		>
-			<button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-				{feed.type === "newsletter" ? (
-					<Mail className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-				) : feed.icon_url ? (
-					<img
-						src={feed.icon_url}
-						alt=""
-						className="h-3.5 w-3.5 shrink-0 rounded-xs"
-						onError={(e) => {
-							e.currentTarget.style.display = "none";
-						}}
-					/>
-				) : (
-					<Rss className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-				)}
+			<button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
+				<span className="flex h-4 w-4 shrink-0 items-center justify-center">
+					{feed.type === "newsletter" ? (
+						<Mail className="h-3.5 w-3.5 text-amber-500" />
+					) : feed.icon_url ? (
+						<img
+							src={feed.icon_url}
+							alt=""
+							className="h-3.5 w-3.5 rounded-xs"
+							onError={(e) => {
+								e.currentTarget.style.display = "none";
+							}}
+						/>
+					) : (
+						<Rss className="h-3.5 w-3.5 text-stone-400" />
+					)}
+				</span>
 				<span className={`truncate ${feed.is_paused ? "line-through opacity-60" : ""}`}>{feed.title}</span>
 				{feed.error_count > 0 && (
-					<span title={feed.last_error || "抓取异常"}>
-						<AlertCircle className="h-3 w-3 shrink-0 text-red-500" />
+					<span title={feed.last_error || "抓取异常"} className="shrink-0">
+						<AlertCircle className="h-3.5 w-3.5 text-red-500" />
 					</span>
 				)}
 			</button>
 
-			<div className="ml-1 flex items-center gap-1">
+			<div className="relative flex h-6 min-w-[24px] shrink-0 items-center justify-end gap-1">
+				{(feed.unread_count ?? 0) > 0 && (
+					<span
+						className={`text-right text-[11px] font-medium tabular-nums transition-opacity md:group-hover:opacity-0 md:group-focus-within:opacity-0 ${
+							active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+						}`}
+					>
+						{feed.unread_count}
+					</span>
+				)}
 				<button
 					type="button"
 					onClick={(e) => {
@@ -314,13 +348,10 @@ function FeedNavItem({
 					}}
 					title="订阅源设置"
 					aria-label={`编辑 ${feed.title}`}
-					className="rounded p-1 text-stone-400 opacity-75 transition hover:bg-stone-300/60 hover:text-stone-700 md:p-0.5 md:opacity-0 md:group-hover:opacity-100 dark:hover:bg-stone-700 dark:hover:text-stone-200"
+					className="flex h-6 w-6 items-center justify-center rounded-md text-stone-400 transition hover:bg-stone-300/60 hover:text-stone-700 md:pointer-events-none md:absolute md:right-0 md:opacity-0 md:group-hover:pointer-events-auto md:group-hover:opacity-100 md:focus-visible:pointer-events-auto md:focus-visible:opacity-100 dark:hover:bg-stone-700 dark:hover:text-stone-200"
 				>
-					<SlidersHorizontal className="h-3.5 w-3.5 md:h-3 md:w-3" />
+					<SlidersHorizontal className="h-3.5 w-3.5" />
 				</button>
-				{(feed.unread_count ?? 0) > 0 && (
-					<span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">{feed.unread_count}</span>
-				)}
 			</div>
 		</div>
 	);

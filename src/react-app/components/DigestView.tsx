@@ -39,34 +39,39 @@ export function DigestView({
 	const current = digests.find((d) => d.digest_date === selectedDate) || digests[0] || null;
 
 	return (
-		<div className="flex flex-1 flex-col overflow-hidden bg-stone-50/40 dark:bg-stone-950">
-			<header className="safe-top flex items-center justify-between border-b border-stone-200 bg-white px-4 py-3 dark:border-stone-800 dark:bg-stone-950">
-				<div className="flex items-center gap-2">
+		<div className="flex flex-1 flex-col overflow-hidden bg-white dark:bg-stone-950">
+			{/* Top Header Bar (fixed 56px datum height) */}
+			<header className="safe-top shrink-0 border-b border-stone-200/80 bg-white/90 backdrop-blur-sm dark:border-stone-800/80 dark:bg-stone-950/90">
+				<div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-5">
+					<div className="flex min-w-0 items-center gap-2.5">
+						<button
+							type="button"
+							onClick={onOpenMobileMenu}
+							aria-label="打开导航菜单"
+							className="-ml-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 md:hidden dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+						>
+							<Menu className="h-5 w-5" />
+						</button>
+						<Newspaper className="h-4.5 w-4.5 shrink-0 text-orange-500" />
+						<h2 className="truncate text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">
+							AI 每日简报
+						</h2>
+					</div>
 					<button
 						type="button"
-						onClick={onOpenMobileMenu}
-						aria-label="打开导航菜单"
-						className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-stone-800"
+						onClick={onGenerate}
+						disabled={isGenerating}
+						className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-50"
 					>
-						<Menu className="h-5 w-5" />
+						{isGenerating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+						<span>生成今日简报</span>
 					</button>
-					<Newspaper className="h-5 w-5 text-orange-500" />
-					<h2 className="text-sm font-bold text-stone-900 dark:text-stone-100">AI 每日简报</h2>
 				</div>
-				<button
-					type="button"
-					onClick={onGenerate}
-					disabled={isGenerating}
-					className="flex items-center gap-1.5 rounded-lg bg-orange-500 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-50"
-				>
-					{isGenerating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-					<span>生成今日简报</span>
-				</button>
 			</header>
 
 			{/* Mobile Horizontal Date Switcher */}
 			{digests.length > 0 && (
-				<div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-b border-stone-200 bg-white/80 px-3 py-2 sm:hidden dark:border-stone-800 dark:bg-stone-950">
+				<div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-b border-stone-200/70 bg-stone-50/80 px-3 py-2.5 sm:hidden dark:border-stone-800/80 dark:bg-stone-900/30">
 					{digests.map((d) => {
 						const active = current?.digest_date === d.digest_date;
 						return (
@@ -74,10 +79,10 @@ export function DigestView({
 								key={d.id}
 								type="button"
 								onClick={() => setSelectedDate(d.digest_date)}
-								className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
+								className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium tabular-nums transition ${
 									active
-										? "bg-orange-500 text-white"
-										: "bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300"
+										? "bg-orange-500 text-white shadow-2xs"
+										: "border border-stone-200/80 bg-white text-stone-600 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-300"
 								}`}
 							>
 								{d.digest_date} ({d.article_count})
@@ -89,38 +94,63 @@ export function DigestView({
 
 			<div className="flex flex-1 overflow-hidden">
 				{/* Date List */}
-				<div className="hidden w-56 shrink-0 overflow-y-auto border-r border-stone-200 bg-white p-2.5 sm:block dark:border-stone-800 dark:bg-stone-950">
+				<div className="hidden w-60 shrink-0 overflow-y-auto border-r border-stone-200/80 bg-stone-50/90 p-2.5 sm:block dark:border-stone-800/80 dark:bg-stone-900/30">
 					{isLoading ? (
-						<p className="p-3 text-xs text-stone-400">加载中…</p>
-					) : digests.length === 0 ? (
-						<p className="p-3 text-xs text-stone-400">还没有生成过简报，点击右上角立即生成。</p>
-					) : (
-						<div className="space-y-1">
-							{digests.map((d) => (
-								<button
-									key={d.id}
-									type="button"
-									onClick={() => setSelectedDate(d.digest_date)}
-									className={`block w-full rounded-lg px-3 py-2 text-left transition ${
-										current?.digest_date === d.digest_date
-											? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
-											: "text-stone-700 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-900"
-									}`}
+						<div className="space-y-2">
+							{Array.from({ length: 4 }).map((_, i) => (
+								<div
+									key={i}
+									className="animate-pulse space-y-2 rounded-xl border border-stone-200/60 bg-white/80 p-3 dark:border-stone-800/60 dark:bg-stone-900/40"
 								>
-									<div className="text-xs font-semibold">{d.digest_date}</div>
-									<div className="mt-0.5 text-[11px] text-stone-500">精选 {d.article_count} 篇</div>
-								</button>
+									<div className="h-3.5 w-2/3 rounded bg-stone-200/90 dark:bg-stone-800" />
+									<div className="h-3 w-1/2 rounded bg-stone-100 dark:bg-stone-800/60" />
+								</div>
 							))}
+						</div>
+					) : digests.length === 0 ? (
+						<p className="px-3 py-4 text-xs leading-relaxed text-stone-400">
+							还没有生成过简报，点击右上角立即生成。
+						</p>
+					) : (
+						<div className="space-y-2">
+							{digests.map((d) => {
+								const active = current?.digest_date === d.digest_date;
+								return (
+									<button
+										key={d.id}
+										type="button"
+										onClick={() => setSelectedDate(d.digest_date)}
+										className={`block w-full rounded-xl border px-3.5 py-3 text-left transition-all ${
+											active
+												? "border-orange-200/90 bg-orange-50/90 shadow-2xs dark:border-orange-500/35 dark:bg-orange-950/35"
+												: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
+										}`}
+									>
+										<div
+											className={`text-[13px] font-semibold tabular-nums ${
+												active ? "text-orange-700 dark:text-orange-300" : "text-stone-800 dark:text-stone-200"
+											}`}
+										>
+											{d.digest_date}
+										</div>
+										<div className="mt-1 text-[11px] text-stone-500 tabular-nums dark:text-stone-400">
+											精选 {d.article_count} 篇
+										</div>
+									</button>
+								);
+							})}
 						</div>
 					)}
 				</div>
 
-				{/* Digest Content */}
-				<div className="flex-1 overflow-y-auto px-6 py-8">
+				{/* Digest Content (matching 680px editorial measure) */}
+				<div className="flex-1 overflow-y-auto bg-white px-5 py-7 sm:px-10 sm:py-10 dark:bg-stone-950">
 					{current ? (
-						<div className="mx-auto max-w-3xl">
-							<div className="mb-4 text-xs text-stone-400">
-								生成时间：{new Date(current.created_at * 1000).toLocaleString("zh-CN")} · 收录 {current.article_count} 篇文章
+						<div className="mx-auto w-full max-w-[680px] pb-20">
+							<div className="mb-6 flex flex-wrap items-center gap-2 border-b border-stone-100 pb-4 text-xs text-stone-400 tabular-nums dark:border-stone-800/80 dark:text-stone-500">
+								<span>生成时间：{new Date(current.created_at * 1000).toLocaleString("zh-CN")}</span>
+								<span>·</span>
+								<span>收录 {current.article_count} 篇文章</span>
 							</div>
 							<div
 								className="article-prose"
@@ -128,10 +158,12 @@ export function DigestView({
 							/>
 						</div>
 					) : (
-						<div className="flex h-full flex-col items-center justify-center text-center text-stone-400">
-							<Sparkles className="mb-3 h-10 w-10 opacity-30" />
-							<p className="text-sm font-medium text-stone-500">每天早上自动汇总过去 24 小时的高分精选</p>
-							<p className="mt-1 text-xs">你也可以点击右上角「立即生成今日简报」随时体验</p>
+						<div className="flex h-full flex-col items-center justify-center px-6 text-center text-stone-400">
+							<Sparkles className="mb-3.5 h-10 w-10 opacity-30" />
+							<p className="text-sm font-medium text-stone-500 dark:text-stone-400">
+								每天早上自动汇总过去 24 小时的高分精选
+							</p>
+							<p className="mt-1.5 text-xs leading-relaxed">你也可以点击右上角「生成今日简报」随时体验</p>
 						</div>
 					)}
 				</div>
