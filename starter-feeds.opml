@@ -2,7 +2,7 @@
 <opml version="2.0">
   <head>
     <title>cf-rss Curated Starter Feeds</title>
-    <dateCreated>Tue, 01 Dec 2026 13:26:00 GMT</dateCreated>
+    <dateCreated>Tue, 01 Dec 2026 14:22:00 GMT</dateCreated>
   </head>
   <body>
     <outline text="AI 与前沿" title="AI 与前沿">
@@ -90,6 +90,57 @@
       <outline type="rss" text="Farnam Street" title="Farnam Street" xmlUrl="https://fs.blog/feed/" htmlUrl="https://fs.blog/" />
       <outline type="rss" text="First Round Review" title="First Round Review" xmlUrl="https://review.firstround.com/articles/rss/" htmlUrl="https://review.firstround.com/" />
       <outline type="rss" text="Y Combinator Blog" title="Y Combinator Blog" xmlUrl="https://www.ycombinator.com/blog/rss/" htmlUrl="https://www.ycombinator.com/blog" />
+    </outline>
+
+    <outline text="时讯与快讯" title="时讯与快讯">
+      <outline type="rss" text="Techmeme" title="Techmeme" xmlUrl="https://www.techmeme.com/feed.xml" htmlUrl="https://www.techmeme.com/" />
+      <outline type="rss" text="Bloomberg Technology" title="Bloomberg Technology" xmlUrl="https://feeds.bloomberg.com/technology/news.rss" htmlUrl="https://www.bloomberg.com/technology" />
+      <outline type="rss" text="Bloomberg Markets" title="Bloomberg Markets" xmlUrl="https://feeds.bloomberg.com/markets/news.rss" htmlUrl="https://www.bloomberg.com/markets" />
+      <outline type="rss" text="TechCrunch" title="TechCrunch" xmlUrl="https://techcrunch.com/feed/" htmlUrl="https://techcrunch.com/" />
+      <outline type="rss" text="The Verge" title="The Verge" xmlUrl="https://www.theverge.com/rss/index.xml" htmlUrl="https://www.theverge.com/" />
+      <outline type="rss" text="Ars Technica" title="Ars Technica" xmlUrl="https://feeds.arstechnica.com/arstechnica/index" htmlUrl="https://arstechnica.com/" />
+      <outline type="rss" text="BBC World News" title="BBC World News" xmlUrl="https://feeds.bbci.co.uk/news/world/rss.xml" htmlUrl="https://www.bbc.com/news/world" />
+      <outline type="rss" text="BBC 中文" title="BBC 中文" xmlUrl="https://feeds.bbci.co.uk/zhongwen/simp/rss.xml" htmlUrl="https://www.bbc.com/zhongwen/simp" />
+      <outline type="rss" text="纽约时报中文网" title="纽约时报中文网" xmlUrl="https://cn.nytimes.com/rss/" htmlUrl="https://cn.nytimes.com/" />
+      <outline type="rss" text="Solidot 奇客资讯" title="Solidot 奇客资讯" xmlUrl="https://www.solidot.org/index.rss" htmlUrl="https://www.solidot.org/" />
+      <outline type="rss" text="IT之家" title="IT之家" xmlUrl="https://www.ithome.com/rss/" htmlUrl="https://www.ithome.com/" />
+      <outline type="rss" text="量子位" title="量子位" xmlUrl="https://www.qbitai.com/feed" htmlUrl="https://www.qbitai.com/" />
+      <outline type="rss" text="爱范儿" title="爱范儿" xmlUrl="https://www.ifanr.com/feed" htmlUrl="https://www.ifanr.com/" />
+      <outline type="rss" text="InfoQ 中文" title="InfoQ 中文" xmlUrl="https://www.infoq.cn/feed" htmlUrl="https://www.infoq.cn/" />
+      <outline type="rss" text="Google News 中文科技" title="Google News 中文科技" xmlUrl="https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=zh-CN&amp;gl=CN&amp;ceid=CN:zh-Hans" htmlUrl="https://news.google.com/" />
+      <outline type="rss" text="Google News 中文财经" title="Google News 中文财经" xmlUrl="https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=zh-CN&amp;gl=CN&amp;ceid=CN:zh-Hans" htmlUrl="https://news.google.com/" />
+    </outline>
+
+    <outline text="论坛即时热点" title="论坛即时热点">
+      <outline type="rss" text="V2EX 热议" title="V2EX 热议" xmlUrl="https://www.v2ex.com/feed/tab/hot.xml" htmlUrl="https://www.v2ex.com/?tab=hot" />
+      <outline type="rss" text="V2EX 技术" title="V2EX 技术" xmlUrl="https://www.v2ex.com/feed/tab/tech.xml" htmlUrl="https://www.v2ex.com/?tab=tech" />
+      <outline type="rss" text="V2EX 分享创造" title="V2EX 分享创造" xmlUrl="https://www.v2ex.com/feed/create.xml" htmlUrl="https://www.v2ex.com/go/create" />
+      <outline type="rss" text="NodeSeek" title="NodeSeek" xmlUrl="https://rss.nodeseek.com/" htmlUrl="https://www.nodeseek.com/" />
+      <outline type="rss" text="Ruby China" title="Ruby China" xmlUrl="https://ruby-china.org/topics/feed" htmlUrl="https://ruby-china.org/" />
+      <outline type="rss" text="Hacker News 首页热榜 (50+ pts)" title="Hacker News 首页热榜 (50+ pts)" xmlUrl="https://hnrss.org/frontpage?points=50" htmlUrl="https://news.ycombinator.com/" />
+      <outline type="rss" text="Show HN" title="Show HN" xmlUrl="https://hnrss.org/show" htmlUrl="https://news.ycombinator.com/show" />
+      <outline type="rss" text="Slashdot" title="Slashdot" xmlUrl="https://rss.slashdot.org/Slashdot/slashdotMain" htmlUrl="https://slashdot.org/" />
+      <outline type="rss" text="Lemmy Technology (Hot)" title="Lemmy Technology (Hot)" xmlUrl="https://lemmy.world/feeds/c/technology.xml?sort=Hot" htmlUrl="https://lemmy.world/c/technology" />
+      <outline type="rss" text="Dev.to" title="Dev.to" xmlUrl="https://dev.to/feed" htmlUrl="https://dev.to/" />
+      <outline type="rss" text="OpenAI 开发者社区周热榜" title="OpenAI 开发者社区周热榜" xmlUrl="https://community.openai.com/top.rss?period=weekly" htmlUrl="https://community.openai.com/" />
+      <outline type="rss" text="Hugging Face 社区周热榜" title="Hugging Face 社区周热榜" xmlUrl="https://discuss.huggingface.co/top.rss?period=weekly" htmlUrl="https://discuss.huggingface.co/" />
+      <outline type="rss" text="Cursor 社区周热榜" title="Cursor 社区周热榜" xmlUrl="https://forum.cursor.com/top.rss?period=weekly" htmlUrl="https://forum.cursor.com/" />
+      <outline type="rss" text="GitHub Trending Daily" title="GitHub Trending Daily" xmlUrl="https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml" htmlUrl="https://github.com/trending" />
+    </outline>
+
+    <outline text="社交与类推特动态" title="社交与类推特动态">
+      <outline type="rss" text="Reuters 路透社 (Bluesky)" title="Reuters 路透社 (Bluesky)" xmlUrl="https://bsky.app/profile/reuters.com/rss" htmlUrl="https://bsky.app/profile/reuters.com" />
+      <outline type="rss" text="AP News 美联社 (Bluesky)" title="AP News 美联社 (Bluesky)" xmlUrl="https://bsky.app/profile/apnews.com/rss" htmlUrl="https://bsky.app/profile/apnews.com" />
+      <outline type="rss" text="Bloomberg 彭博社 (Bluesky)" title="Bloomberg 彭博社 (Bluesky)" xmlUrl="https://bsky.app/profile/bloomberg.com/rss" htmlUrl="https://bsky.app/profile/bloomberg.com" />
+      <outline type="rss" text="Financial Times 金融时报 (Bluesky)" title="Financial Times 金融时报 (Bluesky)" xmlUrl="https://bsky.app/profile/financialtimes.com/rss" htmlUrl="https://bsky.app/profile/financialtimes.com" />
+      <outline type="rss" text="The Economist 经济学人 (Bluesky)" title="The Economist 经济学人 (Bluesky)" xmlUrl="https://bsky.app/profile/economist.com/rss" htmlUrl="https://bsky.app/profile/economist.com" />
+      <outline type="rss" text="Techmeme (Bluesky)" title="Techmeme (Bluesky)" xmlUrl="https://bsky.app/profile/techmeme.com/rss" htmlUrl="https://bsky.app/profile/techmeme.com" />
+      <outline type="rss" text="Simon Willison (Bluesky)" title="Simon Willison (Bluesky)" xmlUrl="https://bsky.app/profile/simonwillison.net/rss" htmlUrl="https://bsky.app/profile/simonwillison.net" />
+      <outline type="rss" text="Ethan Mollick (Bluesky)" title="Ethan Mollick (Bluesky)" xmlUrl="https://bsky.app/profile/emollick.bsky.social/rss" htmlUrl="https://bsky.app/profile/emollick.bsky.social" />
+      <outline type="rss" text="Nathan Lambert (Bluesky)" title="Nathan Lambert (Bluesky)" xmlUrl="https://bsky.app/profile/natolambert.bsky.social/rss" htmlUrl="https://bsky.app/profile/natolambert.bsky.social" />
+      <outline type="rss" text="Dan Abramov (Bluesky)" title="Dan Abramov (Bluesky)" xmlUrl="https://bsky.app/profile/danabra.mov/rss" htmlUrl="https://bsky.app/profile/danabra.mov" />
+      <outline type="rss" text="Casey Newton (Bluesky)" title="Casey Newton (Bluesky)" xmlUrl="https://bsky.app/profile/caseynewton.bsky.social/rss" htmlUrl="https://bsky.app/profile/caseynewton.bsky.social" />
+      <outline type="rss" text="Cloudflare (Bluesky)" title="Cloudflare (Bluesky)" xmlUrl="https://bsky.app/profile/cloudflare.social/rss" htmlUrl="https://bsky.app/profile/cloudflare.social" />
     </outline>
   </body>
 </opml>
