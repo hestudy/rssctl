@@ -280,15 +280,26 @@ export function App() {
 
 					{/* Article Reader */}
 					<div className={`${selectedArticleId ? "flex" : "hidden md:flex"} min-w-0 flex-1 overflow-hidden`}>
-						<ArticleReader
-							article={articleDetailQuery.data?.article ?? null}
-							isLoading={articleDetailQuery.isLoading && Boolean(selectedArticleId)}
-							onBack={() => setSelectedArticleId(null)}
-							onToggleRead={handleToggleRead}
-							onToggleStar={handleToggleStar}
-							onArticleUpdated={invalidateAll}
-							onNotify={notify}
-						/>
+						{(() => {
+							const currentIndex = articles.findIndex((a) => a.id === selectedArticleId);
+							const hasPrev = currentIndex > 0;
+							const hasNext = currentIndex >= 0 && currentIndex < articles.length - 1;
+							return (
+								<ArticleReader
+									article={articleDetailQuery.data?.article ?? null}
+									isLoading={articleDetailQuery.isLoading && Boolean(selectedArticleId)}
+									onBack={() => setSelectedArticleId(null)}
+									hasPrev={hasPrev}
+									hasNext={hasNext}
+									onPrev={() => hasPrev && handleSelectArticle(articles[currentIndex - 1])}
+									onNext={() => hasNext && handleSelectArticle(articles[currentIndex + 1])}
+									onToggleRead={handleToggleRead}
+									onToggleStar={handleToggleStar}
+									onArticleUpdated={invalidateAll}
+									onNotify={notify}
+								/>
+							);
+						})()}
 					</div>
 				</div>
 			)}
@@ -332,7 +343,7 @@ export function App() {
 			{/* Toast Banner */}
 			{toast && (
 				<div
-					className={`fixed right-5 bottom-5 z-50 rounded-xl px-4 py-2.5 text-xs font-medium text-white shadow-lg transition ${
+					className={`fixed right-4 bottom-20 left-4 z-50 rounded-xl px-4 py-2.5 text-center text-xs font-medium text-white shadow-lg transition sm:right-5 sm:bottom-5 sm:left-auto sm:text-left ${
 						toast.tone === "error" ? "bg-red-600" : "bg-stone-900 dark:bg-orange-600"
 					}`}
 				>

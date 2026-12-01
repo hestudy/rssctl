@@ -40,17 +40,18 @@ export function DigestView({
 
 	return (
 		<div className="flex flex-1 flex-col overflow-hidden bg-stone-50/40 dark:bg-stone-950">
-			<header className="flex items-center justify-between border-b border-stone-200 bg-white px-4 py-3 dark:border-stone-800 dark:bg-stone-950">
+			<header className="safe-top flex items-center justify-between border-b border-stone-200 bg-white px-4 py-3 dark:border-stone-800 dark:bg-stone-950">
 				<div className="flex items-center gap-2">
 					<button
 						type="button"
 						onClick={onOpenMobileMenu}
-						className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-stone-800"
+						aria-label="打开导航菜单"
+						className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-stone-800"
 					>
 						<Menu className="h-5 w-5" />
 					</button>
 					<Newspaper className="h-5 w-5 text-orange-500" />
-					<h2 className="text-sm font-bold text-stone-900 dark:text-stone-100">AI 每日简报 (Daily Digest)</h2>
+					<h2 className="text-sm font-bold text-stone-900 dark:text-stone-100">AI 每日简报</h2>
 				</div>
 				<button
 					type="button"
@@ -59,9 +60,32 @@ export function DigestView({
 					className="flex items-center gap-1.5 rounded-lg bg-orange-500 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-50"
 				>
 					{isGenerating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-					<span>立即生成今日简报</span>
+					<span>生成今日简报</span>
 				</button>
 			</header>
+
+			{/* Mobile Horizontal Date Switcher */}
+			{digests.length > 0 && (
+				<div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-b border-stone-200 bg-white/80 px-3 py-2 sm:hidden dark:border-stone-800 dark:bg-stone-950">
+					{digests.map((d) => {
+						const active = current?.digest_date === d.digest_date;
+						return (
+							<button
+								key={d.id}
+								type="button"
+								onClick={() => setSelectedDate(d.digest_date)}
+								className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
+									active
+										? "bg-orange-500 text-white"
+										: "bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300"
+								}`}
+							>
+								{d.digest_date} ({d.article_count})
+							</button>
+						);
+					})}
+				</div>
+			)}
 
 			<div className="flex flex-1 overflow-hidden">
 				{/* Date List */}

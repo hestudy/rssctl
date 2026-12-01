@@ -81,9 +81,9 @@ export function Sidebar({
 	const ungroupedFeeds = feeds.filter((f) => !f.folder_id);
 
 	return (
-		<aside className="flex h-full w-64 shrink-0 flex-col border-r border-stone-200 bg-stone-100/70 dark:border-stone-800 dark:bg-stone-900/80">
+		<aside className="flex h-full w-72 shrink-0 flex-col border-r border-stone-200 bg-stone-100/95 md:w-64 md:bg-stone-100/70 dark:border-stone-800 dark:bg-stone-900/95 md:dark:bg-stone-900/80">
 			{/* Top Brand Bar */}
-			<div className="flex items-center justify-between border-b border-stone-200 px-3.5 py-3 dark:border-stone-800">
+			<div className="safe-top flex items-center justify-between border-b border-stone-200 px-3.5 py-3 dark:border-stone-800">
 				<div className="flex items-center gap-2">
 					<img src="/icon.svg" alt="cf-rss" className="h-6 w-6 rounded-md shadow-xs" />
 					<span className="text-sm font-bold tracking-tight text-stone-900 dark:text-stone-100">cf-rss</span>
@@ -241,7 +241,7 @@ export function Sidebar({
 			</nav>
 
 			{/* Bottom Utilities */}
-			<div className="flex items-center justify-between border-t border-stone-200 px-2.5 py-2 dark:border-stone-800">
+			<div className="safe-bottom flex items-center justify-between border-t border-stone-200 px-2.5 py-2 dark:border-stone-800">
 				<button
 					type="button"
 					onClick={onOpenOpml}
@@ -313,9 +313,10 @@ function FeedNavItem({
 						onEdit();
 					}}
 					title="订阅源设置"
-					className="hidden rounded p-0.5 text-stone-400 hover:bg-stone-300/60 hover:text-stone-700 group-hover:block dark:hover:bg-stone-700 dark:hover:text-stone-200"
+					aria-label={`编辑 ${feed.title}`}
+					className="rounded p-1 text-stone-400 opacity-75 transition hover:bg-stone-300/60 hover:text-stone-700 md:p-0.5 md:opacity-0 md:group-hover:opacity-100 dark:hover:bg-stone-700 dark:hover:text-stone-200"
 				>
-					<SlidersHorizontal className="h-3 w-3" />
+					<SlidersHorizontal className="h-3.5 w-3.5 md:h-3 md:w-3" />
 				</button>
 				{(feed.unread_count ?? 0) > 0 && (
 					<span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">{feed.unread_count}</span>

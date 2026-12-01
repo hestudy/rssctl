@@ -1,6 +1,8 @@
 import {
 	ArrowLeft,
 	BookOpen,
+	ChevronLeft,
+	ChevronRight,
 	Circle,
 	CircleCheck,
 	ExternalLink,
@@ -20,6 +22,10 @@ interface ArticleReaderProps {
 	article: ArticleDetail | null;
 	isLoading: boolean;
 	onBack?: () => void;
+	hasPrev?: boolean;
+	hasNext?: boolean;
+	onPrev?: () => void;
+	onNext?: () => void;
 	onToggleRead: (article: ArticleDetail) => void;
 	onToggleStar: (article: ArticleDetail) => void;
 	onArticleUpdated: () => void;
@@ -30,6 +36,10 @@ export function ArticleReader({
 	article,
 	isLoading,
 	onBack,
+	hasPrev,
+	hasNext,
+	onPrev,
+	onNext,
 	onToggleRead,
 	onToggleStar,
 	onArticleUpdated,
@@ -157,18 +167,59 @@ export function ArticleReader({
 
 	return (
 		<main className="flex h-full flex-1 flex-col overflow-hidden bg-stone-50/40 dark:bg-stone-950">
-			{/* Sticky Action Bar */}
-			<header className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-white/90 px-4 py-2 backdrop-blur-sm dark:border-stone-800 dark:bg-stone-950/90">
-				<div className="flex items-center gap-1">
+			{/* Mobile Compact Top Bar (single row, never wraps) */}
+			<header className="safe-top flex items-center justify-between gap-2 border-b border-stone-200 bg-white/95 px-2.5 py-2 backdrop-blur-sm md:hidden dark:border-stone-800 dark:bg-stone-950/95">
+				<div className="flex min-w-0 items-center gap-1.5">
 					{onBack && (
 						<button
 							type="button"
 							onClick={onBack}
-							className="mr-1 rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-stone-800"
+							aria-label="返回文章列表"
+							className="rounded-lg p-2 text-stone-600 active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 						>
-							<ArrowLeft className="h-4 w-4" />
+							<ArrowLeft className="h-5 w-5" />
 						</button>
 					)}
+					<span className="truncate text-xs font-semibold text-stone-700 dark:text-stone-300">
+						{article.feed_title}
+					</span>
+				</div>
+				<div className="flex shrink-0 items-center gap-0.5">
+					<button
+						type="button"
+						onClick={onPrev}
+						disabled={!hasPrev}
+						aria-label="上一篇"
+						className="rounded-lg p-2 text-stone-600 disabled:opacity-30 dark:text-stone-300"
+					>
+						<ChevronLeft className="h-5 w-5" />
+					</button>
+					<button
+						type="button"
+						onClick={onNext}
+						disabled={!hasNext}
+						aria-label="下一篇"
+						className="rounded-lg p-2 text-stone-600 disabled:opacity-30 dark:text-stone-300"
+					>
+						<ChevronRight className="h-5 w-5" />
+					</button>
+					{article.url && (
+						<a
+							href={article.url}
+							target="_blank"
+							rel="noopener noreferrer"
+							aria-label="打开原文"
+							className="rounded-lg p-2 text-stone-600 dark:text-stone-300"
+						>
+							<ExternalLink className="h-4 w-4" />
+						</a>
+					)}
+				</div>
+			</header>
+
+			{/* Desktop Full Action Bar */}
+			<header className="hidden flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-white/90 px-4 py-2 backdrop-blur-sm md:flex dark:border-stone-800 dark:bg-stone-950/90">
+				<div className="flex items-center gap-1">
 					<button
 						type="button"
 						onClick={() => onToggleRead(article)}
@@ -176,7 +227,7 @@ export function ArticleReader({
 						className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-800"
 					>
 						{article.is_read ? <CircleCheck className="h-4 w-4 text-emerald-500" /> : <Circle className="h-4 w-4" />}
-						<span className="hidden sm:inline">{article.is_read ? "已读" : "未读"}</span>
+						<span>{article.is_read ? "已读" : "未读"}</span>
 					</button>
 					<button
 						type="button"
@@ -185,7 +236,7 @@ export function ArticleReader({
 						className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-800"
 					>
 						<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
-						<span className="hidden sm:inline">收藏</span>
+						<span>收藏</span>
 					</button>
 				</div>
 
@@ -207,7 +258,7 @@ export function ArticleReader({
 								onClick={() => handleFulltext(true)}
 								disabled={isFetchingFulltext}
 								title="使用 Cloudflare Browser Run 渲染抓取（适合 SPA / 动态网页）"
-								className="hidden items-center gap-1 rounded-lg border border-stone-200 bg-white px-2 py-1.5 text-xs font-medium text-stone-600 transition hover:border-orange-300 hover:text-orange-600 disabled:opacity-50 sm:flex dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300"
+								className="flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2 py-1.5 text-xs font-medium text-stone-600 transition hover:border-orange-300 hover:text-orange-600 disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300"
 							>
 								<Globe className="h-3.5 w-3.5" />
 								<span>Browser</span>
@@ -256,7 +307,7 @@ export function ArticleReader({
 			</header>
 
 			{/* Scrollable Editorial Article Content */}
-			<div className="flex-1 overflow-y-auto px-5 py-7 sm:px-10">
+			<div className="flex-1 overflow-y-auto px-4 py-5 sm:px-10 sm:py-7">
 				<article className="mx-auto max-w-3xl pb-20">
 					{/* Title & Meta */}
 					<div className="mb-6">
@@ -382,6 +433,55 @@ export function ArticleReader({
 					)}
 				</article>
 			</div>
+
+			{/* Mobile Thumb-Friendly Bottom Action Bar */}
+			<footer className="safe-bottom grid grid-cols-5 border-t border-stone-200 bg-white/95 px-1 pt-1.5 pb-1 backdrop-blur-sm md:hidden dark:border-stone-800 dark:bg-stone-950/95">
+				<button
+					type="button"
+					onClick={() => onToggleRead(article)}
+					className="flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+				>
+					{article.is_read ? <CircleCheck className="h-4 w-4 text-emerald-500" /> : <Circle className="h-4 w-4" />}
+					<span>{article.is_read ? "已读" : "未读"}</span>
+				</button>
+				<button
+					type="button"
+					onClick={() => onToggleStar(article)}
+					className="flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+				>
+					<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
+					<span>收藏</span>
+				</button>
+				<button
+					type="button"
+					onClick={() => handleFulltext(false)}
+					disabled={!article.url || isFetchingFulltext}
+					className="flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 active:bg-stone-100 disabled:opacity-40 dark:text-stone-300 dark:active:bg-stone-800"
+				>
+					{isFetchingFulltext ? <Loader2 className="h-4 w-4 animate-spin text-orange-500" /> : <FileText className="h-4 w-4" />}
+					<span>抓全文</span>
+				</button>
+				<button
+					type="button"
+					onClick={handleSummarize}
+					disabled={isSummarizing}
+					className="flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium text-orange-600 active:bg-orange-50 disabled:opacity-40 dark:text-orange-400 dark:active:bg-stone-800"
+				>
+					{isSummarizing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+					<span>AI 摘要</span>
+				</button>
+				<button
+					type="button"
+					onClick={() => handleTranslate(false)}
+					disabled={isTranslating}
+					className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium active:bg-sky-50 disabled:opacity-40 dark:active:bg-stone-800 ${
+						mode === "bilingual" ? "text-sky-600 dark:text-sky-400" : "text-stone-600 dark:text-stone-300"
+					}`}
+				>
+					{isTranslating ? <Loader2 className="h-4 w-4 animate-spin text-sky-500" /> : <Languages className="h-4 w-4" />}
+					<span>{mode === "bilingual" ? "原文" : "翻译"}</span>
+				</button>
+			</footer>
 		</main>
 	);
 }

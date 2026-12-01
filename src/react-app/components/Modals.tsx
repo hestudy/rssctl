@@ -6,11 +6,11 @@ import { api, type Capabilities } from "../lib/api";
 function ModalShell({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
 	return (
 		<div
-			className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+			className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4 backdrop-blur-xs"
 			onClick={onClose}
 		>
 			<div
-				className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 shadow-xl dark:border-stone-800 dark:bg-stone-900"
+				className="safe-bottom max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-stone-200 bg-white p-5 shadow-xl sm:rounded-2xl dark:border-stone-800 dark:bg-stone-900"
 				onClick={(e) => e.stopPropagation()}
 			>
 				<div className="mb-4 flex items-center justify-between">
@@ -92,7 +92,7 @@ export function AddFeedModal({
 					/>
 				</div>
 
-				<div className="grid grid-cols-2 gap-3">
+				<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
 					<div>
 						<label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">自定义名称（可选）</label>
 						<input
@@ -241,7 +241,7 @@ export function EditFeedModal({
 					</div>
 				)}
 
-				<div className="grid grid-cols-2 gap-3">
+				<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
 					<div>
 						<label className="mb-1 block text-xs font-semibold">名称</label>
 						<input
@@ -523,7 +523,7 @@ export function SettingsModal({
 						<span>启用新文章自动 AI 摘要 / 标题翻译 / 推荐度评分</span>
 					</label>
 
-					<div className="grid grid-cols-2 gap-3">
+					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
 						<div>
 							<label className="mb-1 block text-xs font-semibold">AI 引擎</label>
 							<select
@@ -594,7 +594,7 @@ export function SettingsModal({
 						</div>
 					)}
 
-					<div className="grid grid-cols-2 gap-3">
+					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
 						<div>
 							<label className="mb-1 block text-xs font-semibold">每日简报最低评分</label>
 							<select

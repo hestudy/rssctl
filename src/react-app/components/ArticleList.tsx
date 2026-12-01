@@ -39,13 +39,14 @@ export function ArticleList({
 	return (
 		<section className="flex h-full w-full flex-col border-r border-stone-200 bg-white md:w-88 lg:w-96 dark:border-stone-800 dark:bg-stone-950">
 			{/* Header */}
-			<div className="border-b border-stone-200 px-3.5 py-2.5 dark:border-stone-800">
+			<div className="safe-top border-b border-stone-200 px-3.5 py-2.5 dark:border-stone-800">
 				<div className="flex items-center justify-between gap-2">
 					<div className="flex min-w-0 items-center gap-2">
 						<button
 							type="button"
 							onClick={onOpenMobileMenu}
-							className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-stone-800"
+							aria-label="打开导航菜单"
+							className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-stone-800"
 						>
 							<Menu className="h-5 w-5" />
 						</button>
@@ -56,7 +57,7 @@ export function ArticleList({
 							type="button"
 							onClick={onToggleUnreadOnly}
 							title={unreadOnly ? "显示全部文章" : "仅看未读"}
-							className={`rounded-lg p-1.5 text-xs transition ${
+							className={`rounded-lg p-2 text-xs transition md:p-1.5 ${
 								unreadOnly
 									? "bg-orange-500/15 text-orange-600 dark:text-orange-400"
 									: "text-stone-500 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-stone-800"
@@ -70,7 +71,7 @@ export function ArticleList({
 								onClick={onRefreshCurrent}
 								disabled={isRefreshing}
 								title="刷新当前订阅源"
-								className="rounded-lg p-1.5 text-stone-500 transition hover:bg-stone-100 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800"
+								className="rounded-lg p-2 text-stone-500 transition hover:bg-stone-100 disabled:opacity-50 md:p-1.5 dark:text-stone-400 dark:hover:bg-stone-800"
 							>
 								<RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin text-orange-500" : ""}`} />
 							</button>
@@ -79,14 +80,14 @@ export function ArticleList({
 							type="button"
 							onClick={onMarkAllRead}
 							title="全部标为已读"
-							className="rounded-lg p-1.5 text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+							className="rounded-lg p-2 text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 md:p-1.5 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 						>
 							<CheckCheck className="h-4 w-4" />
 						</button>
 					</div>
 				</div>
 
-				{/* FTS5 Search Input */}
+				{/* FTS5 Search Input (16px on mobile to prevent iOS Safari auto-zoom) */}
 				<div className="relative mt-2">
 					<Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" />
 					<input
@@ -94,14 +95,14 @@ export function ArticleList({
 						type="search"
 						value={searchQuery}
 						onChange={(e) => onSearchChange(e.target.value)}
-						placeholder="搜索标题、AI 摘要、正文预览 (快捷键 /)"
-						className="w-full rounded-lg border border-stone-200 bg-stone-50 py-1.5 pr-3 pl-8 text-xs text-stone-800 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white dark:border-stone-800 dark:bg-stone-900 dark:text-stone-100 dark:focus:border-orange-500"
+						placeholder="搜索标题、AI 摘要、正文预览"
+						className="w-full rounded-lg border border-stone-200 bg-stone-50 py-2 pr-3 pl-8 text-base text-stone-800 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white sm:py-1.5 sm:text-xs dark:border-stone-800 dark:bg-stone-900 dark:text-stone-100 dark:focus:border-orange-500"
 					/>
 				</div>
 			</div>
 
 			{/* Article Cards */}
-			<div className="flex-1 overflow-y-auto divide-y divide-stone-100 dark:divide-stone-800/80">
+			<div className="safe-bottom flex-1 overflow-y-auto divide-y divide-stone-100 dark:divide-stone-800/80">
 				{isLoading ? (
 					<div className="space-y-3 p-4">
 						{Array.from({ length: 6 }).map((_, i) => (
