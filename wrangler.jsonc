@@ -31,8 +31,7 @@
 		{
 			"binding": "DB",
 			"database_name": "cf-rss-db",
-			// Replace with your real D1 database_id after running: pnpm wrangler d1 create cf-rss-db
-			"database_id": "00000000-0000-0000-0000-000000000000",
+			"database_id": "24496728-e66c-4a47-93e2-82e7788e2676",
 			"migrations_dir": "migrations"
 		}
 	],

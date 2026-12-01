@@ -13,7 +13,7 @@
 		"test": "vitest run",
 		"test:watch": "vitest",
 		"cf-typegen": "wrangler types",
-		"db:migrate:local": "wrangler d1 migrations apply cf-rss-db --local --yes",
+		"db:migrate:local": "wrangler d1 migrations apply cf-rss-db --local -y",
 		"db:migrate:remote": "wrangler d1 migrations apply cf-rss-db --remote"
 	},
 	"dependencies": {

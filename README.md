@@ -66,7 +66,7 @@ pnpm wrangler secret put EXTERNAL_AI_API_KEY
 ### 3. 构建并部署
 
 ```bash
-pnpm deploy
+pnpm run deploy
 ```
 
 ### 4. 配置自定义域名、Cloudflare Access 与 Email Routing
