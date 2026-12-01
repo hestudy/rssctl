@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>cf-rss Curated Starter Feeds</title>
+    <dateCreated>Tue, 01 Dec 2026 13:26:00 GMT</dateCreated>
+  </head>
+  <body>
+    <outline text="AI 与前沿" title="AI 与前沿">
+      <outline type="rss" text="Simon Willison&apos;s Weblog" title="Simon Willison&apos;s Weblog" xmlUrl="https://simonwillison.net/atom/everything/" htmlUrl="https://simonwillison.net/" />
+      <outline type="rss" text="Lil&apos;Log (Lilian Weng)" title="Lil&apos;Log (Lilian Weng)" xmlUrl="https://lilianweng.github.io/index.xml" htmlUrl="https://lilianweng.github.io/" />
+      <outline type="rss" text="Hugging Face Blog" title="Hugging Face Blog" xmlUrl="https://huggingface.co/blog/feed.xml" htmlUrl="https://huggingface.co/blog" />
+      <outline type="rss" text="Google DeepMind Blog" title="Google DeepMind Blog" xmlUrl="https://deepmind.google/blog/rss.xml" htmlUrl="https://deepmind.google/blog/" />
+      <outline type="rss" text="OpenAI News" title="OpenAI News" xmlUrl="https://openai.com/news/rss.xml" htmlUrl="https://openai.com/news/" />
+      <outline type="rss" text="Anthropic News" title="Anthropic News" xmlUrl="https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml" htmlUrl="https://www.anthropic.com/news" />
+      <outline type="rss" text="Anthropic Engineering" title="Anthropic Engineering" xmlUrl="https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml" htmlUrl="https://www.anthropic.com/engineering" />
+      <outline type="rss" text="Anthropic Research" title="Anthropic Research" xmlUrl="https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml" htmlUrl="https://www.anthropic.com/research" />
+      <outline type="rss" text="Anthropic Frontier Red Team" title="Anthropic Frontier Red Team" xmlUrl="https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_red.xml" htmlUrl="https://red.anthropic.com/" />
+      <outline type="rss" text="Ahead of AI (Sebastian Raschka)" title="Ahead of AI (Sebastian Raschka)" xmlUrl="https://magazine.sebastianraschka.com/feed" htmlUrl="https://magazine.sebastianraschka.com/" />
+      <outline type="rss" text="Latent Space" title="Latent Space" xmlUrl="https://www.latent.space/feed" htmlUrl="https://www.latent.space/" />
+      <outline type="rss" text="Import AI (Jack Clark)" title="Import AI (Jack Clark)" xmlUrl="https://importai.substack.com/feed" htmlUrl="https://importai.substack.com/" />
+      <outline type="rss" text="Interconnects (Nathan Lambert)" title="Interconnects (Nathan Lambert)" xmlUrl="https://www.interconnects.ai/feed" htmlUrl="https://www.interconnects.ai/" />
+    </outline>
+
+    <outline text="前端与 Web" title="前端与 Web">
+      <outline type="rss" text="Josh W. Comeau" title="Josh W. Comeau" xmlUrl="https://www.joshwcomeau.com/rss.xml" htmlUrl="https://www.joshwcomeau.com/" />
+      <outline type="rss" text="Overreacted (Dan Abramov)" title="Overreacted (Dan Abramov)" xmlUrl="https://overreacted.io/rss.xml" htmlUrl="https://overreacted.io/" />
+      <outline type="rss" text="TkDodo&apos;s blog" title="TkDodo&apos;s blog" xmlUrl="https://tkdodo.eu/blog/rss.xml" htmlUrl="https://tkdodo.eu/blog" />
+      <outline type="rss" text="web.dev" title="web.dev" xmlUrl="https://web.dev/static/blog/feed.xml" htmlUrl="https://web.dev/blog" />
+      <outline type="rss" text="Smashing Magazine" title="Smashing Magazine" xmlUrl="https://www.smashingmagazine.com/feed/" htmlUrl="https://www.smashingmagazine.com/" />
+      <outline type="rss" text="Ahmad Shadeed" title="Ahmad Shadeed" xmlUrl="https://ishadeed.com/feed.xml" htmlUrl="https://ishadeed.com/" />
+      <outline type="rss" text="JavaScript Weekly" title="JavaScript Weekly" xmlUrl="https://javascriptweekly.com/rss/" htmlUrl="https://javascriptweekly.com/" />
+      <outline type="rss" text="Node Weekly" title="Node Weekly" xmlUrl="https://nodeweekly.com/rss/" htmlUrl="https://nodeweekly.com/" />
+      <outline type="rss" text="React Status" title="React Status" xmlUrl="https://react.statuscode.com/rss/" htmlUrl="https://react.statuscode.com/" />
+      <outline type="rss" text="This Week In React" title="This Week In React" xmlUrl="https://thisweekinreact.com/newsletter/rss.xml" htmlUrl="https://thisweekinreact.com/" />
+      <outline type="rss" text="Frontend Focus" title="Frontend Focus" xmlUrl="https://frontendfoc.us/rss/" htmlUrl="https://frontendfoc.us/" />
+    </outline>
+
+    <outline text="中文精选" title="中文精选">
+      <outline type="rss" text="阮一峰的网络日志" title="阮一峰的网络日志" xmlUrl="https://www.ruanyifeng.com/blog/atom.xml" htmlUrl="https://www.ruanyifeng.com/blog/" />
+      <outline type="rss" text="美团技术团队" title="美团技术团队" xmlUrl="https://tech.meituan.com/feed/" htmlUrl="https://tech.meituan.com/" />
+      <outline type="rss" text="宝玉的分享" title="宝玉的分享" xmlUrl="https://baoyu.io/feed.xml" htmlUrl="https://baoyu.io/" />
+      <outline type="rss" text="少数派 sspai" title="少数派 sspai" xmlUrl="https://sspai.com/feed" htmlUrl="https://sspai.com/" />
+      <outline type="rss" text="BestBlogs.dev" title="BestBlogs.dev" xmlUrl="https://www.bestblogs.dev/feeds/rss" htmlUrl="https://www.bestblogs.dev/" />
+      <outline type="rss" text="DIYgod" title="DIYgod" xmlUrl="https://diygod.cc/feed" htmlUrl="https://diygod.cc/" />
+      <outline type="rss" text="潮流周刊 (Tw93)" title="潮流周刊 (Tw93)" xmlUrl="https://weekly.tw93.fun/rss.xml" htmlUrl="https://weekly.tw93.fun/" />
+    </outline>
+
+    <outline text="聚合与社区" title="聚合与社区">
+      <outline type="rss" text="Hacker News (200+ pts)" title="Hacker News (200+ pts)" xmlUrl="https://hnrss.org/newest?points=200" htmlUrl="https://news.ycombinator.com/" />
+      <outline type="rss" text="Lobsters" title="Lobsters" xmlUrl="https://lobste.rs/rss" htmlUrl="https://lobste.rs/" />
+      <outline type="rss" text="GitHub Changelog" title="GitHub Changelog" xmlUrl="https://github.blog/changelog/feed/" htmlUrl="https://github.blog/changelog/" />
+      <outline type="rss" text="Product Hunt" title="Product Hunt" xmlUrl="https://www.producthunt.com/feed" htmlUrl="https://www.producthunt.com/" />
+    </outline>
+
+    <outline text="量化与金融" title="量化与金融">
+      <outline type="rss" text="Quantocracy" title="Quantocracy" xmlUrl="https://quantocracy.com/feed/" htmlUrl="https://quantocracy.com/" />
+      <outline type="rss" text="Quantpedia Blog" title="Quantpedia Blog" xmlUrl="https://quantpedia.com/feed/" htmlUrl="https://quantpedia.com/" />
+      <outline type="rss" text="Alpha Architect" title="Alpha Architect" xmlUrl="https://alphaarchitect.com/feed/" htmlUrl="https://alphaarchitect.com/" />
+      <outline type="rss" text="Net Interest (Marc Rubinstein)" title="Net Interest (Marc Rubinstein)" xmlUrl="https://www.netinterest.co/feed" htmlUrl="https://www.netinterest.co/" />
+      <outline type="rss" text="Bits about Money (Patrick McKenzie)" title="Bits about Money (Patrick McKenzie)" xmlUrl="https://www.bitsaboutmoney.com/archive/rss/" htmlUrl="https://www.bitsaboutmoney.com/" />
+      <outline type="rss" text="A Wealth of Common Sense" title="A Wealth of Common Sense" xmlUrl="https://awealthofcommonsense.com/feed/" htmlUrl="https://awealthofcommonsense.com/" />
+      <outline type="rss" text="Calculated Risk" title="Calculated Risk" xmlUrl="https://www.calculatedriskblog.com/feeds/posts/default" htmlUrl="https://www.calculatedriskblog.com/" />
+      <outline type="rss" text="Marginal Revolution" title="Marginal Revolution" xmlUrl="https://marginalrevolution.com/feed" htmlUrl="https://marginalrevolution.com/" />
+    </outline>
+
+    <outline text="独立开发" title="独立开发">
+      <outline type="rss" text="Paul Graham Essays" title="Paul Graham Essays" xmlUrl="http://www.aaronsw.com/2002/feeds/pgessays.rss" htmlUrl="https://paulgraham.com/" />
+      <outline type="rss" text="Pieter Levels (levels.io)" title="Pieter Levels (levels.io)" xmlUrl="https://levels.io/rss/" htmlUrl="https://levels.io/" />
+      <outline type="rss" text="Lenny&apos;s Newsletter" title="Lenny&apos;s Newsletter" xmlUrl="https://www.lennysnewsletter.com/feed" htmlUrl="https://www.lennysnewsletter.com/" />
+      <outline type="rss" text="Patrick McKenzie (Kalzumeus)" title="Patrick McKenzie (Kalzumeus)" xmlUrl="https://www.kalzumeus.com/feed/" htmlUrl="https://www.kalzumeus.com/" />
+      <outline type="rss" text="Jason Fried (HEY World)" title="Jason Fried (HEY World)" xmlUrl="https://world.hey.com/jason/feed.atom" htmlUrl="https://world.hey.com/jason" />
+      <outline type="rss" text="DHH (HEY World)" title="DHH (HEY World)" xmlUrl="https://world.hey.com/dhh/feed.atom" htmlUrl="https://world.hey.com/dhh" />
+      <outline type="rss" text="37signals Dev" title="37signals Dev" xmlUrl="https://dev.37signals.com/feed/posts.xml" htmlUrl="https://dev.37signals.com/" />
+    </outline>
+
+    <outline text="设计" title="设计">
+      <outline type="rss" text="Nielsen Norman Group (NN/g)" title="Nielsen Norman Group (NN/g)" xmlUrl="https://www.nngroup.com/feed/rss/" htmlUrl="https://www.nngroup.com/" />
+      <outline type="rss" text="UX Collective" title="UX Collective" xmlUrl="https://uxdesign.cc/feed" htmlUrl="https://uxdesign.cc/" />
+      <outline type="rss" text="A List Apart" title="A List Apart" xmlUrl="https://alistapart.com/main/feed/" htmlUrl="https://alistapart.com/" />
+      <outline type="rss" text="Sidebar.io" title="Sidebar.io" xmlUrl="https://sidebar.io/feed.xml" htmlUrl="https://sidebar.io/" />
+      <outline type="rss" text="Frank Chimero" title="Frank Chimero" xmlUrl="https://frankchimero.com/feed.xml" htmlUrl="https://frankchimero.com/" />
+      <outline type="rss" text="It&apos;s Nice That" title="It&apos;s Nice That" xmlUrl="https://www.itsnicethat.com/rss" htmlUrl="https://www.itsnicethat.com/" />
+    </outline>
+
+    <outline text="商业与战略" title="商业与战略">
+      <outline type="rss" text="Stratechery (Ben Thompson)" title="Stratechery (Ben Thompson)" xmlUrl="https://stratechery.com/feed/" htmlUrl="https://stratechery.com/" />
+      <outline type="rss" text="The Diff (Byrne Hobart)" title="The Diff (Byrne Hobart)" xmlUrl="https://www.thediff.co/feed" htmlUrl="https://www.thediff.co/" />
+      <outline type="rss" text="Not Boring (Packy McCormick)" title="Not Boring (Packy McCormick)" xmlUrl="https://www.notboring.co/feed" htmlUrl="https://www.notboring.co/" />
+      <outline type="rss" text="Benedict Evans" title="Benedict Evans" xmlUrl="https://www.ben-evans.com/benedictevans?format=rss" htmlUrl="https://www.ben-evans.com/" />
+      <outline type="rss" text="Farnam Street" title="Farnam Street" xmlUrl="https://fs.blog/feed/" htmlUrl="https://fs.blog/" />
+      <outline type="rss" text="First Round Review" title="First Round Review" xmlUrl="https://review.firstround.com/articles/rss/" htmlUrl="https://review.firstround.com/" />
+      <outline type="rss" text="Y Combinator Blog" title="Y Combinator Blog" xmlUrl="https://www.ycombinator.com/blog/rss/" htmlUrl="https://www.ycombinator.com/blog" />
+    </outline>
+  </body>
+</opml>
