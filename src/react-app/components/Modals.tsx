@@ -559,8 +559,8 @@ export function SettingsModal({
 								className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 font-mono text-xs dark:border-stone-700 dark:bg-stone-800"
 							/>
 							<p className="mt-1 text-[11px] text-stone-400">
-								推荐免费额度模型：<code>@cf/meta/llama-3.1-8b-instruct-fast</code> 或{" "}
-								<code>@cf/qwen/qwen2.5-coder-32b-instruct</code> / <code>@cf/google/gemma-3-12b-it</code>
+								性价比首选：<code>@cf/zai-org/glm-4.7-flash</code>（$0.06/M 输入，Free 套餐可用）；进阶可选{" "}
+								<code>@cf/deepseek-ai/deepseek-v4.1-flash-1017</code>（需 Paid）或 <code>@cf/qwen/qwen3.8-27b</code>
 							</p>
 						</div>
 					) : (

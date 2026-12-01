@@ -19,7 +19,7 @@ async function runLlmCompletion(
 	env: Env,
 	settings: AppSettings,
 	messages: ChatMessage[],
-	options: { maxTokens?: number; temperature?: number } = {},
+	options: { maxTokens?: number; temperature?: number; jsonMode?: boolean } = {},
 ): Promise<{ text: string; model: string }> {
 	const maxTokens = options.maxTokens ?? 700;
 	const temperature = options.temperature ?? 0.2;
@@ -28,18 +28,22 @@ async function runLlmCompletion(
 	if (settings.ai_provider === "openai-compatible" && settings.external_ai_base_url && env.EXTERNAL_AI_API_KEY) {
 		const model = settings.external_ai_model || "deepseek-chat";
 		const endpoint = `${settings.external_ai_base_url.replace(/\/+$/, "")}/chat/completions`;
+		const body: Record<string, unknown> = {
+			model,
+			messages,
+			max_tokens: maxTokens,
+			temperature,
+		};
+		if (options.jsonMode) {
+			body.response_format = { type: "json_object" };
+		}
 		const res = await fetch(endpoint, {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${env.EXTERNAL_AI_API_KEY}`,
 				"Content-Type": "application/json",
 			},
-			body: JSON.stringify({
-				model,
-				messages,
-				max_tokens: maxTokens,
-				temperature,
-			}),
+			body: JSON.stringify(body),
 			signal: AbortSignal.timeout(45_000),
 		});
 
@@ -57,18 +61,29 @@ async function runLlmCompletion(
 	}
 
 	// Provider 2 (Default / Free Tier): Cloudflare Workers AI binding (optionally routed via AI Gateway)
-	const model = settings.ai_model || env.DEFAULT_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fast";
+	const model = settings.ai_model || env.DEFAULT_AI_MODEL || "@cf/zai-org/glm-4.7-flash";
 	const aiOptions = env.AI_GATEWAY_ID ? { gateway: { id: env.AI_GATEWAY_ID } } : undefined;
 
-	const rawResult = (await env.AI.run(
-		model as keyof AiModels,
-		{
-			messages,
-			max_tokens: maxTokens,
-			temperature,
-		} as Record<string, unknown>,
-		aiOptions,
-	)) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+	const payload: Record<string, unknown> = {
+		messages,
+		max_tokens: maxTokens,
+		temperature,
+	};
+
+	// Disable reasoning chain-of-thought on thinking-capable flash models to keep latency & token cost minimal
+	if (/glm-4\.7|glm-5/i.test(model)) {
+		payload.chat_template_kwargs = { enable_thinking: false };
+	} else if (/deepseek-v4|qwen3/i.test(model)) {
+		payload.reasoning_effort = "none";
+	}
+	if (options.jsonMode) {
+		payload.response_format = { type: "json_object" };
+	}
+
+	const rawResult = (await env.AI.run(model as keyof AiModels, payload, aiOptions)) as {
+		response?: string;
+		choices?: Array<{ message?: { content?: string } }>;
+	};
 
 	const text = (rawResult?.response || rawResult?.choices?.[0]?.message?.content || "").trim();
 	if (!text) {
@@ -125,18 +140,12 @@ Scoring rubric (integer 1-5):
 			{ role: "system", content: systemPrompt },
 			{ role: "user", content: userPrompt },
 		],
-		{ maxTokens: 650, temperature: 0.2 },
+		{ maxTokens: 700, temperature: 0.2, jsonMode: true },
 	);
 
 	const parsed = extractJsonObject(text);
 	if (!parsed) {
-		return {
-			title_zh: null,
-			tldr: text.slice(0, 320),
-			points: [],
-			tags: [],
-			score: 3,
-		};
+		throw new Error("Model returned malformed JSON summary");
 	}
 
 	const rawScore = Number(parsed.score);
@@ -291,7 +300,7 @@ export async function translateArticleBilingual(
 				},
 				{ role: "user", content: numberedInput },
 			],
-			{ maxTokens: 1400, temperature: 0.15 },
+			{ maxTokens: 1400, temperature: 0.15, jsonMode: true },
 		);
 		usedModel = model;
 

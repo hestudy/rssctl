@@ -133,7 +133,7 @@ INSERT OR IGNORE INTO folders (id, name, sort_order) VALUES
 INSERT OR IGNORE INTO settings (key, value) VALUES
 	('ai_enabled', 'true'),
 	('ai_provider', 'workers-ai'),
-	('ai_model', '@cf/meta/llama-3.1-8b-instruct-fast'),
+	('ai_model', '@cf/zai-org/glm-4.7-flash'),
 	('external_ai_base_url', ''),
 	('external_ai_model', ''),
 	('target_language', 'zh-CN'),

@@ -17,7 +17,7 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 	return {
 		ai_enabled: map.get("ai_enabled") ?? "true",
 		ai_provider: provider === "openai-compatible" ? "openai-compatible" : "workers-ai",
-		ai_model: map.get("ai_model") || env.DEFAULT_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fast",
+		ai_model: map.get("ai_model") || env.DEFAULT_AI_MODEL || "@cf/zai-org/glm-4.7-flash",
 		external_ai_base_url: map.get("external_ai_base_url") || env.EXTERNAL_AI_BASE_URL || "",
 		external_ai_model: map.get("external_ai_model") || env.EXTERNAL_AI_MODEL || "",
 		target_language: map.get("target_language") || env.TARGET_LANGUAGE || "zh-CN",

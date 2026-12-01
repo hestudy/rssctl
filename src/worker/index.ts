@@ -35,11 +35,39 @@ export default {
 		// Recurring feed polling (every 5 minutes, batched to stay well within limits)
 		const results = await refreshDueFeeds(env, 12);
 		const inserted = results.reduce((sum, r) => sum + r.insertedCount, 0);
+
+		// Gently drain up to 6 recent pending AI summaries per tick (published within last 14 days)
+		const cutoff = Math.floor(Date.now() / 1000) - 14 * 86400;
+		const { results: pendingRows } = await env.DB.prepare(
+			`SELECT a.id, a.feed_id FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.ai_status = 'pending' AND f.ai_summary_enabled = 1 AND a.published_at >= ?
+			 ORDER BY a.published_at DESC
+			 LIMIT 6`,
+		)
+			.bind(cutoff)
+			.all<{ id: string; feed_id: string }>();
+
+		let requeued = 0;
+		for (const row of pendingRows) {
+			try {
+				await env.ARTICLE_PIPELINE.create({
+					id: `retry-${row.id.slice(0, 24)}-${Math.floor(Date.now() / 60000)}`,
+					params: { articleId: row.id, feedId: row.feed_id, forceAi: true },
+				});
+				await env.DB.prepare("UPDATE articles SET ai_status = 'processing' WHERE id = ?").bind(row.id).run();
+				requeued++;
+			} catch {
+				// ignore duplicate or quota transient error; will retry next tick
+			}
+		}
+
 		console.log(
 			JSON.stringify({
 				message: "cron feed batch finished",
 				checked: results.length,
 				inserted,
+				requeued,
 				errors: results.filter((r) => r.status === "error").length,
 			}),
 		);
