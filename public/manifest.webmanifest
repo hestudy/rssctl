@@ -1,0 +1,17 @@
+{
+	"name": "cf-rss 智能阅读器",
+	"short_name": "cf-rss",
+	"description": "基于 Cloudflare 生态的个人 RSS、Newsletter 与 AI 摘要阅读器",
+	"start_url": "/",
+	"display": "standalone",
+	"background_color": "#fafaf9",
+	"theme_color": "#f97316",
+	"icons": [
+		{
+			"src": "/icon.svg",
+			"sizes": "any",
+			"type": "image/svg+xml",
+			"purpose": "any maskable"
+		}
+	]
+}

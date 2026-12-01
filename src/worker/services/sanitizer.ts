@@ -1,0 +1,188 @@
+import { buildSignedImageProxyPath, isSafeHttpUrl } from "./crypto";
+
+const TRACKER_PATTERNS = [
+	/open\.substack\.com\/o\//i,
+	/list-manage\.com\/track\/open/i,
+	/mandrillapp\.com\/track\/open/i,
+	/sendgrid\.net\/wf\/open/i,
+	/mailgun\./i,
+	/beehiiv\.com\/.*\/open/i,
+	/convertkit-mail\d?\.com/i,
+	/pixel\.(wp|quantserve|facebook|twitter)\./i,
+	/\/track\/open/i,
+	/1x1\.(gif|png)/i,
+	/spacer\.(gif|png)/i,
+];
+
+function isTrackingPixel(src: string, width: string | null, height: string | null): boolean {
+	if ((width === "1" || width === "0") && (height === "1" || height === "0")) {
+		return true;
+	}
+	return TRACKER_PATTERNS.some((pattern) => pattern.test(src));
+}
+
+function resolveUrl(raw: string, baseUrl?: string | null): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	if (/^(javascript|vbscript|data:text\/html):/i.test(trimmed)) {
+		return null;
+	}
+	if (trimmed.startsWith("data:image/")) {
+		return trimmed;
+	}
+	try {
+		const resolved = baseUrl ? new URL(trimmed, baseUrl).toString() : new URL(trimmed).toString();
+		return isSafeHttpUrl(resolved) ? resolved : null;
+	} catch {
+		return null;
+	}
+}
+
+export interface SanitizeOptions {
+	baseUrl?: string | null;
+	imageProxySecret?: string;
+}
+
+/**
+ * Streaming HTML sanitizer built on Cloudflare's native HTMLRewriter.
+ * Strips dangerous tags/attributes, removes 1x1 newsletter tracking pixels,
+ * resolves relative URLs, and optionally rewrites images through signed image-proxy.
+ */
+export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {}): Promise<string> {
+	if (!rawHtml || !rawHtml.trim()) return "";
+
+	const { baseUrl, imageProxySecret } = options;
+
+	const rewriter = new HTMLRewriter()
+		.on("script, style, iframe, object, embed, form, input, button, textarea, select, meta, link, base, noscript", {
+			element(el) {
+				el.remove();
+			},
+		})
+		.on("*", {
+			element(el) {
+				const attrsToRemove: string[] = [];
+				for (const [name, value] of el.attributes) {
+					const lower = name.toLowerCase();
+					if (
+						lower.startsWith("on") ||
+						lower === "style" ||
+						lower === "srcdoc" ||
+						lower === "formaction" ||
+						lower === "xmlns"
+					) {
+						attrsToRemove.push(name);
+						continue;
+					}
+					if ((lower === "href" || lower === "src" || lower === "xlink:href") && /^\s*javascript:/i.test(value)) {
+						attrsToRemove.push(name);
+					}
+				}
+				for (const attr of attrsToRemove) {
+					el.removeAttribute(attr);
+				}
+			},
+		})
+		.on("a", {
+			element(el) {
+				const href = el.getAttribute("href");
+				if (!href) return;
+				const resolved = resolveUrl(href, baseUrl);
+				if (!resolved) {
+					el.removeAttribute("href");
+					return;
+				}
+				el.setAttribute("href", resolved);
+				el.setAttribute("target", "_blank");
+				el.setAttribute("rel", "noopener noreferrer nofollow");
+			},
+		})
+		.on("img", {
+			async element(el) {
+				const rawSrc =
+					el.getAttribute("src") ||
+					el.getAttribute("data-src") ||
+					el.getAttribute("data-original") ||
+					el.getAttribute("data-lazy-src");
+				const width = el.getAttribute("width");
+				const height = el.getAttribute("height");
+
+				if (!rawSrc || isTrackingPixel(rawSrc, width, height)) {
+					el.remove();
+					return;
+				}
+
+				const resolved = resolveUrl(rawSrc, baseUrl);
+				if (!resolved) {
+					el.remove();
+					return;
+				}
+
+				if (imageProxySecret && !resolved.startsWith("data:image/")) {
+					const proxied = await buildSignedImageProxyPath(resolved, imageProxySecret);
+					el.setAttribute("src", proxied);
+					el.setAttribute("data-original-src", resolved);
+				} else {
+					el.setAttribute("src", resolved);
+				}
+
+				el.removeAttribute("srcset");
+				el.removeAttribute("data-src");
+				el.removeAttribute("data-original");
+				el.removeAttribute("data-lazy-src");
+				el.setAttribute("loading", "lazy");
+				el.setAttribute("referrerpolicy", "no-referrer");
+			},
+		});
+
+	const transformed = rewriter.transform(new Response(rawHtml, { headers: { "content-type": "text/html; charset=utf-8" } }));
+	return transformed.text();
+}
+
+export function htmlToPlainText(html: string): string {
+	return html
+		.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+		.replace(/<\/(p|div|li|h[1-6]|blockquote|tr|br|article|section)>/gi, "\n")
+		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<[^>]+>/g, " ")
+		.replace(/&nbsp;/gi, " ")
+		.replace(/&amp;/gi, "&")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&quot;/gi, '"')
+		.replace(/&#39;/gi, "'")
+		.replace(/[ \t]+\n/g, "\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.replace(/[ \t]{2,}/g, " ")
+		.trim();
+}
+
+export function createExcerpt(htmlOrText: string, maxLength = 260): string {
+	const plain = htmlToPlainText(htmlOrText).replace(/\s+/g, " ").trim();
+	if (plain.length <= maxLength) return plain;
+	return `${plain.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+/**
+ * Extracts clean text paragraphs from sanitized HTML for bilingual translation.
+ */
+export function extractTranslatableParagraphs(html: string, maxParagraphs = 60): string[] {
+	const plain = htmlToPlainText(html);
+	const rawBlocks = plain
+		.split(/\n{2,}|\n/)
+		.map((line) => line.replace(/\s+/g, " ").trim())
+		.filter((line) => line.length >= 12);
+
+	// Merge very short consecutive lines and cap paragraph count to keep latency/cost bounded
+	const merged: string[] = [];
+	for (const block of rawBlocks) {
+		if (merged.length > 0 && merged[merged.length - 1].length < 80 && block.length < 160) {
+			merged[merged.length - 1] = `${merged[merged.length - 1]} ${block}`;
+		} else {
+			merged.push(block);
+		}
+		if (merged.length >= maxParagraphs) break;
+	}
+
+	return merged;
+}

@@ -1,18 +1,43 @@
 {
 	"name": "cf-rss",
-	"version": "0.0.0",
+	"version": "0.1.0",
 	"private": true,
+	"type": "module",
 	"scripts": {
-		"deploy": "wrangler deploy",
-		"dev": "wrangler dev",
-		"start": "wrangler dev",
-		"test": "vitest",
-		"cf-typegen": "wrangler types"
+		"dev": "vite",
+		"dev:remote": "CF_REMOTE_BINDINGS=true vite",
+		"build": "vite build",
+		"preview": "vite preview",
+		"deploy": "vite build && wrangler deploy",
+		"typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.app.json --noEmit",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"cf-typegen": "wrangler types",
+		"db:migrate:local": "wrangler d1 migrations apply cf-rss-db --local --yes",
+		"db:migrate:remote": "wrangler d1 migrations apply cf-rss-db --remote"
+	},
+	"dependencies": {
+		"@mozilla/readability": "^0.6.0",
+		"@tanstack/react-query": "^5.108.4",
+		"fast-xml-parser": "^5.12.1",
+		"hono": "^4.13.23",
+		"linkedom": "^0.18.15",
+		"lucide-react": "^1.85.0",
+		"postal-mime": "^4.2.1",
+		"react": "^19.3.1",
+		"react-dom": "^19.3.1"
 	},
 	"devDependencies": {
+		"@cloudflare/vite-plugin": "^1.70.2",
 		"@cloudflare/vitest-plugin": "^1.4.3",
+		"@tailwindcss/vite": "^4.3.5",
 		"@types/node": "^26.6.11",
+		"@types/react": "^19.3.3",
+		"@types/react-dom": "^19.3.0",
+		"@vitejs/plugin-react": "^6.3.0",
+		"tailwindcss": "^4.3.5",
 		"typescript": "^5.5.2",
+		"vite": "^8.4.0",
 		"vitest": "~5.0.3",
 		"wrangler": "^4.170.0"
 	}

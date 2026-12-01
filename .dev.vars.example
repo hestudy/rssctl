@@ -1,0 +1,7 @@
+# Local development secrets (copy to .dev.vars; never commit .dev.vars)
+IMAGE_PROXY_SECRET=dev-local-hmac-secret-change-me
+# Optional: when switching AI provider to external OpenAI-compatible LLM (e.g. DeepSeek / Gemini via AI Gateway)
+EXTERNAL_AI_API_KEY=
+# Optional: for Browser Run Quick Actions REST fallback
+CF_ACCOUNT_ID=
+CF_BROWSER_API_TOKEN=

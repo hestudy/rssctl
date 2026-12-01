@@ -1,0 +1,297 @@
+import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import type { ArticleDetail, ArticleSummary, ArticleTranslation } from "../../shared/types";
+import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
+import { extractFulltextForArticle } from "../services/fulltext";
+
+interface ArticleRow {
+	id: string;
+	feed_id: string;
+	feed_title: string;
+	feed_type: "rss" | "newsletter";
+	feed_icon_url: string | null;
+	guid: string;
+	url: string | null;
+	title: string;
+	title_zh: string | null;
+	author: string | null;
+	published_at: number;
+	fetched_at: number;
+	excerpt: string;
+	content_r2_key: string | null;
+	translation_r2_key: string | null;
+	fulltext_status: ArticleSummary["fulltext_status"];
+	ai_tldr: string | null;
+	ai_points_json: string | null;
+	ai_tags_json: string | null;
+	ai_score: number | null;
+	ai_status: ArticleSummary["ai_status"];
+	ai_error: string | null;
+	is_read: number;
+	is_starred: number;
+	read_at: number | null;
+}
+
+function safeParseArray(raw: string | null): string[] {
+	if (!raw) return [];
+	try {
+		const val = JSON.parse(raw);
+		return Array.isArray(val) ? val.map(String) : [];
+	} catch {
+		return [];
+	}
+}
+
+function mapArticleRow(row: ArticleRow): ArticleSummary {
+	return {
+		id: row.id,
+		feed_id: row.feed_id,
+		feed_title: row.feed_title,
+		feed_type: row.feed_type,
+		feed_icon_url: row.feed_icon_url,
+		guid: row.guid,
+		url: row.url,
+		title: row.title,
+		title_zh: row.title_zh,
+		author: row.author,
+		published_at: row.published_at,
+		fetched_at: row.fetched_at,
+		excerpt: row.excerpt,
+		fulltext_status: row.fulltext_status,
+		ai_tldr: row.ai_tldr,
+		ai_points: safeParseArray(row.ai_points_json),
+		ai_tags: safeParseArray(row.ai_tags_json),
+		ai_score: row.ai_score,
+		ai_status: row.ai_status,
+		ai_error: row.ai_error,
+		is_read: row.is_read === 1,
+		is_starred: row.is_starred === 1,
+		read_at: row.read_at,
+		has_translation: Boolean(row.translation_r2_key),
+	};
+}
+
+function sanitizeFtsQuery(input: string): string {
+	const tokens = input
+		.replace(/["'*()[\]{}:^~]/g, " ")
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean);
+	return tokens.map((t) => `"${t}"*`).join(" ");
+}
+
+export const articlesRoutes = new Hono<{ Bindings: Env }>()
+	.get("/articles", async (c) => {
+		const view = c.req.query("view") || "all";
+		const feedId = c.req.query("feedId");
+		const folderId = c.req.query("folderId");
+		const q = c.req.query("q")?.trim() || "";
+		const unreadOnly = c.req.query("unreadOnly") === "true";
+		const limit = Math.min(100, Math.max(1, Number(c.req.query("limit")) || 40));
+		const offset = Math.max(0, Number(c.req.query("offset")) || 0);
+
+		const where: string[] = [];
+		const binds: unknown[] = [];
+		let joinFts = "";
+
+		if (q) {
+			const ftsQuery = sanitizeFtsQuery(q);
+			if (ftsQuery) {
+				joinFts = "JOIN articles_fts fts ON fts.rowid = a.rowid";
+				where.push("articles_fts MATCH ?");
+				binds.push(ftsQuery);
+			}
+		}
+
+		if (feedId) {
+			where.push("a.feed_id = ?");
+			binds.push(feedId);
+		}
+		if (folderId) {
+			where.push("f.folder_id = ?");
+			binds.push(folderId);
+		}
+
+		if (view === "unread" || unreadOnly) {
+			where.push("a.is_read = 0");
+		}
+		if (view === "starred") {
+			where.push("a.is_starred = 1");
+		}
+		if (view === "newsletters") {
+			where.push("f.type = 'newsletter'");
+		}
+		if (view === "high-score") {
+			where.push("a.ai_score >= 4");
+		}
+
+		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+		const sql = `
+			SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.icon_url AS feed_icon_url
+			FROM articles a
+			JOIN feeds f ON f.id = a.feed_id
+			${joinFts}
+			${whereSql}
+			ORDER BY a.published_at DESC, a.fetched_at DESC
+			LIMIT ? OFFSET ?
+		`;
+
+		const { results } = await c.env.DB.prepare(sql)
+			.bind(...binds, limit, offset)
+			.all<ArticleRow>();
+
+		return c.json({
+			articles: results.map(mapArticleRow),
+			has_more: results.length === limit,
+		});
+	})
+	.get("/articles/:id", async (c) => {
+		const id = c.req.param("id");
+		const row = await c.env.DB.prepare(
+			`SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.icon_url AS feed_icon_url
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.id = ?`,
+		)
+			.bind(id)
+			.first<ArticleRow>();
+
+		if (!row) return c.json({ error: "文章不存在" }, 404);
+
+		let contentHtml = `<p>${row.excerpt}</p>`;
+		if (row.content_r2_key) {
+			const obj = await c.env.BUCKET.get(row.content_r2_key);
+			if (obj) contentHtml = await obj.text();
+		}
+
+		let translation: ArticleTranslation | null = null;
+		if (row.translation_r2_key) {
+			const tObj = await c.env.BUCKET.get(row.translation_r2_key);
+			if (tObj) {
+				try {
+					translation = (await tObj.json()) as ArticleTranslation;
+				} catch {
+					translation = null;
+				}
+			}
+		}
+
+		const detail: ArticleDetail = {
+			...mapArticleRow(row),
+			content_html: contentHtml,
+			translation,
+		};
+
+		return c.json({ article: detail });
+	})
+	.patch("/articles/:id", async (c) => {
+		const id = c.req.param("id");
+		const body = await c.req
+			.json<{ is_read?: boolean; is_starred?: boolean }>()
+			.catch(() => ({} as Record<string, never>));
+
+		const sets: string[] = [];
+		const vals: unknown[] = [];
+
+		if (typeof body.is_read === "boolean") {
+			sets.push("is_read = ?", "read_at = ?");
+			vals.push(body.is_read ? 1 : 0, body.is_read ? Math.floor(Date.now() / 1000) : null);
+		}
+		if (typeof body.is_starred === "boolean") {
+			sets.push("is_starred = ?");
+			vals.push(body.is_starred ? 1 : 0);
+		}
+
+		if (sets.length > 0) {
+			vals.push(id);
+			await c.env.DB.prepare(`UPDATE articles SET ${sets.join(", ")} WHERE id = ?`)
+				.bind(...vals)
+				.run();
+		}
+
+		return c.json({ ok: true });
+	})
+	.post("/articles/mark-all-read", async (c) => {
+		const body = await c.req
+			.json<{ feedId?: string; folderId?: string; view?: string }>()
+			.catch(() => ({} as Record<string, never>));
+		const now = Math.floor(Date.now() / 1000);
+
+		if (body.feedId) {
+			await c.env.DB.prepare("UPDATE articles SET is_read = 1, read_at = ? WHERE feed_id = ? AND is_read = 0")
+				.bind(now, body.feedId)
+				.run();
+		} else if (body.folderId) {
+			await c.env.DB.prepare(
+				`UPDATE articles SET is_read = 1, read_at = ?
+				 WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)`,
+			)
+				.bind(now, body.folderId)
+				.run();
+		} else if (body.view === "newsletters") {
+			await c.env.DB.prepare(
+				`UPDATE articles SET is_read = 1, read_at = ?
+				 WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE type = 'newsletter')`,
+			)
+				.bind(now)
+				.run();
+		} else {
+			await c.env.DB.prepare("UPDATE articles SET is_read = 1, read_at = ? WHERE is_read = 0")
+				.bind(now)
+				.run();
+		}
+
+		return c.json({ ok: true });
+	})
+	.post("/articles/:id/fulltext", async (c) => {
+		const id = c.req.param("id");
+		const preferBrowser = c.req.query("browser") === "true";
+		const result = await extractFulltextForArticle(c.env, id, { force: true, preferBrowser });
+		return c.json({ result });
+	})
+	.post("/articles/:id/summarize", async (c) => {
+		const id = c.req.param("id");
+		try {
+			const summary = await enrichArticleWithAi(c.env, id);
+			return c.json({ summary });
+		} catch (err) {
+			return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+		}
+	})
+	.post("/articles/:id/translate", async (c) => {
+		const id = c.req.param("id");
+		const force = c.req.query("force") === "true";
+		const accept = c.req.header("accept") || "";
+
+		if (accept.includes("text/event-stream")) {
+			return streamSSE(c, async (stream) => {
+				try {
+					const translation = await translateArticleBilingual(c.env, id, {
+						force,
+						onSegment: async (segment, index, total) => {
+							await stream.writeSSE({
+								event: "segment",
+								data: JSON.stringify({ segment, index, total }),
+							});
+						},
+					});
+					await stream.writeSSE({
+						event: "done",
+						data: JSON.stringify(translation),
+					});
+				} catch (err) {
+					await stream.writeSSE({
+						event: "error",
+						data: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+					});
+				}
+			});
+		}
+
+		try {
+			const translation = await translateArticleBilingual(c.env, id, { force });
+			return c.json({ translation });
+		} catch (err) {
+			return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+		}
+	});

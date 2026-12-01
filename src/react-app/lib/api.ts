@@ -1,0 +1,233 @@
+import type {
+	AppSettings,
+	ArticleDetail,
+	ArticleSummary,
+	ArticleTranslation,
+	DigestRecord,
+	Feed,
+	Folder,
+	FulltextMode,
+	TranslationSegment,
+} from "../../shared/types";
+
+export interface FeedCounts {
+	total: number;
+	unread: number;
+	starred: number;
+	high_score_unread: number;
+	newsletter_unread: number;
+}
+
+export interface Capabilities {
+	hasExternalAiKey: boolean;
+	hasAiGateway: boolean;
+	hasBrowserBinding: boolean;
+	hasImageProxySecret: boolean;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+	const res = await fetch(url, {
+		...init,
+		headers: {
+			"Content-Type": "application/json",
+			...(init?.headers || {}),
+		},
+	});
+	const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+	if (!res.ok) {
+		throw new Error(data.error || `请求失败 (${res.status})`);
+	}
+	return data;
+}
+
+export const api = {
+	getFolders: () => requestJson<{ folders: Folder[] }>("/api/folders"),
+	createFolder: (name: string) =>
+		requestJson<{ folder: Folder }>("/api/folders", {
+			method: "POST",
+			body: JSON.stringify({ name }),
+		}),
+	deleteFolder: (id: string) => requestJson<{ ok: boolean }>(`/api/folders/${id}`, { method: "DELETE" }),
+
+	getFeeds: () => requestJson<{ feeds: Feed[]; counts: FeedCounts }>("/api/feeds"),
+	createFeed: (payload: {
+		feed_url: string;
+		title?: string;
+		folder_id?: string | null;
+		fulltext_mode?: FulltextMode;
+		ai_summary_enabled?: boolean;
+		auto_translate?: boolean;
+	}) =>
+		requestJson<{ feed: Feed; refresh: { status: string; insertedCount: number; error?: string } }>("/api/feeds", {
+			method: "POST",
+			body: JSON.stringify(payload),
+		}),
+	updateFeed: (
+		id: string,
+		payload: Partial<{
+			title: string;
+			folder_id: string | null;
+			fulltext_mode: FulltextMode;
+			ai_summary_enabled: boolean;
+			auto_translate: boolean;
+			is_paused: boolean;
+			fetch_interval_min: number;
+		}>,
+	) =>
+		requestJson<{ feed: Feed }>(`/api/feeds/${id}`, {
+			method: "PATCH",
+			body: JSON.stringify(payload),
+		}),
+	deleteFeed: (id: string) => requestJson<{ ok: boolean }>(`/api/feeds/${id}`, { method: "DELETE" }),
+	refreshFeed: (id: string) =>
+		requestJson<{ result: { status: string; insertedCount: number; error?: string } }>(`/api/feeds/${id}/refresh`, {
+			method: "POST",
+		}),
+	refreshAllFeeds: (force = false) =>
+		requestJson<{ results: Array<{ feedId: string; status: string; insertedCount: number; error?: string }> }>(
+			"/api/feeds/refresh-all",
+			{
+				method: "POST",
+				body: JSON.stringify({ force }),
+			},
+		),
+
+	importOpml: (xml: string) =>
+		requestJson<{ imported: number; skipped: number; total: number }>("/api/opml/import", {
+			method: "POST",
+			body: JSON.stringify({ xml }),
+		}),
+
+	getArticles: (params: {
+		view?: string;
+		feedId?: string | null;
+		folderId?: string | null;
+		q?: string;
+		unreadOnly?: boolean;
+		limit?: number;
+		offset?: number;
+	}) => {
+		const sp = new URLSearchParams();
+		if (params.view) sp.set("view", params.view);
+		if (params.feedId) sp.set("feedId", params.feedId);
+		if (params.folderId) sp.set("folderId", params.folderId);
+		if (params.q) sp.set("q", params.q);
+		if (params.unreadOnly) sp.set("unreadOnly", "true");
+		if (params.limit) sp.set("limit", String(params.limit));
+		if (params.offset) sp.set("offset", String(params.offset));
+		return requestJson<{ articles: ArticleSummary[]; has_more: boolean }>(`/api/articles?${sp.toString()}`);
+	},
+
+	getArticle: (id: string) => requestJson<{ article: ArticleDetail }>(`/api/articles/${id}`),
+	updateArticle: (id: string, payload: { is_read?: boolean; is_starred?: boolean }) =>
+		requestJson<{ ok: boolean }>(`/api/articles/${id}`, {
+			method: "PATCH",
+			body: JSON.stringify(payload),
+		}),
+	markAllRead: (payload: { feedId?: string; folderId?: string; view?: string }) =>
+		requestJson<{ ok: boolean }>("/api/articles/mark-all-read", {
+			method: "POST",
+			body: JSON.stringify(payload),
+		}),
+
+	fetchFulltext: (id: string, preferBrowser = false) =>
+		requestJson<{ result: { status: string; updated: boolean } }>(
+			`/api/articles/${id}/fulltext${preferBrowser ? "?browser=true" : ""}`,
+			{ method: "POST" },
+		),
+	summarizeArticle: (id: string) =>
+		requestJson<{ summary: { title_zh: string | null; tldr: string; points: string[]; tags: string[]; score: number } }>(
+			`/api/articles/${id}/summarize`,
+			{ method: "POST" },
+		),
+
+	/**
+	 * Streams bilingual translation paragraphs via SSE from `/api/articles/:id/translate`.
+	 */
+	async streamTranslateArticle(
+		id: string,
+		options: {
+			force?: boolean;
+			onSegment: (segment: TranslationSegment, index: number, total: number) => void;
+		},
+	): Promise<ArticleTranslation> {
+		const res = await fetch(`/api/articles/${id}/translate${options.force ? "?force=true" : ""}`, {
+			method: "POST",
+			headers: { Accept: "text/event-stream" },
+		});
+		if (!res.ok || !res.body) {
+			const errText = await res.text().catch(() => "");
+			throw new Error(errText || `翻译失败 (${res.status})`);
+		}
+
+		const reader = res.body.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		let finalTranslation: ArticleTranslation | null = null;
+
+		while (true) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+
+			const events = buffer.split("\n\n");
+			buffer = events.pop() || "";
+
+			for (const block of events) {
+				let eventName = "message";
+				let dataStr = "";
+				for (const line of block.split("\n")) {
+					if (line.startsWith("event:")) eventName = line.slice(6).trim();
+					else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+				}
+				if (!dataStr) continue;
+				const parsed = JSON.parse(dataStr);
+				if (eventName === "segment") {
+					options.onSegment(parsed.segment, parsed.index, parsed.total);
+				} else if (eventName === "done") {
+					finalTranslation = parsed as ArticleTranslation;
+				} else if (eventName === "error") {
+					throw new Error(parsed.error || "翻译过程中发生错误");
+				}
+			}
+		}
+
+		if (!finalTranslation) {
+			throw new Error("翻译流提前结束");
+		}
+		return finalTranslation;
+	},
+
+	getDigests: () => requestJson<{ digests: DigestRecord[] }>("/api/digests"),
+	generateDigest: (date?: string) =>
+		requestJson<{ digest: DigestRecord }>("/api/digests/generate", {
+			method: "POST",
+			body: JSON.stringify({ date }),
+		}),
+
+	getSettings: () => requestJson<{ settings: AppSettings; capabilities: Capabilities }>("/api/settings"),
+	updateSettings: (payload: Partial<Record<keyof AppSettings, string>>) =>
+		requestJson<{ settings: AppSettings }>("/api/settings", {
+			method: "PATCH",
+			body: JSON.stringify(payload),
+		}),
+
+	simulateNewsletter: (payload?: { from?: string; subject?: string; html?: string }) =>
+		requestJson<{ result: { feedId: string; articleId: string; title: string; sender: string } }>(
+			"/api/newsletter/simulate",
+			{
+				method: "POST",
+				body: JSON.stringify(payload || {}),
+			},
+		),
+};
+
+export function formatRelativeTime(unixSec: number): string {
+	const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+	if (diff < 60) return "刚刚";
+	if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+	if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+	if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} 天前`;
+	const d = new Date(unixSec * 1000);
+	return `${d.getMonth() + 1}/${d.getDate()}`;
+}

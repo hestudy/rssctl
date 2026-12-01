@@ -1,44 +1,78 @@
 /**
- * For more details on how to configure Wrangler, refer to:
- * https://developers.cloudflare.com/workers/wrangler/configuration/
+ * Cloudflare Workers configuration for cf-rss
+ * Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
  */
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "cf-rss",
-	"main": "src/index.ts",
-	"compatibility_date": "2026-11-29",
+	"main": "src/worker/index.ts",
+	"compatibility_date": "2026-11-30",
 	"compatibility_flags": [
+		"nodejs_compat",
 		"global_fetch_strictly_public"
 	],
 	"assets": {
-		// The path to the directory containing the `index.html` file to be served at `/`
-		"directory": "./public"
+		"not_found_handling": "single-page-application",
+		"run_worker_first": ["/api/*"]
 	},
 	"observability": {
-		"enabled": true
+		"enabled": true,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1
+		},
+		"traces": {
+			"enabled": true,
+			"head_sampling_rate": 0.1
+		}
 	},
-	"upload_source_maps": true
-	/**
-	 * Smart Placement
-	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement
-	 */
-	// "placement": {  "mode": "smart" }
-	/**
-	 * Bindings
-	 * Bindings allow your Worker to interact with resources on the Cloudflare Developer Platform, including
-	 * databases, object storage, AI inference, real-time communication and more.
-	 * https://developers.cloudflare.com/workers/runtime-apis/bindings/
-	 */
-	/**
-	 * Environment Variables
-	 * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
-	 * Note: Use secrets to store sensitive data.
-	 * https://developers.cloudflare.com/workers/configuration/secrets/
-	 */
-	// "vars": {  "MY_VARIABLE": "production_value" }
-	/**
-	 * Service Bindings (communicate between multiple Workers)
-	 * https://developers.cloudflare.com/workers/wrangler/configuration/#service-bindings
-	 */
-	// "services": [  {   "binding": "MY_SERVICE",   "service": "my-service"  } ]
+	"upload_source_maps": true,
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "cf-rss-db",
+			// Replace with your real D1 database_id after running: pnpm wrangler d1 create cf-rss-db
+			"database_id": "00000000-0000-0000-0000-000000000000",
+			"migrations_dir": "migrations"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "BUCKET",
+			"bucket_name": "cf-rss-content"
+		}
+	],
+	"workflows": [
+		{
+			"name": "article-pipeline",
+			"binding": "ARTICLE_PIPELINE",
+			"class_name": "ArticlePipelineWorkflow"
+		}
+	],
+	"ai": {
+		"binding": "AI"
+	},
+	"browser": {
+		"binding": "BROWSER"
+	},
+	"triggers": {
+		"crons": [
+			"*/5 * * * *",
+			"0 0 * * *"
+		]
+	},
+	"vars": {
+		"APP_NAME": "cf-rss",
+		"DEFAULT_AI_MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
+		"AI_GATEWAY_ID": "",
+		"AI_PROVIDER": "workers-ai",
+		"EXTERNAL_AI_BASE_URL": "",
+		"EXTERNAL_AI_MODEL": "",
+		"TARGET_LANGUAGE": "zh-CN",
+		"NEWSLETTER_DOMAIN": ""
+	}
+	// Secrets (set via `pnpm wrangler secret put <NAME>` or `.dev.vars` locally):
+	// - IMAGE_PROXY_SECRET: HMAC key for signing image proxy URLs
+	// - EXTERNAL_AI_API_KEY: Optional API key when using external OpenAI-compatible LLM via AI Gateway
+	// - CF_ACCOUNT_ID / CF_BROWSER_API_TOKEN: Optional for Browser Run Quick Actions REST fallback
 }

@@ -1,0 +1,172 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+	html,
+	body,
+	#root {
+		height: 100%;
+	}
+}
+
+/* Editorial typography for sanitized RSS / Newsletter HTML */
+.article-prose {
+	font-size: 1rem;
+	line-height: 1.8;
+	color: #292524;
+	word-break: break-word;
+}
+
+.dark .article-prose {
+	color: #e7e5e4;
+}
+
+.article-prose h1,
+.article-prose h2,
+.article-prose h3,
+.article-prose h4 {
+	font-weight: 700;
+	line-height: 1.35;
+	margin-top: 1.6em;
+	margin-bottom: 0.6em;
+	color: #1c1917;
+}
+
+.dark .article-prose h1,
+.dark .article-prose h2,
+.dark .article-prose h3,
+.dark .article-prose h4 {
+	color: #fafaf9;
+}
+
+.article-prose h1 {
+	font-size: 1.5rem;
+}
+.article-prose h2 {
+	font-size: 1.25rem;
+}
+.article-prose h3 {
+	font-size: 1.125rem;
+}
+
+.article-prose p {
+	margin-top: 0.9em;
+	margin-bottom: 0.9em;
+}
+
+.article-prose a {
+	color: #ea580c;
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+.dark .article-prose a {
+	color: #fb923c;
+}
+
+.article-prose ul,
+.article-prose ol {
+	margin: 1em 0;
+	padding-left: 1.5em;
+}
+
+.article-prose ul {
+	list-style-type: disc;
+}
+
+.article-prose ol {
+	list-style-type: decimal;
+}
+
+.article-prose li {
+	margin: 0.35em 0;
+}
+
+.article-prose blockquote {
+	border-left: 3px solid #f97316;
+	margin: 1.2em 0;
+	padding: 0.25em 0 0.25em 1em;
+	color: #57534e;
+	font-style: italic;
+}
+
+.dark .article-prose blockquote {
+	color: #a8a29e;
+}
+
+.article-prose pre {
+	background: #1c1917;
+	color: #f5f5f4;
+	padding: 1rem;
+	border-radius: 0.75rem;
+	overflow-x: auto;
+	margin: 1.2em 0;
+	font-size: 0.875rem;
+	line-height: 1.6;
+}
+
+.article-prose code {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 0.875em;
+	background: #f5f5f4;
+	padding: 0.15em 0.35em;
+	border-radius: 0.3rem;
+}
+
+.dark .article-prose code {
+	background: #292524;
+}
+
+.article-prose pre code {
+	background: transparent;
+	padding: 0;
+}
+
+.article-prose img {
+	max-width: 100%;
+	height: auto;
+	border-radius: 0.75rem;
+	margin: 1.2em auto;
+	display: block;
+}
+
+.article-prose figure {
+	margin: 1.25em 0;
+}
+
+.article-prose figcaption {
+	text-align: center;
+	font-size: 0.85rem;
+	color: #78716c;
+	margin-top: 0.5rem;
+}
+
+.article-prose table {
+	width: 100%;
+	border-collapse: collapse;
+	margin: 1.2em 0;
+	font-size: 0.9rem;
+}
+
+.article-prose th,
+.article-prose td {
+	border: 1px solid #e7e5e4;
+	padding: 0.5rem 0.75rem;
+	text-align: left;
+}
+
+.dark .article-prose th,
+.dark .article-prose td {
+	border-color: #292524;
+}
+
+.article-prose hr {
+	border: none;
+	border-top: 1px solid #e7e5e4;
+	margin: 1.8em 0;
+}
+
+.dark .article-prose hr {
+	border-top-color: #292524;
+}

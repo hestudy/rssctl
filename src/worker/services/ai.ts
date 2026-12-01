@@ -1,0 +1,466 @@
+import type { AppSettings, ArticleTranslation, DigestRecord, TranslationSegment } from "../../shared/types";
+import { extractTranslatableParagraphs, htmlToPlainText } from "./sanitizer";
+import { getAppSettings } from "./settings";
+
+interface ChatMessage {
+	role: "system" | "user" | "assistant";
+	content: string;
+}
+
+export interface ArticleSummaryOutput {
+	title_zh: string | null;
+	tldr: string;
+	points: string[];
+	tags: string[];
+	score: number;
+}
+
+async function runLlmCompletion(
+	env: Env,
+	settings: AppSettings,
+	messages: ChatMessage[],
+	options: { maxTokens?: number; temperature?: number } = {},
+): Promise<{ text: string; model: string }> {
+	const maxTokens = options.maxTokens ?? 700;
+	const temperature = options.temperature ?? 0.2;
+
+	// Provider 1: External OpenAI-compatible API (DeepSeek / Gemini / OpenAI / Cloudflare AI Gateway)
+	if (settings.ai_provider === "openai-compatible" && settings.external_ai_base_url && env.EXTERNAL_AI_API_KEY) {
+		const model = settings.external_ai_model || "deepseek-chat";
+		const endpoint = `${settings.external_ai_base_url.replace(/\/+$/, "")}/chat/completions`;
+		const res = await fetch(endpoint, {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${env.EXTERNAL_AI_API_KEY}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				model,
+				messages,
+				max_tokens: maxTokens,
+				temperature,
+			}),
+			signal: AbortSignal.timeout(45_000),
+		});
+
+		if (!res.ok) {
+			const errText = await res.text().catch(() => "");
+			throw new Error(`External AI HTTP ${res.status}: ${errText.slice(0, 200)}`);
+		}
+
+		const data = (await res.json()) as {
+			choices?: Array<{ message?: { content?: string } }>;
+		};
+		const content = data.choices?.[0]?.message?.content?.trim() || "";
+		if (!content) throw new Error("Empty completion from external AI provider");
+		return { text: content, model };
+	}
+
+	// Provider 2 (Default / Free Tier): Cloudflare Workers AI binding (optionally routed via AI Gateway)
+	const model = settings.ai_model || env.DEFAULT_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fast";
+	const aiOptions = env.AI_GATEWAY_ID ? { gateway: { id: env.AI_GATEWAY_ID } } : undefined;
+
+	const rawResult = (await env.AI.run(
+		model as keyof AiModels,
+		{
+			messages,
+			max_tokens: maxTokens,
+			temperature,
+		} as Record<string, unknown>,
+		aiOptions,
+	)) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+
+	const text = (rawResult?.response || rawResult?.choices?.[0]?.message?.content || "").trim();
+	if (!text) {
+		throw new Error("Empty response from Workers AI");
+	}
+	return { text, model };
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+	const cleaned = raw
+		.replace(/^```(?:json)?\s*/i, "")
+		.replace(/\s*```\s*$/i, "")
+		.trim();
+	const start = cleaned.indexOf("{");
+	const end = cleaned.lastIndexOf("}");
+	if (start === -1 || end === -1 || end <= start) return null;
+	try {
+		return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+	} catch {
+		return null;
+	}
+}
+
+export async function summarizeArticleContent(
+	env: Env,
+	article: { id: string; title: string; contentHtml: string; url?: string | null },
+): Promise<ArticleSummaryOutput> {
+	const settings = await getAppSettings(env);
+	const plain = htmlToPlainText(article.contentHtml).slice(0, 8000);
+	const targetLang = settings.target_language || "zh-CN";
+
+	const systemPrompt = `You are a concise, high-signal tech & news reading assistant.
+Analyze the article and return ONLY a valid JSON object (no markdown fences, no extra prose) with this exact schema:
+{
+  "title_zh": "Translate title into ${targetLang} if original is not already in ${targetLang}, otherwise null",
+  "tldr": "1-2 sentence sharp summary in ${targetLang}",
+  "points": ["key takeaway 1 in ${targetLang}", "key takeaway 2", "key takeaway 3"],
+  "tags": ["1 to 3 concise tags"],
+  "score": 4
+}
+Scoring rubric (integer 1-5):
+5 = Must-read deep insight, original research, or major release
+4 = High-value practical engineering / analysis
+3 = Standard news or useful update
+2 = Brief link post, routine announcement, or thin commentary
+1 = Promotional, clickbait, or subscription confirmation`;
+
+	const userPrompt = `Title: ${article.title}\nURL: ${article.url || "N/A"}\n\nContent:\n${plain || article.title}`;
+
+	const { text } = await runLlmCompletion(
+		env,
+		settings,
+		[
+			{ role: "system", content: systemPrompt },
+			{ role: "user", content: userPrompt },
+		],
+		{ maxTokens: 650, temperature: 0.2 },
+	);
+
+	const parsed = extractJsonObject(text);
+	if (!parsed) {
+		return {
+			title_zh: null,
+			tldr: text.slice(0, 320),
+			points: [],
+			tags: [],
+			score: 3,
+		};
+	}
+
+	const rawScore = Number(parsed.score);
+	const score = Number.isFinite(rawScore) ? Math.min(5, Math.max(1, Math.round(rawScore))) : 3;
+	const points = Array.isArray(parsed.points)
+		? parsed.points.map((p) => String(p).trim()).filter(Boolean).slice(0, 5)
+		: [];
+	const tags = Array.isArray(parsed.tags)
+		? parsed.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 4)
+		: [];
+	const titleZh =
+		typeof parsed.title_zh === "string" && parsed.title_zh.trim() && parsed.title_zh.trim() !== article.title.trim()
+			? parsed.title_zh.trim()
+			: null;
+
+	return {
+		title_zh: titleZh,
+		tldr: typeof parsed.tldr === "string" && parsed.tldr.trim() ? parsed.tldr.trim() : text.slice(0, 300),
+		points,
+		tags,
+		score,
+	};
+}
+
+export async function enrichArticleWithAi(env: Env, articleId: string): Promise<ArticleSummaryOutput> {
+	const article = await env.DB.prepare(
+		"SELECT id, title, url, content_r2_key, excerpt FROM articles WHERE id = ?",
+	)
+		.bind(articleId)
+		.first<{
+			id: string;
+			title: string;
+			url: string | null;
+			content_r2_key: string | null;
+			excerpt: string;
+		}>();
+
+	if (!article) throw new Error(`Article ${articleId} not found`);
+
+	await env.DB.prepare("UPDATE articles SET ai_status = 'processing', ai_error = NULL WHERE id = ?")
+		.bind(articleId)
+		.run();
+
+	try {
+		const obj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
+		const contentHtml = obj ? await obj.text() : `<p>${article.excerpt}</p>`;
+
+		const result = await summarizeArticleContent(env, {
+			id: article.id,
+			title: article.title,
+			url: article.url,
+			contentHtml,
+		});
+
+		await env.DB.prepare(
+			`UPDATE articles SET
+				title_zh = ?,
+				ai_tldr = ?,
+				ai_points_json = ?,
+				ai_tags_json = ?,
+				ai_score = ?,
+				ai_status = 'done',
+				ai_error = NULL
+			WHERE id = ?`,
+		)
+			.bind(
+				result.title_zh,
+				result.tldr,
+				JSON.stringify(result.points),
+				JSON.stringify(result.tags),
+				result.score,
+				articleId,
+			)
+			.run();
+
+		return result;
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		await env.DB.prepare("UPDATE articles SET ai_status = 'failed', ai_error = ? WHERE id = ?")
+			.bind(msg.slice(0, 400), articleId)
+			.run();
+		throw err;
+	}
+}
+
+export async function translateArticleBilingual(
+	env: Env,
+	articleId: string,
+	options: { force?: boolean; onSegment?: (segment: TranslationSegment, index: number, total: number) => Promise<void> } = {},
+): Promise<ArticleTranslation> {
+	const settings = await getAppSettings(env);
+	const targetLanguage = settings.target_language || "zh-CN";
+
+	const article = await env.DB.prepare(
+		"SELECT id, feed_id, title, content_r2_key, translation_r2_key, excerpt FROM articles WHERE id = ?",
+	)
+		.bind(articleId)
+		.first<{
+			id: string;
+			feed_id: string;
+			title: string;
+			content_r2_key: string | null;
+			translation_r2_key: string | null;
+			excerpt: string;
+		}>();
+
+	if (!article) throw new Error(`Article ${articleId} not found`);
+
+	// Return cached translation from R2 when available
+	if (!options.force && article.translation_r2_key) {
+		const cachedObj = await env.BUCKET.get(article.translation_r2_key);
+		if (cachedObj) {
+			const cached = (await cachedObj.json()) as ArticleTranslation;
+			if (options.onSegment) {
+				for (let i = 0; i < cached.segments.length; i++) {
+					await options.onSegment(cached.segments[i], i, cached.segments.length);
+				}
+			}
+			return cached;
+		}
+	}
+
+	const contentObj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
+	const html = contentObj ? await contentObj.text() : `<p>${article.excerpt}</p>`;
+	const paragraphs = extractTranslatableParagraphs(html, 48);
+
+	if (paragraphs.length === 0) {
+		const emptyTranslation: ArticleTranslation = {
+			target_language: targetLanguage,
+			model: settings.ai_model,
+			translated_at: Math.floor(Date.now() / 1000),
+			segments: [],
+		};
+		return emptyTranslation;
+	}
+
+	const segments: TranslationSegment[] = [];
+	let usedModel = settings.ai_model;
+	const batchSize = 4;
+
+	for (let start = 0; start < paragraphs.length; start += batchSize) {
+		const batch = paragraphs.slice(start, start + batchSize);
+		const numberedInput = batch.map((p, i) => `[${i}] ${p}`).join("\n\n");
+
+		const { text, model } = await runLlmCompletion(
+			env,
+			settings,
+			[
+				{
+					role: "system",
+					content: `You are a professional technical & editorial translator. Translate each numbered paragraph into natural, accurate ${targetLanguage}. Return ONLY a valid JSON object: {"translations": ["translated 0", "translated 1", ...]} with the exact same length and order as the input paragraphs.`,
+				},
+				{ role: "user", content: numberedInput },
+			],
+			{ maxTokens: 1400, temperature: 0.15 },
+		);
+		usedModel = model;
+
+		const parsed = extractJsonObject(text);
+		const translatedList = Array.isArray(parsed?.translations)
+			? parsed.translations.map((item) => String(item).trim())
+			: text.split(/\n{2,}/).map((s) => s.replace(/^\[\d+\]\s*/, "").trim());
+
+		for (let i = 0; i < batch.length; i++) {
+			const segment: TranslationSegment = {
+				original: batch[i],
+				translated: translatedList[i] || batch[i],
+			};
+			segments.push(segment);
+			if (options.onSegment) {
+				await options.onSegment(segment, start + i, paragraphs.length);
+			}
+		}
+	}
+
+	const result: ArticleTranslation = {
+		target_language: targetLanguage,
+		model: usedModel,
+		translated_at: Math.floor(Date.now() / 1000),
+		segments,
+	};
+
+	const translationKey = `articles/${article.feed_id}/${article.id}/translation-${targetLanguage}.json`;
+	await env.BUCKET.put(translationKey, JSON.stringify(result), {
+		httpMetadata: { contentType: "application/json; charset=utf-8" },
+	});
+
+	await env.DB.prepare("UPDATE articles SET translation_r2_key = ? WHERE id = ?")
+		.bind(translationKey, articleId)
+		.run();
+
+	return result;
+}
+
+export async function generateDailyDigest(env: Env, dateStr?: string): Promise<DigestRecord> {
+	const settings = await getAppSettings(env);
+	const now = Math.floor(Date.now() / 1000);
+	const digestDate = dateStr || new Date(now * 1000).toISOString().slice(0, 10);
+	const since = now - 24 * 60 * 60;
+	const minScore = Math.max(1, Math.min(5, Number(settings.digest_min_score) || 4));
+
+	let { results: articles } = await env.DB.prepare(
+		`SELECT a.id, a.title, a.title_zh, a.url, a.ai_tldr, a.ai_score, a.excerpt, f.title AS feed_title
+		 FROM articles a
+		 JOIN feeds f ON f.id = a.feed_id
+		 WHERE a.fetched_at >= ? AND COALESCE(a.ai_score, 3) >= ?
+		 ORDER BY COALESCE(a.ai_score, 3) DESC, a.published_at DESC
+		 LIMIT 25`,
+	)
+		.bind(since, minScore)
+		.all<{
+			id: string;
+			title: string;
+			title_zh: string | null;
+			url: string | null;
+			ai_tldr: string | null;
+			ai_score: number | null;
+			excerpt: string;
+			feed_title: string;
+		}>();
+
+	// If no high-score articles yet, fall back to latest 15 articles so digest is still useful
+	if (articles.length === 0) {
+		const fallback = await env.DB.prepare(
+			`SELECT a.id, a.title, a.title_zh, a.url, a.ai_tldr, a.ai_score, a.excerpt, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 ORDER BY a.published_at DESC
+			 LIMIT 15`,
+		).all<{
+			id: string;
+			title: string;
+			title_zh: string | null;
+			url: string | null;
+			ai_tldr: string | null;
+			ai_score: number | null;
+			excerpt: string;
+			feed_title: string;
+		}>();
+		articles = fallback.results;
+	}
+
+	const articleIds = articles.map((a) => a.id);
+	const title = `${digestDate} 每日信息简报`;
+
+	if (articles.length === 0) {
+		const emptyMd = `# ${title}\n\n过去 24 小时暂无新增订阅内容。`;
+		const id = crypto.randomUUID();
+		await env.DB.prepare(
+			`INSERT INTO digests (id, digest_date, title, content_md, article_ids_json, article_count, created_at)
+			 VALUES (?, ?, ?, ?, '[]', 0, ?)
+			 ON CONFLICT(digest_date) DO UPDATE SET content_md = excluded.content_md, created_at = excluded.created_at`,
+		)
+			.bind(id, digestDate, title, emptyMd, now)
+			.run();
+		return {
+			id,
+			digest_date: digestDate,
+			title,
+			content_md: emptyMd,
+			article_ids: [],
+			article_count: 0,
+			created_at: now,
+		};
+	}
+
+	const inputList = articles
+		.map(
+			(a, idx) =>
+				`${idx + 1}. [${a.feed_title}] ${a.title_zh || a.title}${a.ai_score ? ` (评分 ${a.ai_score}/5)` : ""}\n   摘要: ${a.ai_tldr || a.excerpt}\n   链接: ${a.url || "N/A"}`,
+		)
+		.join("\n\n");
+
+	let contentMd: string;
+	try {
+		const { text } = await runLlmCompletion(
+			env,
+			settings,
+			[
+				{
+					role: "system",
+					content: `你是一位资深科技与行业晨报编辑。请根据下面过去 24 小时的精选文章，用 ${settings.target_language || "zh-CN"} 撰写一份结构清晰的 Markdown 每日简报：
+- 开头用 2~3 句话概括今天最值得关注的趋势
+- 按主题分组（如「AI 与模型」「工程与架构」「行业动态」「精选深度」等）
+- 每条精选包含可点击的 Markdown 标题链接、来源和一句话核心价值
+- 风格精炼、信息密度高，避免空话。`,
+				},
+				{ role: "user", content: inputList },
+			],
+			{ maxTokens: 1400, temperature: 0.3 },
+		);
+		contentMd = text;
+	} catch {
+		// Graceful non-AI fallback when running offline without Workers AI
+		contentMd = `# ${title}\n\n> AI 简报生成暂不可用，以下为精选文章汇总：\n\n` +
+			articles
+				.map(
+					(a) =>
+						`- **${a.url ? `[${a.title_zh || a.title}](${a.url})` : a.title_zh || a.title}**（${a.feed_title}）\n  ${a.ai_tldr || a.excerpt}`,
+				)
+				.join("\n\n");
+	}
+
+	const id = crypto.randomUUID();
+	await env.DB.prepare(
+		`INSERT INTO digests (id, digest_date, title, content_md, article_ids_json, article_count, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(digest_date) DO UPDATE SET
+			title = excluded.title,
+			content_md = excluded.content_md,
+			article_ids_json = excluded.article_ids_json,
+			article_count = excluded.article_count,
+			created_at = excluded.created_at`,
+	)
+		.bind(id, digestDate, title, contentMd, JSON.stringify(articleIds), articleIds.length, now)
+		.run();
+
+	return {
+		id,
+		digest_date: digestDate,
+		title,
+		content_md: contentMd,
+		article_ids: articleIds,
+		article_count: articleIds.length,
+		created_at: now,
+	};
+}
