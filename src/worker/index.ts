@@ -1,7 +1,8 @@
 import app from "./app";
-import { generateDailyDigest } from "./services/ai";
+import { drainPendingBatchTitleTranslations, generateDailyDigest } from "./services/ai";
 import { ingestNewsletterEmail } from "./services/email-ingest";
 import { refreshDueFeeds } from "./services/rss-fetcher";
+import { getAppSettings, getDailyAutoAiUsage } from "./services/settings";
 
 export { ArticlePipelineWorkflow } from "./workflows/article-pipeline";
 
@@ -36,30 +37,51 @@ export default {
 		const results = await refreshDueFeeds(env, 12);
 		const inserted = results.reduce((sum, r) => sum + r.insertedCount, 0);
 
-		// Gently drain up to 6 recent pending AI summaries per tick (published within last 14 days)
-		const cutoff = Math.floor(Date.now() / 1000) - 14 * 86400;
-		const { results: pendingRows } = await env.DB.prepare(
-			`SELECT a.id, a.feed_id FROM articles a
-			 JOIN feeds f ON f.id = a.feed_id
-			 WHERE a.ai_status = 'pending' AND f.ai_summary_enabled = 1 AND a.published_at >= ?
-			 ORDER BY a.published_at DESC
-			 LIMIT 6`,
-		)
-			.bind(cutoff)
-			.all<{ id: string; feed_id: string }>();
+		// Gently drain up to 6 recent pending AI summaries per tick (respecting global toggle & daily cap)
+		const settings = await getAppSettings(env);
+		const usage = await getDailyAutoAiUsage(env, settings);
+		const remainingQuota = usage.limit > 0 ? Math.max(0, usage.limit - usage.used) : 6;
+		const requeueLimit = settings.ai_enabled === "true" ? Math.min(6, remainingQuota) : 0;
 
 		let requeued = 0;
-		for (const row of pendingRows) {
-			try {
-				await env.ARTICLE_PIPELINE.create({
-					id: `retry-${row.id.slice(0, 24)}-${Math.floor(Date.now() / 60000)}`,
-					params: { articleId: row.id, feedId: row.feed_id, forceAi: true },
-				});
-				await env.DB.prepare("UPDATE articles SET ai_status = 'processing' WHERE id = ?").bind(row.id).run();
-				requeued++;
-			} catch {
-				// ignore duplicate or quota transient error; will retry next tick
+		if (requeueLimit > 0) {
+			const cutoff = Math.floor(Date.now() / 1000) - 14 * 86400;
+			const { results: pendingRows } = await env.DB.prepare(
+				`SELECT a.id, a.feed_id FROM articles a
+				 JOIN feeds f ON f.id = a.feed_id
+				 WHERE a.ai_status = 'pending' AND f.ai_summary_enabled = 1 AND a.published_at >= ?
+				 ORDER BY a.published_at DESC
+				 LIMIT ?`,
+			)
+				.bind(cutoff, requeueLimit)
+				.all<{ id: string; feed_id: string }>();
+
+			for (const row of pendingRows) {
+				try {
+					await env.ARTICLE_PIPELINE.create({
+						id: `retry-${row.id.slice(0, 24)}-${Math.floor(Date.now() / 60000)}`,
+						params: { articleId: row.id, feedId: row.feed_id },
+					});
+					await env.DB.prepare("UPDATE articles SET ai_status = 'processing' WHERE id = ?").bind(row.id).run();
+					requeued++;
+				} catch {
+					// ignore duplicate or quota transient error; will retry next tick
+				}
 			}
+		}
+
+		// Batch-translate recent foreign titles that skipped full AI summary (fast-news feeds or short posts)
+		let batchTranslated = 0;
+		try {
+			const bt = await drainPendingBatchTitleTranslations(env, 20);
+			batchTranslated = bt.translatedCount;
+		} catch (btErr) {
+			console.error(
+				JSON.stringify({
+					message: "cron batch title translation failed",
+					error: btErr instanceof Error ? btErr.message : String(btErr),
+				}),
+			);
 		}
 
 		console.log(
@@ -68,6 +90,9 @@ export default {
 				checked: results.length,
 				inserted,
 				requeued,
+				batchTranslated,
+				dailyAiUsed: usage.used,
+				dailyAiLimit: usage.limit,
 				errors: results.filter((r) => r.status === "error").length,
 			}),
 		);

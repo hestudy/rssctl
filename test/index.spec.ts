@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { isFastNewsFolderName } from "../src/worker/routes/feeds";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
 import { generateOpml, parseFeedText, parseOpml } from "../src/worker/services/rss-fetcher";
-import { createExcerpt, extractTranslatableParagraphs, sanitizeHtml } from "../src/worker/services/sanitizer";
+import {
+	countEffectiveWords,
+	createExcerpt,
+	extractTranslatableParagraphs,
+	needsTitleTranslation,
+	sanitizeHtml,
+} from "../src/worker/services/sanitizer";
+import { parseNonNegativeInt } from "../src/worker/services/settings";
 
 describe("RSS / Atom / JSON Feed parser", () => {
 	it("parses RSS 2.0 feed", () => {
@@ -134,5 +142,38 @@ describe("Security: HMAC proxy signing, SSRF guard, HTMLRewriter sanitizer", () 
 		expect(createExcerpt(html, 40)).toContain("Cloudflare Workers");
 		const paragraphs = extractTranslatableParagraphs(html);
 		expect(paragraphs).toHaveLength(2);
+	});
+});
+
+describe("AI quota guardrails: word count, title translation, and fast-news folder detection", () => {
+	it("counts mixed CJK and English effective words accurately", () => {
+		expect(countEffectiveWords("<p>Hello world from Cloudflare Workers!</p>")).toBe(5);
+		expect(countEffectiveWords("<p>今天天气很好，适合写 TypeScript 代码。</p>")).toBe(12);
+		expect(countEffectiveWords("   ")).toBe(0);
+	});
+
+	it("detects which titles need translation into target language", () => {
+		expect(needsTitleTranslation("OpenAI announces GPT-5.2 with lower latency", "zh-CN")).toBe(true);
+		expect(needsTitleTranslation("Cloudflare Workers 免费额度与最佳实践指南", "zh-CN")).toBe(false);
+		expect(needsTitleTranslation("React 19 正式发布，带来全新编译器", "zh-CN")).toBe(false);
+		expect(needsTitleTranslation("React 19 正式发布", "en")).toBe(true);
+		expect(needsTitleTranslation("React 19 released today", "en")).toBe(false);
+	});
+
+	it("identifies fast-news/forum/social folder names for default quota-saving policy", () => {
+		expect(isFastNewsFolderName("时讯与快讯")).toBe(true);
+		expect(isFastNewsFolderName("论坛即时热点")).toBe(true);
+		expect(isFastNewsFolderName("社交与类推特动态")).toBe(true);
+		expect(isFastNewsFolderName("Breaking News")).toBe(true);
+		expect(isFastNewsFolderName("AI 与前沿")).toBe(false);
+		expect(isFastNewsFolderName("前端与 Web")).toBe(false);
+	});
+
+	it("clamps non-negative integer settings cleanly", () => {
+		expect(parseNonNegativeInt("300", 100)).toBe(300);
+		expect(parseNonNegativeInt("0", 100)).toBe(0);
+		expect(parseNonNegativeInt("-5", 100)).toBe(100);
+		expect(parseNonNegativeInt("abc", 150)).toBe(150);
+		expect(parseNonNegativeInt("999999", 150, 10000)).toBe(10000);
 	});
 });

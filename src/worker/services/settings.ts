@@ -1,4 +1,18 @@
-import type { AppSettings, FulltextMode } from "../../shared/types";
+import type { AppSettings, DailyAiUsage, FulltextMode } from "../../shared/types";
+
+export const DEFAULT_AI_MIN_WORDS = 300;
+export const DEFAULT_AI_DAILY_LIMIT = 150;
+
+export function getTodayUtcDateKey(nowMs = Date.now()): string {
+	return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function parseNonNegativeInt(raw: string | undefined, fallback: number, max = 100_000): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const n = Number.parseInt(raw.trim(), 10);
+	if (!Number.isFinite(n) || n < 0) return fallback;
+	return Math.min(max, n);
+}
 
 export async function getAppSettings(env: Env): Promise<AppSettings> {
 	const rows = await env.DB.prepare("SELECT key, value FROM settings").all<{
@@ -26,7 +40,46 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 		newsletter_address:
 			map.get("newsletter_address") ||
 			(env.NEWSLETTER_DOMAIN ? `news@${env.NEWSLETTER_DOMAIN}` : "news@yourdomain.com"),
+		ai_min_words: String(parseNonNegativeInt(map.get("ai_min_words"), DEFAULT_AI_MIN_WORDS, 20_000)),
+		ai_daily_limit: String(parseNonNegativeInt(map.get("ai_daily_limit"), DEFAULT_AI_DAILY_LIMIT, 10_000)),
+		batch_title_translate: map.get("batch_title_translate") ?? "true",
 	};
+}
+
+export async function getDailyAutoAiUsage(env: Env, settings?: AppSettings): Promise<DailyAiUsage> {
+	const resolved = settings || (await getAppSettings(env));
+	const date = getTodayUtcDateKey();
+	const usageKey = `ai_daily_usage_${date}`;
+	const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+		.bind(usageKey)
+		.first<{ value: string }>();
+
+	return {
+		date,
+		used: parseNonNegativeInt(row?.value, 0, 1_000_000),
+		limit: parseNonNegativeInt(resolved.ai_daily_limit, DEFAULT_AI_DAILY_LIMIT, 10_000),
+	};
+}
+
+export async function incrementDailyAutoAiUsage(env: Env, delta = 1): Promise<number> {
+	const safeDelta = Math.max(1, Math.round(delta));
+	const date = getTodayUtcDateKey();
+	const usageKey = `ai_daily_usage_${date}`;
+	const now = Math.floor(Date.now() / 1000);
+
+	await env.DB.prepare(
+		`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET
+			value = CAST(CAST(value AS INTEGER) + ? AS TEXT),
+			updated_at = excluded.updated_at`,
+	)
+		.bind(usageKey, String(safeDelta), now, safeDelta)
+		.run();
+
+	const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+		.bind(usageKey)
+		.first<{ value: string }>();
+	return parseNonNegativeInt(row?.value, safeDelta, 1_000_000);
 }
 
 export async function updateAppSettings(
@@ -43,16 +96,27 @@ export async function updateAppSettings(
 		"digest_min_score",
 		"default_fulltext_mode",
 		"newsletter_address",
+		"ai_min_words",
+		"ai_daily_limit",
+		"batch_title_translate",
 	]);
 
 	const statements: D1PreparedStatement[] = [];
 	const now = Math.floor(Date.now() / 1000);
 	for (const [key, value] of Object.entries(updates)) {
 		if (!allowedKeys.has(key) || typeof value !== "string") continue;
+		let normalized = value.trim();
+		if (key === "ai_min_words") {
+			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_MIN_WORDS, 20_000));
+		} else if (key === "ai_daily_limit") {
+			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_DAILY_LIMIT, 10_000));
+		} else if (key === "batch_title_translate" || key === "ai_enabled") {
+			normalized = normalized === "false" ? "false" : "true";
+		}
 		statements.push(
 			env.DB.prepare(
 				"INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-			).bind(key, value.trim(), now),
+			).bind(key, normalized, now),
 		);
 	}
 

@@ -164,6 +164,49 @@ export function createExcerpt(htmlOrText: string, maxLength = 260): string {
 }
 
 /**
+ * Counts effective reading words across mixed CJK + Latin text.
+ * Each CJK character counts as 1 word, and each Latin/alphanumeric token counts as 1 word.
+ */
+export function countEffectiveWords(htmlOrText: string): number {
+	const plain = htmlToPlainText(htmlOrText).trim();
+	if (!plain) return 0;
+
+	const cjkMatches = plain.match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+	const cjkCount = cjkMatches ? cjkMatches.length : 0;
+
+	const withoutCjk = plain.replace(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, " ");
+	const latinWords = withoutCjk.match(/[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*/g);
+	const latinCount = latinWords ? latinWords.length : 0;
+
+	return cjkCount + latinCount;
+}
+
+/**
+ * Checks whether an article title likely needs translation into the user's target language.
+ */
+export function needsTitleTranslation(title: string, targetLanguage = "zh-CN"): boolean {
+	const trimmed = title.trim();
+	if (!trimmed || trimmed.length < 4) return false;
+
+	const cjkCount = (trimmed.match(/[\u3400-\u4dbf\u4e00-\u9fff]/g) || []).length;
+	const latinCount = (trimmed.match(/[A-Za-z]/g) || []).length;
+	const meaningful = cjkCount + latinCount;
+	if (meaningful === 0) return false;
+
+	if (/^zh/i.test(targetLanguage)) {
+		// Already predominantly Chinese -> no translation needed
+		if (cjkCount >= 4 && cjkCount / meaningful >= 0.25) return false;
+		return latinCount >= 4;
+	}
+
+	if (/^en/i.test(targetLanguage)) {
+		return cjkCount >= 2;
+	}
+
+	return true;
+}
+
+/**
  * Extracts clean text paragraphs from sanitized HTML for bilingual translation.
  */
 export function extractTranslatableParagraphs(html: string, maxParagraphs = 60): string[] {

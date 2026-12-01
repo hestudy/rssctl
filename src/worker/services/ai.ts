@@ -1,6 +1,17 @@
 import type { AppSettings, ArticleTranslation, DigestRecord, TranslationSegment } from "../../shared/types";
-import { extractTranslatableParagraphs, htmlToPlainText } from "./sanitizer";
-import { getAppSettings } from "./settings";
+import {
+	countEffectiveWords,
+	extractTranslatableParagraphs,
+	htmlToPlainText,
+	needsTitleTranslation,
+} from "./sanitizer";
+import {
+	DEFAULT_AI_MIN_WORDS,
+	getAppSettings,
+	getDailyAutoAiUsage,
+	incrementDailyAutoAiUsage,
+	parseNonNegativeInt,
+} from "./settings";
 
 interface ChatMessage {
 	role: "system" | "user" | "assistant";
@@ -229,6 +240,175 @@ export async function enrichArticleWithAi(env: Env, articleId: string): Promise<
 			.run();
 		throw err;
 	}
+}
+
+export type AutoAiEnrichResult =
+	| { skipped: false; summary: ArticleSummaryOutput; wordCount: number }
+	| { skipped: true; reason: "disabled" | "daily_limit" | "too_short"; wordCount?: number };
+
+export async function enrichArticleIfEligible(
+	env: Env,
+	articleId: string,
+	options: { force?: boolean } = {},
+): Promise<AutoAiEnrichResult> {
+	if (options.force) {
+		const summary = await enrichArticleWithAi(env, articleId);
+		return { skipped: false, summary, wordCount: 0 };
+	}
+
+	const settings = await getAppSettings(env);
+	if (settings.ai_enabled !== "true") {
+		await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+			.bind(articleId)
+			.run();
+		return { skipped: true, reason: "disabled" };
+	}
+
+	const usage = await getDailyAutoAiUsage(env, settings);
+	if (usage.limit > 0 && usage.used >= usage.limit) {
+		await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+			.bind(articleId)
+			.run();
+		return { skipped: true, reason: "daily_limit" };
+	}
+
+	const article = await env.DB.prepare("SELECT id, content_r2_key, excerpt FROM articles WHERE id = ?")
+		.bind(articleId)
+		.first<{ id: string; content_r2_key: string | null; excerpt: string }>();
+	if (!article) throw new Error(`Article ${articleId} not found`);
+
+	const obj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
+	const contentHtml = obj ? await obj.text() : `<p>${article.excerpt}</p>`;
+	const wordCount = countEffectiveWords(contentHtml);
+	const minWords = parseNonNegativeInt(settings.ai_min_words, DEFAULT_AI_MIN_WORDS, 20_000);
+
+	if (minWords > 0 && wordCount < minWords) {
+		await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+			.bind(articleId)
+			.run();
+		return { skipped: true, reason: "too_short", wordCount };
+	}
+
+	const summary = await enrichArticleWithAi(env, articleId);
+	await incrementDailyAutoAiUsage(env, 1).catch(() => {});
+	return { skipped: false, summary, wordCount };
+}
+
+/**
+ * Translates up to 20 short/fast-news article titles in a single LLM call
+ * (~15x cheaper than per-article summaries) and writes back `articles.title_zh`.
+ */
+export async function batchTranslateArticleTitles(
+	env: Env,
+	items: Array<{ id: string; title: string }>,
+	options: { force?: boolean } = {},
+): Promise<{ translatedCount: number; skippedReason?: string }> {
+	if (items.length === 0) return { translatedCount: 0 };
+
+	const settings = await getAppSettings(env);
+	if (!options.force) {
+		if (settings.ai_enabled !== "true" || settings.batch_title_translate !== "true") {
+			return { translatedCount: 0, skippedReason: "disabled" };
+		}
+		const usage = await getDailyAutoAiUsage(env, settings);
+		if (usage.limit > 0 && usage.used >= usage.limit) {
+			return { translatedCount: 0, skippedReason: "daily_limit" };
+		}
+	}
+
+	const targetLang = settings.target_language || "zh-CN";
+	const candidates = items
+		.filter((item) => needsTitleTranslation(item.title, targetLang))
+		.slice(0, 20);
+	if (candidates.length === 0) return { translatedCount: 0 };
+
+	const numberedInput = candidates.map((c, idx) => `${idx + 1}. ${c.title.replace(/\s+/g, " ").trim()}`).join("\n");
+	const systemPrompt = `You are a concise tech & news headline translator.
+Translate each numbered headline into natural, accurate ${targetLang}.
+Return ONLY a valid JSON object (no markdown fences, no extra prose) mapping each item number string to its translated headline:
+{"translations":{"1":"...","2":"..."}}
+Keep proper nouns, product names, and acronyms (AI, LLM, API, React, Cloudflare, etc.) intact where natural.`;
+
+	const { text } = await runLlmCompletion(
+		env,
+		settings,
+		[
+			{ role: "system", content: systemPrompt },
+			{ role: "user", content: numberedInput },
+		],
+		{ maxTokens: Math.min(1200, 120 + candidates.length * 45), temperature: 0.1, jsonMode: true },
+	);
+
+	const parsed = extractJsonObject(text);
+	if (!parsed) {
+		return { translatedCount: 0, skippedReason: "malformed_json" };
+	}
+
+	const rawMap =
+		parsed.translations && typeof parsed.translations === "object" && !Array.isArray(parsed.translations)
+			? (parsed.translations as Record<string, unknown>)
+			: parsed;
+
+	const statements: D1PreparedStatement[] = [];
+	for (let i = 0; i < candidates.length; i++) {
+		const candidate = candidates[i];
+		const translated = rawMap[String(i + 1)];
+		if (typeof translated !== "string") continue;
+		const clean = translated.trim();
+		if (!clean || clean === candidate.title.trim()) continue;
+		statements.push(
+			env.DB.prepare("UPDATE articles SET title_zh = ? WHERE id = ? AND (title_zh IS NULL OR title_zh = '')").bind(
+				clean.slice(0, 280),
+				candidate.id,
+			),
+		);
+	}
+
+	if (statements.length > 0) {
+		await env.DB.batch(statements);
+	}
+	if (!options.force) {
+		await incrementDailyAutoAiUsage(env, 1).catch(() => {});
+	}
+
+	return { translatedCount: statements.length };
+}
+
+/**
+ * Finds recent skipped articles (fast-news feeds or short articles below word threshold)
+ * that still lack `title_zh` and translates them in one batched LLM call.
+ */
+export async function drainPendingBatchTitleTranslations(
+	env: Env,
+	limit = 20,
+): Promise<{ translatedCount: number; skippedReason?: string }> {
+	const settings = await getAppSettings(env);
+	if (settings.ai_enabled !== "true" || settings.batch_title_translate !== "true") {
+		return { translatedCount: 0, skippedReason: "disabled" };
+	}
+
+	const usage = await getDailyAutoAiUsage(env, settings);
+	if (usage.limit > 0 && usage.used >= usage.limit) {
+		return { translatedCount: 0, skippedReason: "daily_limit" };
+	}
+
+	const targetLang = settings.target_language || "zh-CN";
+	const cutoff = Math.floor(Date.now() / 1000) - 72 * 3600;
+	const { results } = await env.DB.prepare(
+		`SELECT id, title FROM articles
+		 WHERE ai_status = 'skipped'
+		   AND (title_zh IS NULL OR title_zh = '')
+		   AND fetched_at >= ?
+		 ORDER BY published_at DESC
+		 LIMIT 60`,
+	)
+		.bind(cutoff)
+		.all<{ id: string; title: string }>();
+
+	const eligible = results.filter((row) => needsTitleTranslation(row.title, targetLang)).slice(0, limit);
+	if (eligible.length === 0) return { translatedCount: 0 };
+
+	return batchTranslateArticleTitles(env, eligible);
 }
 
 export async function translateArticleBilingual(

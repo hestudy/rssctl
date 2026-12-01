@@ -3,6 +3,7 @@ import type {
 	ArticleDetail,
 	ArticleSummary,
 	ArticleTranslation,
+	DailyAiUsage,
 	DigestRecord,
 	Feed,
 	Folder,
@@ -48,6 +49,18 @@ export const api = {
 			body: JSON.stringify({ name }),
 		}),
 	deleteFolder: (id: string) => requestJson<{ ok: boolean }>(`/api/folders/${id}`, { method: "DELETE" }),
+	updateFolderPolicy: (
+		id: string,
+		payload: Partial<{
+			fulltext_mode: FulltextMode;
+			ai_summary_enabled: boolean;
+			auto_translate: boolean;
+		}>,
+	) =>
+		requestJson<{ ok: boolean; updatedFeeds: number }>(`/api/folders/${id}/policy`, {
+			method: "PATCH",
+			body: JSON.stringify(payload),
+		}),
 
 	getFeeds: () => requestJson<{ feeds: Feed[]; counts: FeedCounts }>("/api/feeds"),
 	createFeed: (payload: {
@@ -205,7 +218,8 @@ export const api = {
 			body: JSON.stringify({ date }),
 		}),
 
-	getSettings: () => requestJson<{ settings: AppSettings; capabilities: Capabilities }>("/api/settings"),
+	getSettings: () =>
+		requestJson<{ settings: AppSettings; dailyAiUsage: DailyAiUsage; capabilities: Capabilities }>("/api/settings"),
 	updateSettings: (payload: Partial<Record<keyof AppSettings, string>>) =>
 		requestJson<{ settings: AppSettings }>("/api/settings", {
 			method: "PATCH",

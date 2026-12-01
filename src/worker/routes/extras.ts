@@ -3,7 +3,7 @@ import type { AppSettings, DigestRecord } from "../../shared/types";
 import { generateDailyDigest } from "../services/ai";
 import { isSafeHttpUrl, verifyUrlSignature } from "../services/crypto";
 import { ingestNewsletterEmail } from "../services/email-ingest";
-import { getAppSettings, updateAppSettings } from "../services/settings";
+import { getAppSettings, getDailyAutoAiUsage, updateAppSettings } from "../services/settings";
 
 export const extrasRoutes = new Hono<{ Bindings: Env }>()
 	.get("/health", async (c) => {
@@ -47,8 +47,10 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 	})
 	.get("/settings", async (c) => {
 		const settings = await getAppSettings(c.env);
+		const dailyAiUsage = await getDailyAutoAiUsage(c.env, settings);
 		return c.json({
 			settings,
+			dailyAiUsage,
 			capabilities: {
 				hasExternalAiKey: Boolean(c.env.EXTERNAL_AI_API_KEY),
 				hasAiGateway: Boolean(c.env.AI_GATEWAY_ID),

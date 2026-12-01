@@ -1,7 +1,9 @@
 import { XMLParser } from "fast-xml-parser";
 import type { Feed } from "../../shared/types";
+import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
 import { createExcerpt, sanitizeHtml } from "./sanitizer";
+import { getAppSettings } from "./settings";
 
 export interface ParsedFeedItem {
 	guid: string;
@@ -269,7 +271,12 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 		const lastModified = res.headers.get("last-modified") || feed.last_modified;
 
 		let insertedCount = 0;
-		const newArticleIds: string[] = [];
+		const newArticles: Array<{ id: string; title: string }> = [];
+		const settings = parsed.items.length > 0 ? await getAppSettings(env) : null;
+		const willAutoSummarize = Boolean(feed.ai_summary_enabled === 1 && settings?.ai_enabled === "true");
+		const needsWorkflow = Boolean(
+			feed.fulltext_mode !== "off" || willAutoSummarize || feed.auto_translate === 1,
+		);
 
 		for (const item of parsed.items) {
 			const existing = await env.DB.prepare("SELECT id FROM articles WHERE feed_id = ? AND guid = ?")
@@ -306,12 +313,12 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 					now,
 					excerpt,
 					contentKey,
-					feed.ai_summary_enabled ? "pending" : "skipped",
+					willAutoSummarize ? "pending" : "skipped",
 				)
 				.run();
 
 			insertedCount++;
-			newArticleIds.push(articleId);
+			newArticles.push({ id: articleId, title: item.title });
 		}
 
 		// Adaptive polling interval: active feeds check every ~30m, quiet feeds stretch gradually up to 3h
@@ -348,19 +355,37 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 			)
 			.run();
 
-		// Enqueue Cloudflare Workflows for newly inserted articles (cap burst per refresh to protect quotas)
-		for (const articleId of newArticleIds.slice(0, 15)) {
+		// Skip Workflow entirely for pure fast-news feeds (`fulltext_mode='off'` & `ai_summary_enabled=0`)
+		// to save Workflows steps, Browser Run minutes, and Workers AI Neurons.
+		if (needsWorkflow) {
+			for (const art of newArticles.slice(0, 15)) {
+				try {
+					await env.ARTICLE_PIPELINE.create({
+						id: `art-${art.id}`,
+						params: { articleId: art.id, feedId: feed.id },
+					});
+				} catch (wfErr) {
+					console.error(
+						JSON.stringify({
+							message: "failed to enqueue article workflow",
+							articleId: art.id,
+							error: wfErr instanceof Error ? wfErr.message : String(wfErr),
+						}),
+					);
+				}
+			}
+		}
+
+		// For fast-news feeds without per-article AI summaries, pack up to 20 foreign titles into 1 cheap batch LLM call
+		if (!willAutoSummarize && newArticles.length > 0 && settings?.batch_title_translate === "true") {
 			try {
-				await env.ARTICLE_PIPELINE.create({
-					id: `art-${articleId}`,
-					params: { articleId, feedId: feed.id },
-				});
-			} catch (wfErr) {
+				await batchTranslateArticleTitles(env, newArticles.slice(0, 20));
+			} catch (btErr) {
 				console.error(
 					JSON.stringify({
-						message: "failed to enqueue article workflow",
-						articleId,
-						error: wfErr instanceof Error ? wfErr.message : String(wfErr),
+						message: "batch title translation failed during refresh",
+						feedId: feed.id,
+						error: btErr instanceof Error ? btErr.message : String(btErr),
 					}),
 				);
 			}

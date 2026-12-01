@@ -1,6 +1,6 @@
-import { Check, Copy, Download, Loader2, Mail, Send, Trash2, Upload, X } from "lucide-react";
+import { BookOpen, Check, Copy, Download, Loader2, Mail, Send, Trash2, Upload, X, Zap } from "lucide-react";
 import { useState } from "react";
-import type { AppSettings, Feed, Folder, FulltextMode } from "../../shared/types";
+import type { AppSettings, DailyAiUsage, Feed, Folder, FulltextMode } from "../../shared/types";
 import { api, type Capabilities } from "../lib/api";
 
 const labelClass = "mb-1.5 block text-xs font-medium text-stone-600 dark:text-stone-300";
@@ -328,6 +328,161 @@ export function EditFeedModal({
 	);
 }
 
+export function FolderPolicyModal({
+	folder,
+	feeds,
+	onClose,
+	onUpdated,
+	onNotify,
+}: {
+	folder: Folder;
+	feeds: Feed[];
+	onClose: () => void;
+	onUpdated: () => void;
+	onNotify: (msg: string, tone?: "info" | "error") => void;
+}) {
+	const aiCount = feeds.filter((f) => f.ai_summary_enabled === 1).length;
+	const fulltextCount = feeds.filter((f) => f.fulltext_mode !== "off").length;
+	const isAllFastNews = feeds.length > 0 && aiCount === 0 && fulltextCount === 0;
+
+	const [fulltextMode, setFulltextMode] = useState<FulltextMode>(isAllFastNews ? "off" : "auto");
+	const [aiEnabled, setAiEnabled] = useState(!isAllFastNews);
+	const [autoTranslate, setAutoTranslate] = useState(false);
+	const [saving, setSaving] = useState(false);
+
+	const applyPolicy = async (payload: {
+		fulltext_mode: FulltextMode;
+		ai_summary_enabled: boolean;
+		auto_translate: boolean;
+	}, label: string) => {
+		setSaving(true);
+		try {
+			const res = await api.updateFolderPolicy(folder.id, payload);
+			onNotify(`已对「${folder.name}」的 ${res.updatedFeeds} 个源应用${label}`);
+			onUpdated();
+			onClose();
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : "批量更新失败", "error");
+		} finally {
+			setSaving(false);
+		}
+	};
+
+	const handleSubmit = async (e: React.FormEvent) => {
+		e.preventDefault();
+		await applyPolicy(
+			{
+				fulltext_mode: fulltextMode,
+				ai_summary_enabled: aiEnabled,
+				auto_translate: autoTranslate,
+			},
+			"自定义策略",
+		);
+	};
+
+	return (
+		<ModalShell title={`分组批量策略 · ${folder.name}`} onClose={onClose}>
+			<div className="space-y-4">
+				<div className="rounded-xl border border-stone-200/70 bg-stone-50/80 px-3.5 py-2.5 text-xs text-stone-600 dark:border-stone-800 dark:bg-stone-800/50 dark:text-stone-400">
+					当前共 <strong className="text-stone-900 dark:text-stone-100">{feeds.length}</strong> 个订阅源 ·{" "}
+					{aiCount} 个开启自动摘要 · {fulltextCount} 个开启自动全文
+				</div>
+
+				{/* One-click Presets */}
+				<div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+					<button
+						type="button"
+						disabled={saving || feeds.length === 0}
+						onClick={() =>
+							applyPolicy(
+								{ fulltext_mode: "off", ai_summary_enabled: false, auto_translate: false },
+								"快讯模式（省额度）",
+							)
+						}
+						className="flex flex-col items-start gap-1 rounded-xl border border-amber-200/90 bg-amber-50/60 p-3.5 text-left transition hover:border-amber-400 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-950/20 dark:hover:border-amber-400/60"
+					>
+						<span className="flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
+							<Zap className="h-3.5 w-3.5" />
+							<span>一键快讯模式（省额度）</span>
+						</span>
+						<span className="text-[11px] leading-relaxed text-amber-900/75 dark:text-amber-200/75">
+							关闭自动全文与单篇摘要，入库跳过 Workflow（0 steps / 0 浏览器渲染），外文标题自动批量翻译。
+						</span>
+					</button>
+
+					<button
+						type="button"
+						disabled={saving || feeds.length === 0}
+						onClick={() =>
+							applyPolicy(
+								{ fulltext_mode: "auto", ai_summary_enabled: true, auto_translate: false },
+								"深度阅读模式",
+							)
+						}
+						className="flex flex-col items-start gap-1 rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 text-left transition hover:border-orange-400 hover:bg-orange-50/40 disabled:opacity-50 dark:border-stone-700/80 dark:bg-stone-800/60 dark:hover:border-orange-500/60"
+					>
+						<span className="flex items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
+							<BookOpen className="h-3.5 w-3.5 text-orange-500" />
+							<span>一键深度阅读模式</span>
+						</span>
+						<span className="text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
+							开启智能全文抓取与自动 AI 摘要，并受全局最小字数阈值与每日上限保护。
+						</span>
+					</button>
+				</div>
+
+				{/* Custom Fine-tuning */}
+				<form onSubmit={handleSubmit} className="space-y-4 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+					<div>
+						<label className={labelClass}>自定义全文抓取策略（应用于本组全部源）</label>
+						<select
+							value={fulltextMode}
+							onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
+							className={inputClass}
+						>
+							<option value="auto">智能判断（摘要过短时自动抓取全文）</option>
+							<option value="always">总是抓取原文全文</option>
+							<option value="browser">优先 Browser Run 渲染</option>
+							<option value="off">关闭（仅保留 RSS 原生内容）</option>
+						</select>
+					</div>
+
+					<div className={checkboxBoxClass}>
+						<label className="flex cursor-pointer items-center gap-2.5">
+							<input
+								type="checkbox"
+								checked={aiEnabled}
+								onChange={(e) => setAiEnabled(e.target.checked)}
+								className="accent-orange-500"
+							/>
+							<span>开启入库自动 AI 摘要</span>
+						</label>
+						<label className="flex cursor-pointer items-center gap-2.5">
+							<input
+								type="checkbox"
+								checked={autoTranslate}
+								onChange={(e) => setAutoTranslate(e.target.checked)}
+								className="accent-orange-500"
+							/>
+							<span>开启入库自动全文翻译</span>
+						</label>
+					</div>
+
+					<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+						<button type="button" onClick={onClose} className={secondaryBtnClass}>
+							取消
+						</button>
+						<button type="submit" disabled={saving || feeds.length === 0} className={primaryBtnClass}>
+							{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+							<span>批量保存</span>
+						</button>
+					</div>
+				</form>
+			</div>
+		</ModalShell>
+	);
+}
+
 export function OpmlModal({
 	onClose,
 	onImported,
@@ -419,6 +574,7 @@ export function OpmlModal({
 
 export function SettingsModal({
 	settings,
+	dailyAiUsage,
 	capabilities,
 	onClose,
 	onSaved,
@@ -426,6 +582,7 @@ export function SettingsModal({
 	onNotify,
 }: {
 	settings: AppSettings;
+	dailyAiUsage?: DailyAiUsage;
 	capabilities: Capabilities;
 	onClose: () => void;
 	onSaved: () => void;
@@ -513,20 +670,76 @@ export function SettingsModal({
 
 				{/* AI Settings */}
 				<div className="space-y-4">
-					<h4 className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
-						AI 摘要与翻译配置
-					</h4>
+					<div className="flex items-center justify-between gap-2">
+						<h4 className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
+							AI 摘要、额度护栏与翻译配置
+						</h4>
+						{dailyAiUsage && (
+							<span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+								今日自动 AI：{dailyAiUsage.used} / {dailyAiUsage.limit > 0 ? dailyAiUsage.limit : "∞"} 次
+							</span>
+						)}
+					</div>
 
 					<div className={checkboxBoxClass}>
-						<label className="flex cursor-pointer items-center gap-2.5">
+						<label className="flex cursor-pointer items-start gap-2.5">
 							<input
 								type="checkbox"
 								checked={form.ai_enabled === "true"}
 								onChange={(e) => setForm({ ...form, ai_enabled: e.target.checked ? "true" : "false" })}
-								className="accent-orange-500"
+								className="mt-0.5 accent-orange-500"
 							/>
 							<span>启用新文章自动 AI 摘要 / 标题翻译 / 推荐度评分</span>
 						</label>
+						<label className="flex cursor-pointer items-start gap-2.5">
+							<input
+								type="checkbox"
+								checked={form.batch_title_translate === "true"}
+								onChange={(e) =>
+									setForm({ ...form, batch_title_translate: e.target.checked ? "true" : "false" })
+								}
+								className="mt-0.5 accent-orange-500"
+							/>
+							<span>
+								短讯 / 快讯源启用批量标题翻译
+								<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
+									将快讯源或因字数不足跳过摘要的外文标题合并为 1 次 AI 调用批量翻成中文（成本约为逐篇摘要的 1/15）
+								</span>
+							</span>
+						</label>
+					</div>
+
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+						<div>
+							<label className={labelClass}>自动摘要最小字数（等效词）</label>
+							<input
+								type="number"
+								min={0}
+								max={20000}
+								step={50}
+								value={form.ai_min_words}
+								onChange={(e) => setForm({ ...form, ai_min_words: e.target.value })}
+								className={inputClass}
+							/>
+							<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
+								汉字按字、英文按词计；低于阈值跳过自动摘要（0 = 不限），阅读时仍可手动触发
+							</p>
+						</div>
+						<div>
+							<label className={labelClass}>每日自动 AI 上限（次 / UTC 日）</label>
+							<input
+								type="number"
+								min={0}
+								max={10000}
+								step={10}
+								value={form.ai_daily_limit}
+								onChange={(e) => setForm({ ...form, ai_daily_limit: e.target.value })}
+								className={inputClass}
+							/>
+							<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
+								达上限后暂停后台自动摘要，保留免费 Neurons 给手动翻译与简报（0 = 不限）
+							</p>
+						</div>
 					</div>
 
 					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">

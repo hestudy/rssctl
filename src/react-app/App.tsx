@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ArticleDetail, ArticleSummary, Feed } from "../shared/types";
+import type { ArticleDetail, ArticleSummary, Feed, Folder } from "../shared/types";
 import { ArticleList } from "./components/ArticleList";
 import { ArticleReader } from "./components/ArticleReader";
 import { DigestView } from "./components/DigestView";
-import { AddFeedModal, EditFeedModal, OpmlModal, SettingsModal } from "./components/Modals";
+import { AddFeedModal, EditFeedModal, FolderPolicyModal, OpmlModal, SettingsModal } from "./components/Modals";
 import { type NavSelection, Sidebar } from "./components/Sidebar";
 import { api } from "./lib/api";
 
@@ -20,6 +20,7 @@ export function App() {
 
 	const [showAddFeed, setShowAddFeed] = useState(false);
 	const [editingFeed, setEditingFeed] = useState<Feed | null>(null);
+	const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
 	const [showOpml, setShowOpml] = useState(false);
 	const [showSettings, setShowSettings] = useState(false);
 
@@ -225,6 +226,7 @@ export function App() {
 			onOpenOpml={() => setShowOpml(true)}
 			onOpenSettings={() => setShowSettings(true)}
 			onEditFeed={(feed) => setEditingFeed(feed)}
+			onEditFolder={(folder) => setEditingFolder(folder)}
 			onRefreshAll={() => refreshAllMutation.mutate()}
 			isRefreshingAll={refreshAllMutation.isPending}
 			darkMode={darkMode}
@@ -322,12 +324,22 @@ export function App() {
 					onNotify={notify}
 				/>
 			)}
+			{editingFolder && (
+				<FolderPolicyModal
+					folder={editingFolder}
+					feeds={(feedsQuery.data?.feeds ?? []).filter((f) => f.folder_id === editingFolder.id)}
+					onClose={() => setEditingFolder(null)}
+					onUpdated={invalidateAll}
+					onNotify={notify}
+				/>
+			)}
 			{showOpml && (
 				<OpmlModal onClose={() => setShowOpml(false)} onImported={invalidateAll} onNotify={notify} />
 			)}
 			{showSettings && settingsQuery.data && (
 				<SettingsModal
 					settings={settingsQuery.data.settings}
+					dailyAiUsage={settingsQuery.data.dailyAiUsage}
 					capabilities={settingsQuery.data.capabilities}
 					onClose={() => setShowSettings(false)}
 					onSaved={() => queryClient.invalidateQueries({ queryKey: ["settings"] })}

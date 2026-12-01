@@ -4,6 +4,13 @@ import { isSafeHttpUrl } from "../services/crypto";
 import { generateOpml, parseOpml, refreshDueFeeds, refreshFeed } from "../services/rss-fetcher";
 import { getAppSettings } from "../services/settings";
 
+const FAST_NEWS_FOLDER_PATTERN = /(时讯|快讯|论坛|热点|社交|推特|bluesky|breaking|newsflash|forum|social)/i;
+
+export function isFastNewsFolderName(folderName: string | null | undefined): boolean {
+	if (!folderName) return false;
+	return FAST_NEWS_FOLDER_PATTERN.test(folderName);
+}
+
 export const feedsRoutes = new Hono<{ Bindings: Env }>()
 	.get("/folders", async (c) => {
 		const { results } = await c.env.DB.prepare(
@@ -33,6 +40,61 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		}
 		const folder = await c.env.DB.prepare("SELECT * FROM folders WHERE id = ?").bind(id).first<Folder>();
 		return c.json({ folder }, 201);
+	})
+	.patch("/folders/:id/policy", async (c) => {
+		const id = c.req.param("id");
+		const body = await c.req
+			.json<{
+				fulltext_mode?: FulltextMode;
+				ai_summary_enabled?: boolean;
+				auto_translate?: boolean;
+			}>()
+			.catch(() => ({} as Record<string, never>));
+
+		const folder = await c.env.DB.prepare("SELECT id, name FROM folders WHERE id = ?")
+			.bind(id)
+			.first<{ id: string; name: string }>();
+		if (!folder) return c.json({ error: "文件夹不存在" }, 404);
+
+		const fields: string[] = [];
+		const values: unknown[] = [];
+
+		if (body.fulltext_mode && ["auto", "always", "browser", "off"].includes(body.fulltext_mode)) {
+			fields.push("fulltext_mode = ?");
+			values.push(body.fulltext_mode);
+		}
+		if (typeof body.ai_summary_enabled === "boolean") {
+			fields.push("ai_summary_enabled = ?");
+			values.push(body.ai_summary_enabled ? 1 : 0);
+		}
+		if (typeof body.auto_translate === "boolean") {
+			fields.push("auto_translate = ?");
+			values.push(body.auto_translate ? 1 : 0);
+		}
+
+		if (fields.length === 0) {
+			return c.json({ error: "请至少提供一项策略配置" }, 400);
+		}
+
+		const now = Math.floor(Date.now() / 1000);
+		fields.push("updated_at = ?");
+		values.push(now, id);
+
+		const res = await c.env.DB.prepare(`UPDATE feeds SET ${fields.join(", ")} WHERE folder_id = ?`)
+			.bind(...values)
+			.run();
+
+		// When disabling auto AI summary for a folder, mark remaining pending articles as skipped
+		if (body.ai_summary_enabled === false) {
+			await c.env.DB.prepare(
+				`UPDATE articles SET ai_status = 'skipped'
+				 WHERE ai_status = 'pending' AND feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)`,
+			)
+				.bind(id)
+				.run();
+		}
+
+		return c.json({ ok: true, updatedFeeds: res.meta?.changes ?? 0 });
 	})
 	.delete("/folders/:id", async (c) => {
 		const id = c.req.param("id");
@@ -277,12 +339,24 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				}
 			}
 
+			const fastNews = isFastNewsFolderName(item.folderName);
 			const res = await c.env.DB.prepare(
 				`INSERT OR IGNORE INTO feeds (
-					id, folder_id, type, title, feed_url, site_url, next_fetch_at, created_at, updated_at
-				) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?)`,
+					id, folder_id, type, title, feed_url, site_url, fulltext_mode, ai_summary_enabled, next_fetch_at, created_at, updated_at
+				) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
-				.bind(crypto.randomUUID(), folderId, item.title, item.feedUrl, item.siteUrl, now, now, now)
+				.bind(
+					crypto.randomUUID(),
+					folderId,
+					item.title,
+					item.feedUrl,
+					item.siteUrl,
+					fastNews ? "off" : "auto",
+					fastNews ? 0 : 1,
+					now,
+					now,
+					now,
+				)
 				.run();
 
 			if ((res.meta?.changes ?? 0) > 0) imported++;

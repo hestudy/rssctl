@@ -16,6 +16,7 @@ import {
 	Sparkles,
 	Star,
 	Sun,
+	Zap,
 } from "lucide-react";
 import { useState } from "react";
 import type { Feed, Folder } from "../../shared/types";
@@ -36,6 +37,7 @@ interface SidebarProps {
 	onOpenOpml: () => void;
 	onOpenSettings: () => void;
 	onEditFeed: (feed: Feed) => void;
+	onEditFolder: (folder: Folder) => void;
 	onRefreshAll: () => void;
 	isRefreshingAll: boolean;
 	darkMode: boolean;
@@ -52,6 +54,7 @@ export function Sidebar({
 	onOpenOpml,
 	onOpenSettings,
 	onEditFeed,
+	onEditFolder,
 	onRefreshAll,
 	isRefreshingAll,
 	darkMode,
@@ -171,6 +174,9 @@ export function Sidebar({
 						const folderFeeds = feeds.filter((f) => f.folder_id === folder.id);
 						const isCollapsed = Boolean(collapsedFolders[folder.id]);
 						const folderActive = selection.kind === "folder" && selection.folderId === folder.id;
+						const isFastNewsFolder =
+							folderFeeds.length > 0 &&
+							folderFeeds.every((f) => f.fulltext_mode === "off" && f.ai_summary_enabled === 0);
 
 						return (
 							<div key={folder.id}>
@@ -197,17 +203,36 @@ export function Sidebar({
 										>
 											<FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-400" />
 											<span className="truncate">{folder.name}</span>
+											{isFastNewsFolder && (
+												<span title="快讯模式（已省流跳过自动全文与单篇摘要）" className="shrink-0">
+													<Zap className="h-3 w-3 text-amber-500" />
+												</span>
+											)}
 										</button>
 									</div>
-									{(folder.unread_count ?? 0) > 0 && (
-										<span
-											className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
-												folderActive ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
-											}`}
+									<div className="relative flex h-6 min-w-[24px] shrink-0 items-center justify-end gap-1">
+										{(folder.unread_count ?? 0) > 0 && (
+											<span
+												className={`text-right text-[11px] font-medium tabular-nums transition-opacity md:group-hover:opacity-0 md:group-focus-within:opacity-0 ${
+													folderActive ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+												}`}
+											>
+												{folder.unread_count}
+											</span>
+										)}
+										<button
+											type="button"
+											onClick={(e) => {
+												e.stopPropagation();
+												onEditFolder(folder);
+											}}
+											title="分组批量策略（快讯/深度模式）"
+											aria-label={`配置分组 ${folder.name}`}
+											className="flex h-6 w-6 items-center justify-center rounded-md text-stone-400 transition hover:bg-stone-300/60 hover:text-stone-700 md:pointer-events-none md:absolute md:right-0 md:opacity-0 md:group-hover:pointer-events-auto md:group-hover:opacity-100 md:focus-visible:pointer-events-auto md:focus-visible:opacity-100 dark:hover:bg-stone-700 dark:hover:text-stone-200"
 										>
-											{folder.unread_count}
-										</span>
-									)}
+											<SlidersHorizontal className="h-3.5 w-3.5" />
+										</button>
+									</div>
 								</div>
 
 								{!isCollapsed && folderFeeds.length > 0 && (

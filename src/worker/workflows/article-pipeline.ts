@@ -1,6 +1,6 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import type { ArticlePipelinePayload } from "../../shared/types";
-import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
+import type { ArticlePipelinePayload, FulltextMode } from "../../shared/types";
+import { enrichArticleIfEligible, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
 import { getAppSettings } from "../services/settings";
 
@@ -12,37 +12,42 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 	async run(event: WorkflowEvent<ArticlePipelinePayload>, step: WorkflowStep): Promise<void> {
 		const { articleId, feedId, forceFulltext, forceAi, preferBrowser } = event.payload;
 
-		// Step 1: Full-text extraction (Tier 1 RSS -> Tier 2 Fetch+Readability -> Tier 3 Browser Run)
-		await step.do(
-			"extract-fulltext",
-			{
-				retries: { limit: 2, delay: "5 seconds", backoff: "exponential" },
-				timeout: "45 seconds",
-			},
-			async () => {
-				return extractFulltextForArticle(this.env, articleId, {
-					force: forceFulltext,
-					preferBrowser,
-				});
-			},
-		);
-
-		// Step 2: Check feed & global AI settings
+		// Step 1: Check feed & global policies first so we skip unnecessary steps
 		const policy = await step.do("check-policy", async () => {
 			const [settings, feed] = await Promise.all([
 				getAppSettings(this.env),
-				this.env.DB.prepare("SELECT ai_summary_enabled, auto_translate FROM feeds WHERE id = ?")
+				this.env.DB.prepare("SELECT fulltext_mode, ai_summary_enabled, auto_translate FROM feeds WHERE id = ?")
 					.bind(feedId)
-					.first<{ ai_summary_enabled: number; auto_translate: number }>(),
+					.first<{ fulltext_mode: FulltextMode; ai_summary_enabled: number; auto_translate: number }>(),
 			]);
 
+			const fulltextMode = feed?.fulltext_mode || settings.default_fulltext_mode || "auto";
 			return {
-				runAi: forceAi || (settings.ai_enabled === "true" && (feed?.ai_summary_enabled ?? 1) === 1),
+				runFulltext: Boolean(forceFulltext || fulltextMode !== "off"),
+				runAi: Boolean(forceAi || (settings.ai_enabled === "true" && (feed?.ai_summary_enabled ?? 1) === 1)),
 				runAutoTranslate: (feed?.auto_translate ?? 0) === 1,
 			};
 		});
 
+		// Step 2: Full-text extraction (Tier 1 RSS -> Tier 2 Fetch+Readability -> Tier 3 Browser Run)
+		if (policy.runFulltext) {
+			await step.do(
+				"extract-fulltext",
+				{
+					retries: { limit: 2, delay: "5 seconds", backoff: "exponential" },
+					timeout: "45 seconds",
+				},
+				async () => {
+					return extractFulltextForArticle(this.env, articleId, {
+						force: forceFulltext,
+						preferBrowser,
+					});
+				},
+			);
+		}
+
 		// Step 3: AI summarization, title translation, tagging, and relevance scoring
+		// Automatic runs respect `ai_min_words` and `ai_daily_limit`; manual `forceAi` bypasses both.
 		if (policy.runAi) {
 			await step.do(
 				"ai-summarize",
@@ -51,8 +56,16 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 					timeout: "60 seconds",
 				},
 				async () => {
-					const summary = await enrichArticleWithAi(this.env, articleId);
-					return { score: summary.score, hasTitleZh: Boolean(summary.title_zh) };
+					const result = await enrichArticleIfEligible(this.env, articleId, { force: forceAi });
+					if (result.skipped) {
+						return { skipped: true, reason: result.reason, wordCount: result.wordCount ?? 0 };
+					}
+					return {
+						skipped: false,
+						score: result.summary.score,
+						hasTitleZh: Boolean(result.summary.title_zh),
+						wordCount: result.wordCount,
+					};
 				},
 			);
 		}

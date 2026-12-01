@@ -100,6 +100,15 @@ export interface AppSettings {
 	digest_min_score: string;
 	default_fulltext_mode: FulltextMode;
 	newsletter_address: string;
+	ai_min_words: string;
+	ai_daily_limit: string;
+	batch_title_translate: string;
+}
+
+export interface DailyAiUsage {
+	date: string;
+	used: number;
+	limit: number;
 }
 
 export interface ArticlePipelinePayload {
