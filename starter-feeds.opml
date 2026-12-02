@@ -79,7 +79,6 @@
       <outline type="rss" text="A List Apart" title="A List Apart" xmlUrl="https://alistapart.com/main/feed/" htmlUrl="https://alistapart.com/" />
       <outline type="rss" text="Sidebar.io" title="Sidebar.io" xmlUrl="https://sidebar.io/feed.xml" htmlUrl="https://sidebar.io/" />
       <outline type="rss" text="Frank Chimero" title="Frank Chimero" xmlUrl="https://frankchimero.com/feed.xml" htmlUrl="https://frankchimero.com/" />
-      <outline type="rss" text="It&apos;s Nice That" title="It&apos;s Nice That" xmlUrl="https://www.itsnicethat.com/rss" htmlUrl="https://www.itsnicethat.com/" />
     </outline>
 
     <outline text="商业与战略" title="商业与战略">
@@ -141,6 +140,28 @@
       <outline type="rss" text="Dan Abramov (Bluesky)" title="Dan Abramov (Bluesky)" xmlUrl="https://bsky.app/profile/danabra.mov/rss" htmlUrl="https://bsky.app/profile/danabra.mov" />
       <outline type="rss" text="Casey Newton (Bluesky)" title="Casey Newton (Bluesky)" xmlUrl="https://bsky.app/profile/caseynewton.bsky.social/rss" htmlUrl="https://bsky.app/profile/caseynewton.bsky.social" />
       <outline type="rss" text="Cloudflare (Bluesky)" title="Cloudflare (Bluesky)" xmlUrl="https://bsky.app/profile/cloudflare.social/rss" htmlUrl="https://bsky.app/profile/cloudflare.social" />
+    </outline>
+
+    <outline text="轻松与搞笑" title="轻松与搞笑">
+      <outline type="rss" text="Sarah&apos;s Scribbles" title="Sarah&apos;s Scribbles" xmlUrl="https://sarahcandersen.com/rss" htmlUrl="https://sarahcandersen.com/" />
+      <outline type="rss" text="Poorly Drawn Lines" title="Poorly Drawn Lines" xmlUrl="https://poorlydrawnlines.com/feed/" htmlUrl="https://poorlydrawnlines.com/" />
+      <outline type="rss" text="xkcd" title="xkcd" xmlUrl="https://xkcd.com/rss.xml" htmlUrl="https://xkcd.com/" />
+      <outline type="rss" text="xkcd What If?" title="xkcd What If?" xmlUrl="https://what-if.xkcd.com/feed.atom" htmlUrl="https://what-if.xkcd.com/" />
+      <outline type="rss" text="MonkeyUser" title="MonkeyUser" xmlUrl="https://www.monkeyuser.com/index.xml" htmlUrl="https://www.monkeyuser.com/" />
+      <outline type="rss" text="SMBC Comics" title="SMBC Comics" xmlUrl="https://www.smbc-comics.com/comic/rss" htmlUrl="https://www.smbc-comics.com/" />
+      <outline type="rss" text="The Oatmeal" title="The Oatmeal" xmlUrl="https://theoatmeal.com/feed/rss" htmlUrl="https://theoatmeal.com/" />
+      <outline type="rss" text="The Perry Bible Fellowship (PBF)" title="The Perry Bible Fellowship (PBF)" xmlUrl="https://pbfcomics.com/feed/" htmlUrl="https://pbfcomics.com/" />
+      <outline type="rss" text="Cyanide &amp; Happiness" title="Cyanide &amp; Happiness" xmlUrl="https://explosm.net/rss.xml" htmlUrl="https://explosm.net/" />
+      <outline type="rss" text="The Onion（洋葱新闻）" title="The Onion（洋葱新闻）" xmlUrl="https://theonion.com/feed/" htmlUrl="https://theonion.com/" />
+      <outline type="rss" text="Hard Drive" title="Hard Drive" xmlUrl="https://hard-drive.net/feed/" htmlUrl="https://hard-drive.net/" />
+      <outline type="rss" text="Bored Panda" title="Bored Panda" xmlUrl="https://www.boredpanda.com/feed/" htmlUrl="https://www.boredpanda.com/" />
+      <outline type="rss" text="McSweeney&apos;s Internet Tendency" title="McSweeney&apos;s Internet Tendency" xmlUrl="https://feeds.feedburner.com/mcsweeneys" htmlUrl="https://www.mcsweeneys.net/" />
+      <outline type="rss" text="喷嚏图卦（铂程斋）" title="喷嚏图卦（铂程斋）" xmlUrl="https://www.dapenti.com/blog/rss2.asp?name=xilei" htmlUrl="https://www.dapenti.com/" />
+      <outline type="rss" text="游研社" title="游研社" xmlUrl="https://www.yystv.cn/rss/feed" htmlUrl="https://www.yystv.cn/" />
+      <outline type="rss" text="机核 GCORES" title="机核 GCORES" xmlUrl="https://www.gcores.com/rss" htmlUrl="https://www.gcores.com/" />
+      <outline type="rss" text="触乐" title="触乐" xmlUrl="https://www.chuapp.com/feed" htmlUrl="https://www.chuapp.com/" />
+      <outline type="rss" text="V2EX 好玩" title="V2EX 好玩" xmlUrl="https://www.v2ex.com/feed/tab/play.xml" htmlUrl="https://www.v2ex.com/?tab=play" />
+      <outline type="rss" text="小众软件" title="小众软件" xmlUrl="https://feeds.appinn.com/appinns/" htmlUrl="https://www.appinn.com/" />
     </outline>
   </body>
 </opml>
