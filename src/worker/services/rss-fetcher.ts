@@ -232,25 +232,45 @@ export interface RefreshFeedResult {
 	feedId: string;
 	status: "updated" | "not_modified" | "error";
 	insertedCount: number;
+	updatedCount?: number;
 	error?: string;
 }
 
-export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResult> {
+export interface RefreshFeedOptions {
+	/** Bypass conditional GET headers (ETag / Last-Modified) to avoid 304 responses */
+	force?: boolean;
+	/** Re-write existing matched RSS articles' body HTML, excerpt, and reset fulltext_status to 'rss' */
+	overwriteExisting?: boolean;
+	/** Skip automatic fulltext extraction in the downstream workflow for articles touched by this refresh */
+	skipFulltext?: boolean;
+}
+
+export async function refreshFeed(
+	env: Env,
+	feed: Feed,
+	options: RefreshFeedOptions = {},
+): Promise<RefreshFeedResult> {
 	const now = Math.floor(Date.now() / 1000);
+	const force = Boolean(options.force || options.overwriteExisting);
+	const overwriteExisting = Boolean(options.overwriteExisting);
+	const skipFulltext = Boolean(options.skipFulltext);
+
 	if (feed.type !== "rss") {
-		return { feedId: feed.id, status: "not_modified", insertedCount: 0 };
+		return { feedId: feed.id, status: "not_modified", insertedCount: 0, updatedCount: 0 };
 	}
 
 	if (!isSafeHttpUrl(feed.feed_url)) {
-		return { feedId: feed.id, status: "error", insertedCount: 0, error: "Unsafe feed URL" };
+		return { feedId: feed.id, status: "error", insertedCount: 0, updatedCount: 0, error: "Unsafe feed URL" };
 	}
 
 	const headers: Record<string, string> = {
 		"User-Agent": "cf-rss/1.0 (+https://developers.cloudflare.com/workers/)",
 		Accept: "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, */*",
 	};
-	if (feed.etag) headers["If-None-Match"] = feed.etag;
-	if (feed.last_modified) headers["If-Modified-Since"] = feed.last_modified;
+	if (!force) {
+		if (feed.etag) headers["If-None-Match"] = feed.etag;
+		if (feed.last_modified) headers["If-Modified-Since"] = feed.last_modified;
+	}
 
 	try {
 		const res = await fetch(feed.feed_url, {
@@ -267,7 +287,7 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 			)
 				.bind(now, nextFetchAt, now, feed.id)
 				.run();
-			return { feedId: feed.id, status: "not_modified", insertedCount: 0 };
+			return { feedId: feed.id, status: "not_modified", insertedCount: 0, updatedCount: 0 };
 		}
 
 		if (!res.ok) {
@@ -276,22 +296,74 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 
 		const bodyText = await res.text();
 		const parsed = parseFeedText(bodyText, feed.feed_url);
-		const etag = res.headers.get("etag") || feed.etag;
-		const lastModified = res.headers.get("last-modified") || feed.last_modified;
+		const etag = res.headers.get("etag") || (force ? null : feed.etag);
+		const lastModified = res.headers.get("last-modified") || (force ? null : feed.last_modified);
 
 		let insertedCount = 0;
+		let updatedCount = 0;
 		const newArticles: Array<{ id: string; title: string }> = [];
+		const workflowArticles: Array<{ id: string; isResync: boolean }> = [];
 		const settings = parsed.items.length > 0 ? await getAppSettings(env) : null;
 		const willAutoSummarize = Boolean(feed.ai_summary_enabled === 1 && settings?.ai_enabled === "true");
-		const needsWorkflow = Boolean(
-			feed.fulltext_mode !== "off" || willAutoSummarize || feed.auto_translate === 1,
-		);
+		const willRunFulltext = !skipFulltext && feed.fulltext_mode !== "off";
+		const needsWorkflow = Boolean(willRunFulltext || willAutoSummarize || feed.auto_translate === 1);
 
 		for (const item of parsed.items) {
-			const existing = await env.DB.prepare("SELECT id FROM articles WHERE feed_id = ? AND guid = ?")
+			const existing = await env.DB.prepare(
+				"SELECT id, content_r2_key, translation_r2_key FROM articles WHERE feed_id = ? AND guid = ?",
+			)
 				.bind(feed.id, item.guid)
-				.first<{ id: string }>();
-			if (existing) continue;
+				.first<{ id: string; content_r2_key: string | null; translation_r2_key: string | null }>();
+
+			if (existing) {
+				if (!overwriteExisting) continue;
+
+				const sanitized = await sanitizeHtml(item.contentHtml, {
+					baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
+					imageProxySecret: env.IMAGE_PROXY_SECRET,
+					articleTitle: item.title,
+				});
+				const contentKey = existing.content_r2_key || `articles/${feed.id}/${existing.id}/content.html`;
+				await env.BUCKET.put(contentKey, sanitized, {
+					httpMetadata: { contentType: "text/html; charset=utf-8" },
+				});
+				if (existing.translation_r2_key) {
+					await env.BUCKET.delete(existing.translation_r2_key).catch(() => {});
+				}
+
+				const excerpt = createExcerpt(sanitized);
+				await env.DB.prepare(
+					`UPDATE articles SET
+						title = ?,
+						url = COALESCE(?, url),
+						author = COALESCE(?, author),
+						excerpt = ?,
+						content_r2_key = ?,
+						fulltext_status = 'rss',
+						translation_r2_key = NULL,
+						ai_tldr = NULL,
+						ai_points_json = NULL,
+						ai_tags_json = NULL,
+						ai_score = NULL,
+						ai_error = NULL,
+						ai_status = ?
+					 WHERE id = ?`,
+				)
+					.bind(
+						item.title,
+						item.url,
+						item.author,
+						excerpt,
+						contentKey,
+						willAutoSummarize ? "pending" : "skipped",
+						existing.id,
+					)
+					.run();
+
+				updatedCount++;
+				workflowArticles.push({ id: existing.id, isResync: true });
+				continue;
+			}
 
 			const articleId = crypto.randomUUID();
 			const sanitized = await sanitizeHtml(item.contentHtml, {
@@ -329,11 +401,13 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 
 			insertedCount++;
 			newArticles.push({ id: articleId, title: item.title });
+			workflowArticles.push({ id: articleId, isResync: false });
 		}
 
 		// Adaptive polling interval: active feeds check every ~30m, quiet feeds stretch gradually up to 3h
 		const baseInterval = Math.max(feed.fetch_interval_min || 30, 15);
-		const nextIntervalMin = insertedCount > 0 ? baseInterval : Math.min(Math.round(baseInterval * 1.5), 180);
+		const nextIntervalMin =
+			insertedCount > 0 || updatedCount > 0 ? baseInterval : Math.min(Math.round(baseInterval * 1.5), 180);
 		const nextFetchAt = now + nextIntervalMin * 60;
 
 		await env.DB.prepare(
@@ -368,11 +442,15 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 		// Skip Workflow entirely for pure fast-news feeds (`fulltext_mode='off'` & `ai_summary_enabled=0`)
 		// to save Workflows steps, Browser Run minutes, and Workers AI Neurons.
 		if (needsWorkflow) {
-			for (const art of newArticles.slice(0, 15)) {
+			for (const art of workflowArticles.slice(0, 15)) {
 				try {
 					await env.ARTICLE_PIPELINE.create({
-						id: `art-${art.id}`,
-						params: { articleId: art.id, feedId: feed.id },
+						id: art.isResync ? `art-re-${art.id.slice(0, 18)}-${now}` : `art-${art.id}`,
+						params: {
+							articleId: art.id,
+							feedId: feed.id,
+							...(skipFulltext ? { skipFulltext: true } : {}),
+						},
 					});
 				} catch (wfErr) {
 					console.error(
@@ -401,7 +479,7 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 			}
 		}
 
-		return { feedId: feed.id, status: "updated", insertedCount };
+		return { feedId: feed.id, status: "updated", insertedCount, updatedCount };
 	} catch (err) {
 		const errorMsg = err instanceof Error ? err.message : String(err);
 		const nextErrors = (feed.error_count || 0) + 1;

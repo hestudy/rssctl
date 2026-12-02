@@ -247,6 +247,21 @@ export function App() {
 		onError: (err) => notify(err instanceof Error ? err.message : "刷新失败", "error"),
 	});
 
+	const resyncFeedMutation = useMutation({
+		mutationFn: (feedId: string) =>
+			api.refreshFeed(feedId, { force: true, overwriteExisting: true, skipFulltext: true }),
+		onSuccess: ({ result }) => {
+			if (result.status === "error") {
+				notify(`重拉 RSS 失败：${result.error}`, "error");
+			} else {
+				const updated = result.updatedCount ?? 0;
+				notify(`重拉完成：恢复更新 ${updated} 篇、新增 ${result.insertedCount} 篇文章`);
+			}
+			invalidateAll();
+		},
+		onError: (err) => notify(err instanceof Error ? err.message : "重拉 RSS 失败", "error"),
+	});
+
 	const generateDigestMutation = useMutation({
 		mutationFn: () => api.generateDigest(),
 		onSuccess: () => {
@@ -474,6 +489,21 @@ export function App() {
 								selection.kind === "feed" ? () => refreshSingleMutation.mutate(selection.feedId) : undefined
 							}
 							isRefreshing={refreshSingleMutation.isPending}
+							onResyncCurrent={
+								selection.kind === "feed" &&
+								feedsQuery.data?.feeds.find((f) => f.id === selection.feedId)?.type !== "newsletter"
+									? () => {
+											if (
+												confirm(
+													"将跳过缓存重新拉取 RSS，并用 RSS 原生正文覆盖当前在列文章（保留已读与收藏状态），确认继续？",
+												)
+											) {
+												resyncFeedMutation.mutate(selection.feedId);
+											}
+										}
+									: undefined
+							}
+							isResyncing={resyncFeedMutation.isPending}
 							onOpenMobileMenu={() => openOverlay("drawer")}
 						/>
 					</div>

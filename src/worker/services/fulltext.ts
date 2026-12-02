@@ -15,6 +15,35 @@ const TRUNCATION_PATTERNS = [
 	/继续阅读/,
 ];
 
+const BLOCKED_PAGE_PATTERNS = [
+	/closed\s+ipv6\s+access/i,
+	/已关闭\s*ipv6\s*访问/i,
+	/please\s+refresh\s+the\s+local\s+dns\s+cache/i,
+	/checking\s+your\s+browser\s+before\s+accessing/i,
+	/enable\s+javascript\s+and\s+cookies\s+to\s+continue/i,
+	/attention\s+required!\s*\|\s*cloudflare/i,
+	/verify\s+you\s+are\s+human/i,
+	/sorry,\s+you\s+have\s+been\s+blocked/i,
+];
+
+const SHORT_BLOCKED_PAGE_PATTERNS = [
+	/just\s+a\s+moment/i,
+	/access\s+denied/i,
+	/403\s+forbidden/i,
+	/please\s+turn\s+javascript\s+on/i,
+	/ray\s+id:/i,
+];
+
+export function isBlockedOrErrorPage(plainText: string, pageTitle?: string | null): boolean {
+	const combined = `${pageTitle || ""}\n${plainText}`.trim();
+	if (!combined) return true;
+	if (BLOCKED_PAGE_PATTERNS.some((re) => re.test(combined))) return true;
+	if (plainText.length < 800 && SHORT_BLOCKED_PAGE_PATTERNS.some((re) => re.test(combined))) {
+		return true;
+	}
+	return false;
+}
+
 export function shouldAttemptFulltext(
 	existingHtml: string,
 	mode: FulltextMode,
@@ -86,6 +115,7 @@ async function extractViaFetch(
 		articleTitle: articleTitle || parsed.title,
 	});
 	const plain = htmlToPlainText(cleaned);
+	if (isBlockedOrErrorPage(plain, parsed.title || document.title)) return null;
 	return plain.length >= 180 ? cleaned : null;
 }
 
@@ -130,7 +160,8 @@ async function extractViaBrowserRun(
 				imageProxySecret,
 				articleTitle: articleTitle || parsed?.title,
 			});
-			if (htmlToPlainText(cleaned).length >= 150) {
+			const plain = htmlToPlainText(cleaned);
+			if (!isBlockedOrErrorPage(plain, parsed?.title || document.title) && plain.length >= 150) {
 				return cleaned;
 			}
 		}

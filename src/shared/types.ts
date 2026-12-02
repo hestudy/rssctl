@@ -119,6 +119,7 @@ export interface ArticlePipelinePayload {
 	articleId: string;
 	feedId: string;
 	forceFulltext?: boolean;
+	skipFulltext?: boolean;
 	forceAi?: boolean;
 	preferBrowser?: boolean;
 }

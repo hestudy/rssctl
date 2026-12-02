@@ -15,6 +15,7 @@ import {
 } from "../src/react-app/lib/navigation";
 import { isFastNewsFolderName } from "../src/worker/routes/feeds";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
+import { isBlockedOrErrorPage } from "../src/worker/services/fulltext";
 import { generateOpml, parseFeedText, parseOpml } from "../src/worker/services/rss-fetcher";
 import {
 	countEffectiveWords,
@@ -350,5 +351,25 @@ describe("Reader DOM normalization & in-place translation block engine", () => {
 		expect(hydrated).toContain("<strong>快速</strong>");
 		expect(hydrated).not.toContain("<script>");
 		expect(hydrated).not.toContain("<a9>");
+	});
+});
+
+describe("Fulltext blocked/error page guard", () => {
+	it("rejects NodeSeek IPv6 block notice and Cloudflare challenge pages", () => {
+		const nodeseekNotice =
+			"NodeSeek提醒 The forum has closed IPv6 access, please refresh the local DNS cache. If you are using the hosts file to specify resolution records, please remove the hosts record. 论坛已关闭IPv6访问，请刷新本地DNS缓存。";
+		expect(isBlockedOrErrorPage(nodeseekNotice, "NodeSeek提醒")).toBe(true);
+		expect(isBlockedOrErrorPage("Checking your browser before accessing example.com", "Just a moment...")).toBe(true);
+		expect(isBlockedOrErrorPage("Access Denied. You don't have permission to access this page.", "403 Forbidden")).toBe(
+			true,
+		);
+	});
+
+	it("allows normal article content mentioning IPv6 or Cloudflare", () => {
+		const normalArticle =
+			"Cloudflare Workers lets you run JavaScript at the edge with native D1, R2, and Workflows bindings. In this post we explain how IPv6 dual-stack networking behaves in modern cloud environments and how to benchmark latency globally across regions.".repeat(
+				4,
+			);
+		expect(isBlockedOrErrorPage(normalArticle, "Networking on Cloudflare Workers")).toBe(false);
 	});
 });

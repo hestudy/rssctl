@@ -92,10 +92,17 @@ export const api = {
 			body: JSON.stringify(payload),
 		}),
 	deleteFeed: (id: string) => requestJson<{ ok: boolean }>(`/api/feeds/${id}`, { method: "DELETE" }),
-	refreshFeed: (id: string) =>
-		requestJson<{ result: { status: string; insertedCount: number; error?: string } }>(`/api/feeds/${id}/refresh`, {
-			method: "POST",
-		}),
+	refreshFeed: (
+		id: string,
+		options?: { force?: boolean; overwriteExisting?: boolean; skipFulltext?: boolean },
+	) =>
+		requestJson<{ result: { status: string; insertedCount: number; updatedCount?: number; error?: string } }>(
+			`/api/feeds/${id}/refresh`,
+			{
+				method: "POST",
+				body: JSON.stringify(options || {}),
+			},
+		),
 	refreshAllFeeds: (force = false) =>
 		requestJson<{ results: Array<{ feedId: string; status: string; insertedCount: number; error?: string }> }>(
 			"/api/feeds/refresh-all",

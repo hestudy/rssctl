@@ -1,4 +1,4 @@
-import { BookOpen, Check, Copy, Download, Loader2, Mail, Send, Trash2, Upload, X, Zap } from "lucide-react";
+import { BookOpen, Check, Copy, Download, Loader2, Mail, RotateCcw, Send, Trash2, Upload, X, Zap } from "lucide-react";
 import { useState } from "react";
 import type { AppSettings, DailyAiUsage, Feed, Folder, FulltextMode } from "../../shared/types";
 import { api, type Capabilities } from "../lib/api";
@@ -196,6 +196,7 @@ export function EditFeedModal({
 	const [autoTranslate, setAutoTranslate] = useState(feed.auto_translate === 1);
 	const [isPaused, setIsPaused] = useState(feed.is_paused === 1);
 	const [saving, setSaving] = useState(false);
+	const [resyncing, setResyncing] = useState(false);
 
 	const handleSave = async (e: React.FormEvent) => {
 		e.preventDefault();
@@ -216,6 +217,40 @@ export function EditFeedModal({
 			onNotify(err instanceof Error ? err.message : "保存失败", "error");
 		} finally {
 			setSaving(false);
+		}
+	};
+
+	const handleResyncRss = async () => {
+		if (!confirm("将跳过缓存重新拉取 RSS，并用 RSS 原生正文覆盖该源当前在列文章（保留已读与收藏状态），确认继续？")) {
+			return;
+		}
+		setResyncing(true);
+		try {
+			await api.updateFeed(feed.id, {
+				title,
+				folder_id: folderId || null,
+				fulltext_mode: fulltextMode,
+				ai_summary_enabled: aiEnabled,
+				auto_translate: autoTranslate,
+				is_paused: isPaused,
+			});
+			const { result } = await api.refreshFeed(feed.id, {
+				force: true,
+				overwriteExisting: true,
+				skipFulltext: true,
+			});
+			if (result.status === "error") {
+				onNotify(`重拉 RSS 失败：${result.error}`, "error");
+			} else {
+				const updated = result.updatedCount ?? 0;
+				onNotify(`已恢复更新 ${updated} 篇、新增 ${result.insertedCount} 篇文章（已同步保存设置）`);
+				onUpdated();
+				onClose();
+			}
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : "重拉 RSS 失败", "error");
+		} finally {
+			setResyncing(false);
 		}
 	};
 
@@ -303,6 +338,26 @@ export function EditFeedModal({
 						<span>暂停定时抓取</span>
 					</label>
 				</div>
+
+				{feed.type === "rss" && (
+					<div className="flex items-center justify-between gap-3 rounded-xl border border-stone-200/70 bg-stone-50/70 p-3.5 dark:border-stone-800/80 dark:bg-stone-800/40">
+						<div className="min-w-0">
+							<div className="text-xs font-semibold text-stone-800 dark:text-stone-200">修复异常正文</div>
+							<p className="mt-0.5 text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
+								跳过缓存重拉 RSS，用 RSS 原生正文覆盖已有文章（保留已读和收藏状态）。
+							</p>
+						</div>
+						<button
+							type="button"
+							onClick={handleResyncRss}
+							disabled={resyncing || saving}
+							className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-700 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:border-orange-500/50 dark:hover:text-orange-400"
+						>
+							{resyncing ? <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" /> : <RotateCcw className="h-3.5 w-3.5" />}
+							<span>重拉 RSS 原文</span>
+						</button>
+					</div>
+				)}
 
 				<div className="flex items-center justify-between border-t border-stone-100 pt-4 dark:border-stone-800/80">
 					<button

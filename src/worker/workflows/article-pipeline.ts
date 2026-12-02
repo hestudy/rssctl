@@ -10,7 +10,7 @@ import { getAppSettings } from "../services/settings";
  */
 export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipelinePayload> {
 	async run(event: WorkflowEvent<ArticlePipelinePayload>, step: WorkflowStep): Promise<void> {
-		const { articleId, feedId, forceFulltext, forceAi, preferBrowser } = event.payload;
+		const { articleId, feedId, forceFulltext, skipFulltext, forceAi, preferBrowser } = event.payload;
 
 		// Step 1: Check feed & global policies first so we skip unnecessary steps
 		const policy = await step.do("check-policy", async () => {
@@ -23,7 +23,7 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 
 			const fulltextMode = feed?.fulltext_mode || settings.default_fulltext_mode || "auto";
 			return {
-				runFulltext: Boolean(forceFulltext || fulltextMode !== "off"),
+				runFulltext: !skipFulltext && Boolean(forceFulltext || fulltextMode !== "off"),
 				runAi: Boolean(forceAi || (settings.ai_enabled === "true" && (feed?.ai_summary_enabled ?? 1) === 1)),
 				runAutoTranslate: (feed?.auto_translate ?? 0) === 1,
 			};

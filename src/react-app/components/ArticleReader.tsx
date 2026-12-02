@@ -11,6 +11,7 @@ import {
 	Languages,
 	Loader2,
 	Mail,
+	RotateCcw,
 	Sparkles,
 	Star,
 	Type,
@@ -65,6 +66,7 @@ export function ArticleReader({
 
 	const [mode, setMode] = useState<ReadingMode>("original");
 	const [isFetchingFulltext, setIsFetchingFulltext] = useState(false);
+	const [isRestoringRss, setIsRestoringRss] = useState(false);
 	const [isSummarizing, setIsSummarizing] = useState(false);
 	const [isTranslating, setIsTranslating] = useState(false);
 	const [streamBlocks, setStreamBlocks] = useState<Record<string, string>>({});
@@ -368,6 +370,31 @@ export function ArticleReader({
 		}
 	};
 
+	const handleRestoreRss = async () => {
+		setIsRestoringRss(true);
+		try {
+			const { result } = await api.refreshFeed(article.feed_id, {
+				force: true,
+				overwriteExisting: true,
+				skipFulltext: true,
+			});
+			if (result.status === "error") {
+				onNotify(`重拉 RSS 失败：${result.error}`, "error");
+			} else {
+				setStreamBlocks({});
+				setStreamSegments([]);
+				setMode("original");
+				const updated = result.updatedCount ?? 0;
+				onNotify(`已从 RSS 恢复更新 ${updated} 篇文章原文（新增 ${result.insertedCount} 篇）`);
+				onArticleUpdated();
+			}
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : "重拉 RSS 失败", "error");
+		} finally {
+			setIsRestoringRss(false);
+		}
+	};
+
 	const handleSummarize = async () => {
 		setIsSummarizing(true);
 		try {
@@ -634,13 +661,29 @@ export function ArticleReader({
 								<button
 									type="button"
 									onClick={() => handleFulltext(true)}
-									disabled={isFetchingFulltext}
+									disabled={isFetchingFulltext || isRestoringRss}
 									title="使用 Cloudflare Browser Run 渲染抓取（适合 SPA / 动态网页）"
 									className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 								>
 									<Globe className="h-3.5 w-3.5" />
 									<span className="hidden xl:inline">Browser</span>
 								</button>
+								{article.feed_type === "rss" && article.fulltext_status !== "rss" && (
+									<button
+										type="button"
+										onClick={handleRestoreRss}
+										disabled={isRestoringRss || isFetchingFulltext}
+										title="重拉该订阅源 RSS，将最近文章恢复为 RSS 原生正文"
+										className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-orange-600 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-orange-400"
+									>
+										{isRestoringRss ? (
+											<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
+										) : (
+											<RotateCcw className="h-3.5 w-3.5" />
+										)}
+										<span className="hidden lg:inline">恢复 RSS</span>
+									</button>
+								)}
 								<span className="mx-1 h-4 w-px bg-stone-200 dark:bg-stone-800" />
 							</>
 						)}

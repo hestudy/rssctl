@@ -280,7 +280,14 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		const id = c.req.param("id");
 		const feed = await c.env.DB.prepare("SELECT * FROM feeds WHERE id = ?").bind(id).first<Feed>();
 		if (!feed) return c.json({ error: "订阅源不存在" }, 404);
-		const result = await refreshFeed(c.env, feed);
+		const body = await c.req
+			.json<{ force?: boolean; overwriteExisting?: boolean; skipFulltext?: boolean }>()
+			.catch(() => ({} as { force?: boolean; overwriteExisting?: boolean; skipFulltext?: boolean }));
+		const result = await refreshFeed(c.env, feed, {
+			force: Boolean(body.force || body.overwriteExisting),
+			overwriteExisting: Boolean(body.overwriteExisting),
+			skipFulltext: Boolean(body.skipFulltext),
+		});
 		return c.json({ result });
 	})
 	.post("/feeds/refresh-all", async (c) => {

@@ -1,4 +1,4 @@
-import { CheckCheck, Filter, Languages, Mail, Menu, RefreshCw, Search, Sparkles, Star } from "lucide-react";
+import { CheckCheck, Filter, Languages, Mail, Menu, RefreshCw, RotateCcw, Search, Sparkles, Star } from "lucide-react";
 import type { RefObject } from "react";
 import type { ArticleSummary } from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
@@ -18,6 +18,8 @@ interface ArticleListProps {
 	onMarkAllRead: () => void;
 	onRefreshCurrent?: () => void;
 	isRefreshing?: boolean;
+	onResyncCurrent?: () => void;
+	isResyncing?: boolean;
 	onOpenMobileMenu: () => void;
 }
 
@@ -36,6 +38,8 @@ export function ArticleList({
 	onMarkAllRead,
 	onRefreshCurrent,
 	isRefreshing,
+	onResyncCurrent,
+	isResyncing,
 	onOpenMobileMenu,
 }: ArticleListProps) {
 	return (
@@ -71,11 +75,22 @@ export function ArticleList({
 							<button
 								type="button"
 								onClick={onRefreshCurrent}
-								disabled={isRefreshing}
-								title="刷新当前订阅源"
+								disabled={isRefreshing || isResyncing}
+								title="刷新当前订阅源（拉取新文章）"
 								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 							>
 								<RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin text-orange-500" : ""}`} />
+							</button>
+						)}
+						{onResyncCurrent && (
+							<button
+								type="button"
+								onClick={onResyncCurrent}
+								disabled={isRefreshing || isResyncing}
+								title="重拉并恢复 RSS 原文（覆盖已有文章正文）"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-orange-600 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-orange-400"
+							>
+								<RotateCcw className={`h-4 w-4 ${isResyncing ? "animate-spin text-orange-500" : ""}`} />
 							</button>
 						)}
 						<button
