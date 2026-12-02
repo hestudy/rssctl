@@ -8,6 +8,11 @@ import { AddFeedModal, EditFeedModal, FolderPolicyModal, OpmlModal, SettingsModa
 import { Sidebar } from "./components/Sidebar";
 import { api } from "./lib/api";
 import {
+	computeRetainedArticleIndex,
+	resolveVisibleArticles,
+	type RetainedArticleState,
+} from "./lib/article-list";
+import {
 	buildRoutePath,
 	ensureInitialHistoryState,
 	getCurrentHistoryState,
@@ -34,6 +39,7 @@ export function App() {
 
 	const [selection, setSelection] = useState<NavSelection>(() => initialRouteRef.current!.selection);
 	const [selectedArticleId, setSelectedArticleId] = useState<string | null>(() => initialRouteRef.current!.articleId);
+	const [retainedArticle, setRetainedArticle] = useState<RetainedArticleState | null>(null);
 	const [searchQuery, setSearchQuery] = useState("");
 	const [unreadOnly, setUnreadOnly] = useState(false);
 	const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -160,6 +166,8 @@ export function App() {
 
 			setSelection(nextSelection);
 			setSelectedArticleId(null);
+			setRetainedArticle(null);
+			queryClient.invalidateQueries({ queryKey: ["articles"] });
 
 			if (currentState?.layer === "overlay") {
 				if (nextPath === window.location.pathname) {
@@ -190,6 +198,15 @@ export function App() {
 	const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
 
 	const isDigestMode = selection.kind === "view" && selection.view === "digest";
+	const isUnreadFiltered = (selection.kind === "view" && selection.view === "unread") || unreadOnly;
+	const listScopeKey = useMemo(
+		() => JSON.stringify({ selection, searchQuery: searchQuery.trim(), unreadOnly }),
+		[selection, searchQuery, unreadOnly],
+	);
+
+	useEffect(() => {
+		setRetainedArticle(null);
+	}, [listScopeKey]);
 
 	const articlesQuery = useQuery({
 		queryKey: ["articles", selection, searchQuery, unreadOnly],
@@ -210,6 +227,28 @@ export function App() {
 		enabled: Boolean(selectedArticleId) && !isDigestMode,
 		queryFn: () => api.getArticle(selectedArticleId!),
 	});
+
+	const rawArticles = articlesQuery.data?.articles ?? [];
+	const articles = useMemo(
+		() =>
+			resolveVisibleArticles({
+				rawArticles,
+				isUnreadFiltered,
+				selectedArticleId,
+				retainedArticle,
+				scopeKey: listScopeKey,
+				activeDetail: articleDetailQuery.data?.article,
+			}),
+		[rawArticles, isUnreadFiltered, selectedArticleId, retainedArticle, listScopeKey, articleDetailQuery.data?.article],
+	);
+
+	const activeArticleFeedId = useMemo(() => {
+		if (!selectedArticleId || isDigestMode) return null;
+		const detail = articleDetailQuery.data?.article;
+		if (detail && detail.id === selectedArticleId) return detail.feed_id;
+		const fromList = articles.find((a) => a.id === selectedArticleId);
+		return fromList?.feed_id ?? null;
+	}, [selectedArticleId, isDigestMode, articleDetailQuery.data?.article, articles]);
 
 	const digestsQuery = useQuery({
 		queryKey: ["digests"],
@@ -290,15 +329,49 @@ export function App() {
 				);
 			}
 
+			if (isUnreadFiltered) {
+				const nextIndex = computeRetainedArticleIndex(articles, article.id, true);
+				setRetainedArticle({
+					scopeKey: listScopeKey,
+					index: nextIndex,
+					article: { ...article, is_read: true },
+				});
+			}
+
 			setSelectedArticleId(article.id);
 			if (!article.is_read) {
+				const nowSec = Math.floor(Date.now() / 1000);
+				// Update list and detail caches in-place so the active article stays visible until switching away
+				queryClient.setQueriesData<{ articles: ArticleSummary[]; has_more: boolean }>(
+					{ queryKey: ["articles"] },
+					(old) =>
+						old
+							? {
+									...old,
+									articles: old.articles.map((item) =>
+										item.id === article.id ? { ...item, is_read: true, read_at: nowSec } : item,
+									),
+								}
+							: old,
+				);
+				queryClient.setQueryData<{ article: ArticleDetail }>(["article", article.id], (old) =>
+					old ? { article: { ...old.article, is_read: true, read_at: nowSec } } : old,
+				);
+
 				await api.updateArticle(article.id, { is_read: true }).catch(() => {});
 				queryClient.invalidateQueries({ queryKey: ["feeds"] });
 				queryClient.invalidateQueries({ queryKey: ["folders"] });
-				queryClient.invalidateQueries({ queryKey: ["articles"] });
+
+				// Quietly top up unread list when remaining unread items run low (active article stays pinned via retainedArticle)
+				if (isUnreadFiltered && articlesQuery.data?.has_more) {
+					const remainingUnread = rawArticles.filter((a) => !a.is_read && a.id !== article.id).length;
+					if (remainingUnread < 15) {
+						queryClient.invalidateQueries({ queryKey: ["articles"] });
+					}
+				}
 			}
 		},
-		[selection, selectedArticleId, queryClient],
+		[selection, selectedArticleId, queryClient, isUnreadFiltered, articles, listScopeKey, articlesQuery.data?.has_more, rawArticles],
 	);
 
 	const handleBackToList = useCallback(() => {
@@ -314,10 +387,19 @@ export function App() {
 
 	const handleToggleRead = useCallback(
 		async (article: ArticleDetail) => {
-			await api.updateArticle(article.id, { is_read: !article.is_read });
+			const nextIsRead = !article.is_read;
+			if (isUnreadFiltered && selectedArticleId === article.id) {
+				const idx = computeRetainedArticleIndex(articles, article.id, true);
+				setRetainedArticle({
+					scopeKey: listScopeKey,
+					index: idx,
+					article: { ...article, is_read: nextIsRead },
+				});
+			}
+			await api.updateArticle(article.id, { is_read: nextIsRead });
 			invalidateAll();
 		},
-		[invalidateAll],
+		[invalidateAll, isUnreadFiltered, selectedArticleId, articles, listScopeKey],
 	);
 
 	const handleToggleStar = useCallback(
@@ -330,6 +412,7 @@ export function App() {
 	);
 
 	const handleMarkAllRead = useCallback(async () => {
+		setRetainedArticle(null);
 		await api.markAllRead({
 			feedId: selection.kind === "feed" ? selection.feedId : undefined,
 			folderId: selection.kind === "folder" ? selection.folderId : undefined,
@@ -338,8 +421,6 @@ export function App() {
 		notify("已全部标记为已读");
 		invalidateAll();
 	}, [selection, invalidateAll, notify]);
-
-	const articles = articlesQuery.data?.articles ?? [];
 
 	// Keyboard shortcuts: j/k navigate, m read, s star, o open original, / search
 	useEffect(() => {
@@ -433,6 +514,7 @@ export function App() {
 			feeds={feedsQuery.data?.feeds ?? []}
 			counts={counts}
 			selection={selection}
+			activeArticleFeedId={activeArticleFeedId}
 			onSelect={navigateToSelection}
 			onOpenAddFeed={() => openOverlay("add-feed")}
 			onOpenOpml={() => openOverlay("opml")}

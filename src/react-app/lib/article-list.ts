@@ -1,0 +1,80 @@
+import type { ArticleDetail, ArticleSummary } from "../../shared/types";
+
+export interface RetainedArticleState {
+	scopeKey: string;
+	index: number;
+	article: ArticleSummary;
+}
+
+/**
+ * Computes the index an article will occupy after any previously-read articles
+ * (other than the newly selected one) are evicted from an unread-filtered list.
+ */
+export function computeRetainedArticleIndex(
+	visibleArticles: ArticleSummary[],
+	targetArticleId: string,
+	isUnreadFiltered: boolean,
+): number {
+	const remaining = isUnreadFiltered
+		? visibleArticles.filter((item) => !item.is_read || item.id === targetArticleId)
+		: visibleArticles;
+	const idx = remaining.findIndex((item) => item.id === targetArticleId);
+	return idx >= 0 ? idx : 0;
+}
+
+/**
+ * Resolves the visible article list for `ArticleList`:
+ * - In unread-filtered views, keeps the currently active article visible even after
+ *   it is marked read, and evicts previously-read items once selection moves away.
+ * - If a background refetch drops the active read article, re-inserts it at its
+ *   remembered position merged with the latest `ArticleDetail` metadata.
+ */
+export function resolveVisibleArticles(params: {
+	rawArticles: ArticleSummary[];
+	isUnreadFiltered: boolean;
+	selectedArticleId: string | null;
+	retainedArticle: RetainedArticleState | null;
+	scopeKey: string;
+	activeDetail?: ArticleDetail | null;
+}): ArticleSummary[] {
+	const { rawArticles, isUnreadFiltered, selectedArticleId, retainedArticle, scopeKey, activeDetail } = params;
+
+	let list = isUnreadFiltered
+		? rawArticles.filter((a) => !a.is_read || a.id === selectedArticleId)
+		: rawArticles;
+
+	if (
+		isUnreadFiltered &&
+		selectedArticleId &&
+		retainedArticle &&
+		retainedArticle.scopeKey === scopeKey &&
+		retainedArticle.article.id === selectedArticleId &&
+		!list.some((a) => a.id === selectedArticleId)
+	) {
+		const merged: ArticleSummary =
+			activeDetail && activeDetail.id === selectedArticleId
+				? {
+						...retainedArticle.article,
+						title: activeDetail.title,
+						title_zh: activeDetail.title_zh,
+						excerpt: activeDetail.excerpt,
+						fulltext_status: activeDetail.fulltext_status,
+						ai_tldr: activeDetail.ai_tldr,
+						ai_points: activeDetail.ai_points,
+						ai_tags: activeDetail.ai_tags,
+						ai_score: activeDetail.ai_score,
+						ai_status: activeDetail.ai_status,
+						ai_error: activeDetail.ai_error,
+						is_read: activeDetail.is_read,
+						is_starred: activeDetail.is_starred,
+						read_at: activeDetail.read_at,
+						has_translation: activeDetail.has_translation,
+					}
+				: retainedArticle.article;
+
+		const insertAt = Math.min(Math.max(0, retainedArticle.index), list.length);
+		list = [...list.slice(0, insertAt), merged, ...list.slice(insertAt)];
+	}
+
+	return list;
+}

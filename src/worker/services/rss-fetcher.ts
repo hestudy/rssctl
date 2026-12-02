@@ -1,8 +1,9 @@
 import { XMLParser } from "fast-xml-parser";
 import { escapeHtmlText } from "../../shared/article-dom";
-import type { Feed } from "../../shared/types";
+import type { Feed, FulltextMode, FulltextStatus } from "../../shared/types";
 import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
+import { extractFulltextForArticle } from "./fulltext";
 import { createExcerpt, sanitizeHtml } from "./sanitizer";
 import { getAppSettings } from "./settings";
 
@@ -522,6 +523,168 @@ export async function refreshDueFeeds(env: Env, batchLimit = 12): Promise<Refres
 					error: item.reason instanceof Error ? item.reason.message : String(item.reason),
 				},
 	);
+}
+
+export function findMatchingFeedItem(
+	items: ParsedFeedItem[],
+	guid: string,
+	url: string | null,
+): ParsedFeedItem | null {
+	const byGuid = items.find((item) => item.guid === guid);
+	if (byGuid) return byGuid;
+	const normalizedUrl = url?.trim();
+	if (normalizedUrl) {
+		const byUrl = items.find((item) => item.url?.trim() === normalizedUrl);
+		if (byUrl) return byUrl;
+	}
+	return null;
+}
+
+export interface RefreshSingleArticleResult {
+	updated: boolean;
+	source: "rss" | "fulltext" | "browser" | "none";
+	status: FulltextStatus;
+	message?: string;
+}
+
+export async function refreshSingleArticle(env: Env, articleId: string): Promise<RefreshSingleArticleResult | null> {
+	const row = await env.DB.prepare(
+		`SELECT a.id, a.feed_id, a.guid, a.url, a.title, a.content_r2_key, a.translation_r2_key, a.fulltext_status,
+			f.type AS feed_type, f.feed_url, f.site_url, f.fulltext_mode
+		 FROM articles a
+		 JOIN feeds f ON f.id = a.feed_id
+		 WHERE a.id = ?`,
+	)
+		.bind(articleId)
+		.first<{
+			id: string;
+			feed_id: string;
+			guid: string;
+			url: string | null;
+			title: string;
+			content_r2_key: string | null;
+			translation_r2_key: string | null;
+			fulltext_status: FulltextStatus;
+			feed_type: Feed["type"];
+			feed_url: string;
+			site_url: string | null;
+			fulltext_mode: FulltextMode;
+		}>();
+
+	if (!row) return null;
+
+	if (row.feed_type !== "rss") {
+		if (row.url) {
+			const ft = await extractFulltextForArticle(env, articleId, { force: true });
+			if (ft.updated) {
+				return {
+					updated: true,
+					source: ft.status === "browser" ? "browser" : "fulltext",
+					status: ft.status,
+				};
+			}
+		}
+		return {
+			updated: false,
+			source: "none",
+			status: row.fulltext_status,
+			message: "Newsletter 文章无法从 RSS 重新拉取",
+		};
+	}
+
+	let rssRestored = false;
+	let rssError: string | null = null;
+
+	if (isSafeHttpUrl(row.feed_url)) {
+		try {
+			const res = await fetch(row.feed_url, {
+				headers: {
+					"User-Agent": "cf-rss/1.0 (+https://developers.cloudflare.com/workers/)",
+					Accept: "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, */*",
+				},
+				redirect: "follow",
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (!res.ok) {
+				rssError = `HTTP ${res.status} ${res.statusText}`;
+			} else {
+				const parsed = parseFeedText(await res.text(), row.feed_url);
+				const matched = findMatchingFeedItem(parsed.items, row.guid, row.url);
+				if (matched) {
+					const sanitized = await sanitizeHtml(matched.contentHtml, {
+						baseUrl: matched.url || parsed.siteUrl || row.site_url || row.feed_url,
+						imageProxySecret: env.IMAGE_PROXY_SECRET,
+						articleTitle: matched.title,
+					});
+					const contentKey = row.content_r2_key || `articles/${row.feed_id}/${row.id}/content.html`;
+					await env.BUCKET.put(contentKey, sanitized, {
+						httpMetadata: { contentType: "text/html; charset=utf-8" },
+					});
+					if (row.translation_r2_key) {
+						await env.BUCKET.delete(row.translation_r2_key).catch(() => {});
+					}
+					const excerpt = createExcerpt(sanitized);
+					await env.DB.prepare(
+						`UPDATE articles SET
+							title = ?,
+							url = COALESCE(?, url),
+							author = COALESCE(?, author),
+							excerpt = ?,
+							content_r2_key = ?,
+							fulltext_status = 'rss',
+							translation_r2_key = NULL,
+							ai_error = NULL
+						 WHERE id = ?`,
+					)
+						.bind(matched.title, matched.url, matched.author, excerpt, contentKey, row.id)
+						.run();
+					rssRestored = true;
+				}
+			}
+		} catch (err) {
+			rssError = err instanceof Error ? err.message : String(err);
+		}
+	}
+
+	if (row.fulltext_mode === "off") {
+		if (rssRestored) {
+			return { updated: true, source: "rss", status: "rss" };
+		}
+		return {
+			updated: false,
+			source: "none",
+			status: row.fulltext_status,
+			message: rssError
+				? `拉取 RSS 失败：${rssError}`
+				: "该文章已不在当前 RSS 列表中（可点击「抓全文」或打开原文）",
+		};
+	}
+
+	const ft = await extractFulltextForArticle(env, articleId, {
+		force: !rssRestored,
+		preferBrowser: row.fulltext_mode === "browser",
+	});
+
+	if (ft.updated) {
+		return {
+			updated: true,
+			source: ft.status === "browser" ? "browser" : "fulltext",
+			status: ft.status,
+		};
+	}
+
+	if (rssRestored) {
+		return { updated: true, source: "rss", status: "rss" };
+	}
+
+	return {
+		updated: false,
+		source: "none",
+		status: ft.status,
+		message: rssError
+			? `刷新失败（RSS：${rssError}，且未能抓取到有效正文）`
+			: "该文章已不在当前 RSS 列表中，且未能抓取到有效正文",
+	};
 }
 
 export interface OpmlOutlineItem {

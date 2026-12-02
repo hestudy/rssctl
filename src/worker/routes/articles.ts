@@ -3,6 +3,7 @@ import { streamSSE } from "hono/streaming";
 import type { ArticleDetail, ArticleSummary, ArticleTranslation } from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
+import { refreshSingleArticle } from "../services/rss-fetcher";
 
 interface ArticleRow {
 	id: string;
@@ -242,6 +243,12 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		}
 
 		return c.json({ ok: true });
+	})
+	.post("/articles/:id/refresh", async (c) => {
+		const id = c.req.param("id");
+		const result = await refreshSingleArticle(c.env, id);
+		if (!result) return c.json({ error: "文章不存在" }, 404);
+		return c.json({ result });
 	})
 	.post("/articles/:id/fulltext", async (c) => {
 		const id = c.req.param("id");

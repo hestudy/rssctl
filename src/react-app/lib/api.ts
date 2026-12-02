@@ -150,6 +150,10 @@ export const api = {
 			body: JSON.stringify(payload),
 		}),
 
+	refreshArticle: (id: string) =>
+		requestJson<{
+			result: { updated: boolean; source: "rss" | "fulltext" | "browser" | "none"; status: string; message?: string };
+		}>(`/api/articles/${id}/refresh`, { method: "POST" }),
 	fetchFulltext: (id: string, preferBrowser = false) =>
 		requestJson<{ result: { status: string; updated: boolean } }>(
 			`/api/articles/${id}/fulltext${preferBrowser ? "?browser=true" : ""}`,

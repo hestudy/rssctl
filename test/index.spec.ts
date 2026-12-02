@@ -8,15 +8,20 @@ import {
 	normalizeArticleDocument,
 } from "../src/shared/article-dom";
 import {
+	computeRetainedArticleIndex,
+	resolveVisibleArticles,
+} from "../src/react-app/lib/article-list";
+import {
 	buildRoutePath,
 	isAppHistoryState,
 	isSameSelection,
 	parseRoutePath,
 } from "../src/react-app/lib/navigation";
+import type { ArticleSummary } from "../src/shared/types";
 import { isFastNewsFolderName } from "../src/worker/routes/feeds";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
 import { isBlockedOrErrorPage } from "../src/worker/services/fulltext";
-import { generateOpml, parseFeedText, parseOpml } from "../src/worker/services/rss-fetcher";
+import { findMatchingFeedItem, generateOpml, parseFeedText, parseOpml } from "../src/worker/services/rss-fetcher";
 import {
 	countEffectiveWords,
 	createExcerpt,
@@ -371,5 +376,84 @@ describe("Fulltext blocked/error page guard", () => {
 				4,
 			);
 		expect(isBlockedOrErrorPage(normalArticle, "Networking on Cloudflare Workers")).toBe(false);
+	});
+});
+
+describe("Unread article retention during reading", () => {
+	const makeArticle = (id: string, is_read = false): ArticleSummary => ({
+		id,
+		feed_id: "feed-1",
+		feed_title: "NodeSeek",
+		feed_type: "rss",
+		feed_icon_url: null,
+		guid: id,
+		url: `https://example.com/${id}`,
+		title: `Article ${id}`,
+		title_zh: null,
+		author: null,
+		published_at: 1700000000,
+		fetched_at: 1700000000,
+		excerpt: "excerpt",
+		fulltext_status: "rss",
+		ai_tldr: null,
+		ai_points: [],
+		ai_tags: [],
+		ai_score: null,
+		ai_status: "skipped",
+		ai_error: null,
+		is_read,
+		is_starred: false,
+		read_at: is_read ? 1700000010 : null,
+		has_translation: false,
+	});
+
+	it("keeps active article visible after marking read and removes it when switching to the next article", () => {
+		const a = makeArticle("a", true);
+		const b = makeArticle("b", false);
+		const c = makeArticle("c", false);
+
+		// Active article A stays visible even though it is now marked read
+		const whileReadingA = resolveVisibleArticles({
+			rawArticles: [a, b, c],
+			isUnreadFiltered: true,
+			selectedArticleId: "a",
+			retainedArticle: { scopeKey: "unread", index: 0, article: a },
+			scopeKey: "unread",
+		});
+		expect(whileReadingA.map((x) => x.id)).toEqual(["a", "b", "c"]);
+
+		// Background refetch returns only unread [b, c]; active A is still re-inserted at index 0
+		const afterRefetchWhileReadingA = resolveVisibleArticles({
+			rawArticles: [b, c],
+			isUnreadFiltered: true,
+			selectedArticleId: "a",
+			retainedArticle: { scopeKey: "unread", index: 0, article: a },
+			scopeKey: "unread",
+		});
+		expect(afterRefetchWhileReadingA.map((x) => x.id)).toEqual(["a", "b", "c"]);
+
+		// Switching to B evicts read A and anchors B at index 0
+		const nextIndexForB = computeRetainedArticleIndex(whileReadingA, "b", true);
+		expect(nextIndexForB).toBe(0);
+		const whileReadingB = resolveVisibleArticles({
+			rawArticles: [a, { ...b, is_read: true }, c],
+			isUnreadFiltered: true,
+			selectedArticleId: "b",
+			retainedArticle: { scopeKey: "unread", index: nextIndexForB, article: { ...b, is_read: true } },
+			scopeKey: "unread",
+		});
+		expect(whileReadingB.map((x) => x.id)).toEqual(["b", "c"]);
+	});
+});
+
+describe("Single-article RSS item matching", () => {
+	it("matches by guid first and falls back to URL", () => {
+		const items = [
+			{ guid: "g-1", title: "One", url: "https://example.com/1", author: null, publishedAt: 1, contentHtml: "<p>1</p>" },
+			{ guid: "g-2", title: "Two", url: "https://example.com/2", author: null, publishedAt: 2, contentHtml: "<p>2</p>" },
+		];
+		expect(findMatchingFeedItem(items, "g-2", "https://example.com/1")?.title).toBe("Two");
+		expect(findMatchingFeedItem(items, "changed-guid", "https://example.com/1")?.title).toBe("One");
+		expect(findMatchingFeedItem(items, "missing", "https://example.com/999")).toBeNull();
 	});
 });

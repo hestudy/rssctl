@@ -11,7 +11,7 @@ import {
 	Languages,
 	Loader2,
 	Mail,
-	RotateCcw,
+	RefreshCw,
 	Sparkles,
 	Star,
 	Type,
@@ -66,7 +66,7 @@ export function ArticleReader({
 
 	const [mode, setMode] = useState<ReadingMode>("original");
 	const [isFetchingFulltext, setIsFetchingFulltext] = useState(false);
-	const [isRestoringRss, setIsRestoringRss] = useState(false);
+	const [isRefreshingArticle, setIsRefreshingArticle] = useState(false);
 	const [isSummarizing, setIsSummarizing] = useState(false);
 	const [isTranslating, setIsTranslating] = useState(false);
 	const [streamBlocks, setStreamBlocks] = useState<Record<string, string>>({});
@@ -370,28 +370,29 @@ export function ArticleReader({
 		}
 	};
 
-	const handleRestoreRss = async () => {
-		setIsRestoringRss(true);
+	const handleRefreshArticle = async () => {
+		setIsRefreshingArticle(true);
 		try {
-			const { result } = await api.refreshFeed(article.feed_id, {
-				force: true,
-				overwriteExisting: true,
-				skipFulltext: true,
-			});
-			if (result.status === "error") {
-				onNotify(`重拉 RSS 失败：${result.error}`, "error");
-			} else {
+			const { result } = await api.refreshArticle(article.id);
+			if (result.updated) {
 				setStreamBlocks({});
 				setStreamSegments([]);
 				setMode("original");
-				const updated = result.updatedCount ?? 0;
-				onNotify(`已从 RSS 恢复更新 ${updated} 篇文章原文（新增 ${result.insertedCount} 篇）`);
+				const msg =
+					result.source === "browser"
+						? "当前文章已通过 Browser Run 刷新正文"
+						: result.source === "fulltext"
+							? "当前文章已刷新并重新抓取正文"
+							: "当前文章已从 RSS 刷新";
+				onNotify(msg);
 				onArticleUpdated();
+			} else {
+				onNotify(result.message || "未能刷新当前文章", "error");
 			}
 		} catch (err) {
-			onNotify(err instanceof Error ? err.message : "重拉 RSS 失败", "error");
+			onNotify(err instanceof Error ? err.message : "刷新当前文章失败", "error");
 		} finally {
-			setIsRestoringRss(false);
+			setIsRefreshingArticle(false);
 		}
 	};
 
@@ -587,6 +588,17 @@ export function ArticleReader({
 						>
 							<ChevronRight className="h-5 w-5" />
 						</button>
+						{(article.feed_type === "rss" || article.url) && (
+							<button
+								type="button"
+								onClick={handleRefreshArticle}
+								disabled={isRefreshingArticle || isFetchingFulltext}
+								aria-label="刷新当前文章"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 disabled:opacity-40 dark:text-stone-300 dark:active:bg-stone-800"
+							>
+								<RefreshCw className={`h-4 w-4 ${isRefreshingArticle ? "animate-spin text-orange-500" : ""}`} />
+							</button>
+						)}
 						<div className="relative" ref={mobileTypoMenuRef}>
 							<button
 								type="button"
@@ -642,47 +654,45 @@ export function ArticleReader({
 					</div>
 
 					<div className="flex shrink-0 items-center gap-1">
-						{article.url && (
+						{(article.feed_type === "rss" || article.url) && (
 							<>
 								<button
 									type="button"
-									onClick={() => handleFulltext(false)}
-									disabled={isFetchingFulltext}
-									title="轻量抓取原文正文"
+									onClick={handleRefreshArticle}
+									disabled={isRefreshingArticle || isFetchingFulltext}
+									title="刷新当前文章（仅重新拉取本篇 RSS / 按订阅策略刷新正文）"
 									className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 								>
-									{isFetchingFulltext ? (
-										<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
-									) : (
-										<FileText className="h-3.5 w-3.5" />
-									)}
-									<span className="hidden lg:inline">抓全文</span>
+									<RefreshCw className={`h-3.5 w-3.5 ${isRefreshingArticle ? "animate-spin text-orange-500" : ""}`} />
+									<span className="hidden lg:inline">刷新</span>
 								</button>
-								<button
-									type="button"
-									onClick={() => handleFulltext(true)}
-									disabled={isFetchingFulltext || isRestoringRss}
-									title="使用 Cloudflare Browser Run 渲染抓取（适合 SPA / 动态网页）"
-									className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
-								>
-									<Globe className="h-3.5 w-3.5" />
-									<span className="hidden xl:inline">Browser</span>
-								</button>
-								{article.feed_type === "rss" && article.fulltext_status !== "rss" && (
-									<button
-										type="button"
-										onClick={handleRestoreRss}
-										disabled={isRestoringRss || isFetchingFulltext}
-										title="重拉该订阅源 RSS，将最近文章恢复为 RSS 原生正文"
-										className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-orange-600 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-orange-400"
-									>
-										{isRestoringRss ? (
-											<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
-										) : (
-											<RotateCcw className="h-3.5 w-3.5" />
-										)}
-										<span className="hidden lg:inline">恢复 RSS</span>
-									</button>
+								{article.url && (
+									<>
+										<button
+											type="button"
+											onClick={() => handleFulltext(false)}
+											disabled={isFetchingFulltext || isRefreshingArticle}
+											title="轻量抓取原文正文"
+											className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+										>
+											{isFetchingFulltext ? (
+												<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
+											) : (
+												<FileText className="h-3.5 w-3.5" />
+											)}
+											<span className="hidden lg:inline">抓全文</span>
+										</button>
+										<button
+											type="button"
+											onClick={() => handleFulltext(true)}
+											disabled={isFetchingFulltext || isRefreshingArticle}
+											title="使用 Cloudflare Browser Run 渲染抓取（适合 SPA / 动态网页）"
+											className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+										>
+											<Globe className="h-3.5 w-3.5" />
+											<span className="hidden xl:inline">Browser</span>
+										</button>
+									</>
 								)}
 								<span className="mx-1 h-4 w-px bg-stone-200 dark:bg-stone-800" />
 							</>

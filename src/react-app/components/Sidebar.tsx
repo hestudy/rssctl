@@ -18,7 +18,7 @@ import {
 	Sun,
 	Zap,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Feed, Folder } from "../../shared/types";
 import type { FeedCounts } from "../lib/api";
 import type { NavSelection } from "../lib/navigation";
@@ -30,6 +30,7 @@ interface SidebarProps {
 	feeds: Feed[];
 	counts: FeedCounts;
 	selection: NavSelection;
+	activeArticleFeedId?: string | null;
 	onSelect: (sel: NavSelection) => void;
 	onOpenAddFeed: () => void;
 	onOpenOpml: () => void;
@@ -47,6 +48,7 @@ export function Sidebar({
 	feeds,
 	counts,
 	selection,
+	activeArticleFeedId = null,
 	onSelect,
 	onOpenAddFeed,
 	onOpenOpml,
@@ -59,6 +61,53 @@ export function Sidebar({
 	onToggleDarkMode,
 }: SidebarProps) {
 	const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+	const navRef = useRef<HTMLElement | null>(null);
+	const feedItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+	const lastFocusedFeedIdRef = useRef<string | null>(null);
+
+	const registerFeedItemRef = useCallback((feedId: string, el: HTMLDivElement | null) => {
+		if (el) {
+			feedItemRefs.current.set(feedId, el);
+		} else {
+			feedItemRefs.current.delete(feedId);
+		}
+	}, []);
+
+	// Auto-expand the folder containing the currently-read article's feed
+	useEffect(() => {
+		if (!activeArticleFeedId) return;
+		const feed = feeds.find((f) => f.id === activeArticleFeedId);
+		if (!feed?.folder_id) return;
+		const folderId = feed.folder_id;
+		setCollapsedFolders((prev) => (prev[folderId] ? { ...prev, [folderId]: false } : prev));
+	}, [activeArticleFeedId, feeds]);
+
+	// Smoothly scroll the sidebar nav to keep the currently-read article's feed in view
+	useEffect(() => {
+		if (!activeArticleFeedId) {
+			lastFocusedFeedIdRef.current = null;
+			return;
+		}
+		if (lastFocusedFeedIdRef.current === activeArticleFeedId) return;
+
+		const navEl = navRef.current;
+		const itemEl = feedItemRefs.current.get(activeArticleFeedId);
+		if (!navEl || !itemEl || navEl.clientHeight === 0) return;
+
+		lastFocusedFeedIdRef.current = activeArticleFeedId;
+
+		const navRect = navEl.getBoundingClientRect();
+		const itemRect = itemEl.getBoundingClientRect();
+		const comfortPad = Math.min(48, navRect.height * 0.15);
+		const isComfortablyVisible =
+			itemRect.top >= navRect.top + comfortPad && itemRect.bottom <= navRect.bottom - comfortPad;
+
+		if (!isComfortablyVisible) {
+			const itemOffsetTop = itemRect.top - navRect.top + navEl.scrollTop;
+			const targetTop = Math.max(0, itemOffsetTop - navEl.clientHeight / 2 + itemRect.height / 2);
+			navEl.scrollTo({ top: targetTop, behavior: "smooth" });
+		}
+	}, [activeArticleFeedId, collapsedFolders, feeds]);
 
 	const toggleFolder = (id: string) => {
 		setCollapsedFolders((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -121,7 +170,7 @@ export function Sidebar({
 			</div>
 
 			{/* Scrollable Navigation */}
-			<nav className="flex-1 overflow-y-auto px-3 py-3">
+			<nav ref={navRef} className="flex-1 overflow-y-auto px-3 py-3">
 				{/* Smart Views */}
 				<div className="space-y-0.5">
 					{smartViews.map((item) => {
@@ -241,6 +290,8 @@ export function Sidebar({
 												feed={feed}
 												nested
 												active={selection.kind === "feed" && selection.feedId === feed.id}
+												readingActive={activeArticleFeedId === feed.id}
+												itemRef={(el) => registerFeedItemRef(feed.id, el)}
 												onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
 												onEdit={() => onEditFeed(feed)}
 											/>
@@ -258,6 +309,8 @@ export function Sidebar({
 									key={feed.id}
 									feed={feed}
 									active={selection.kind === "feed" && selection.feedId === feed.id}
+									readingActive={activeArticleFeedId === feed.id}
+									itemRef={(el) => registerFeedItemRef(feed.id, el)}
 									onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
 									onEdit={() => onEditFeed(feed)}
 								/>
@@ -308,24 +361,33 @@ export function Sidebar({
 function FeedNavItem({
 	feed,
 	active,
+	readingActive = false,
 	nested = false,
+	itemRef,
 	onSelect,
 	onEdit,
 }: {
 	feed: Feed;
 	active: boolean;
+	readingActive?: boolean;
 	nested?: boolean;
+	itemRef?: (el: HTMLDivElement | null) => void;
 	onSelect: () => void;
 	onEdit: () => void;
 }) {
+	const isHighlighted = active || readingActive;
 	return (
 		<div
+			ref={itemRef}
+			aria-current={active ? "page" : readingActive ? "true" : undefined}
 			className={`group flex h-8 items-center justify-between gap-2 rounded-lg text-[13px] transition ${
 				nested ? "px-2" : "px-2.5"
 			} ${
 				active
 					? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
-					: "text-stone-600 hover:bg-stone-200/70 dark:text-stone-400 dark:hover:bg-stone-800/80"
+					: readingActive
+						? "bg-orange-500/10 font-semibold text-orange-700 ring-1 ring-inset ring-orange-400/40 dark:bg-orange-500/18 dark:text-orange-300 dark:ring-orange-500/35"
+						: "text-stone-600 hover:bg-stone-200/70 dark:text-stone-400 dark:hover:bg-stone-800/80"
 			}`}
 		>
 			<button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
@@ -357,7 +419,7 @@ function FeedNavItem({
 				{(feed.unread_count ?? 0) > 0 && (
 					<span
 						className={`text-right text-[11px] font-medium tabular-nums transition-opacity md:group-hover:opacity-0 md:group-focus-within:opacity-0 ${
-							active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+							isHighlighted ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
 						}`}
 					>
 						{feed.unread_count}
