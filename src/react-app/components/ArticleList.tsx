@@ -12,6 +12,7 @@ interface ArticleListProps {
 	searchQuery: string;
 	onSearchChange: (q: string) => void;
 	searchInputRef: RefObject<HTMLInputElement | null>;
+	scrollContainerRef?: RefObject<HTMLDivElement | null>;
 	unreadOnly: boolean;
 	onToggleUnreadOnly: () => void;
 	onMarkAllRead: () => void;
@@ -29,6 +30,7 @@ export function ArticleList({
 	searchQuery,
 	onSearchChange,
 	searchInputRef,
+	scrollContainerRef,
 	unreadOnly,
 	onToggleUnreadOnly,
 	onMarkAllRead,
@@ -104,7 +106,7 @@ export function ArticleList({
 			</div>
 
 			{/* Inset Rounded Article Cards */}
-			<div className="safe-bottom flex-1 overflow-y-auto p-2.5">
+			<div ref={scrollContainerRef} className="safe-bottom flex-1 overflow-y-auto p-2.5">
 				{isLoading ? (
 					<div className="space-y-2">
 						{Array.from({ length: 6 }).map((_, i) => (

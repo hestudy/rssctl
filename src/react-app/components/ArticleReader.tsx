@@ -14,13 +14,14 @@ import {
 	Sparkles,
 	Star,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ArticleDetail, TranslationSegment } from "../../shared/types";
 import { api } from "../lib/api";
 
 interface ArticleReaderProps {
 	article: ArticleDetail | null;
 	isLoading: boolean;
+	error?: string | null;
 	onBack?: () => void;
 	hasPrev?: boolean;
 	hasNext?: boolean;
@@ -35,6 +36,7 @@ interface ArticleReaderProps {
 export function ArticleReader({
 	article,
 	isLoading,
+	error,
 	onBack,
 	hasPrev,
 	hasNext,
@@ -45,6 +47,7 @@ export function ArticleReader({
 	onArticleUpdated,
 	onNotify,
 }: ArticleReaderProps) {
+	const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 	const [mode, setMode] = useState<"original" | "bilingual">("original");
 	const [isFetchingFulltext, setIsFetchingFulltext] = useState(false);
 	const [isSummarizing, setIsSummarizing] = useState(false);
@@ -57,11 +60,27 @@ export function ArticleReader({
 		setStreamSegments([]);
 		setTranslateProgress(null);
 		setIsTranslating(false);
+		scrollContainerRef.current?.scrollTo({ top: 0 });
 	}, [article?.id]);
 
 	if (isLoading) {
 		return (
 			<main className="flex flex-1 flex-col bg-white dark:bg-stone-950">
+				<header className="safe-top shrink-0 border-b border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
+					<div className="flex h-14 items-center gap-2 px-3">
+						{onBack && (
+							<button
+								type="button"
+								onClick={onBack}
+								aria-label="返回文章列表"
+								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+							>
+								<ArrowLeft className="h-5 w-5" />
+							</button>
+						)}
+						<span className="truncate text-sm font-medium text-stone-500 dark:text-stone-400">正在加载文章…</span>
+					</div>
+				</header>
 				<div className="hidden h-14 shrink-0 border-b border-stone-200/80 md:block dark:border-stone-800/80" />
 				<div className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
 					<div className="mx-auto w-full max-w-[680px] animate-pulse space-y-5">
@@ -74,6 +93,43 @@ export function ArticleReader({
 							<div className="h-4 w-4/5 rounded bg-stone-200/80 dark:bg-stone-800" />
 						</div>
 					</div>
+				</div>
+			</main>
+		);
+	}
+
+	if (!article && error) {
+		return (
+			<main className="flex flex-1 flex-col bg-white dark:bg-stone-950">
+				<header className="safe-top shrink-0 border-b border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
+					<div className="flex h-14 items-center gap-2 px-3">
+						{onBack && (
+							<button
+								type="button"
+								onClick={onBack}
+								aria-label="返回文章列表"
+								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+							>
+								<ArrowLeft className="h-5 w-5" />
+							</button>
+						)}
+						<span className="truncate text-sm font-medium text-stone-600 dark:text-stone-300">返回文章列表</span>
+					</div>
+				</header>
+				<div className="hidden h-14 shrink-0 border-b border-stone-200/80 md:block dark:border-stone-800/80" />
+				<div className="flex flex-1 flex-col items-center justify-center px-8 text-center">
+					<BookOpen className="mb-3.5 h-10 w-10 text-stone-300 dark:text-stone-700" />
+					<p className="text-sm font-medium text-stone-600 dark:text-stone-300">{error}</p>
+					{onBack && (
+						<button
+							type="button"
+							onClick={onBack}
+							className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-xl bg-stone-900 px-4 text-xs font-semibold text-white transition hover:bg-stone-800 dark:bg-orange-500 dark:hover:bg-orange-600"
+						>
+							<ArrowLeft className="h-3.5 w-3.5" />
+							<span>返回文章列表</span>
+						</button>
+					)}
 				</div>
 			</main>
 		);
@@ -349,7 +405,7 @@ export function ArticleReader({
 			</header>
 
 			{/* Scrollable Editorial Article Content (680px optimal reading measure) */}
-			<div className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
+			<div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
 				<article className="mx-auto w-full max-w-[680px] pb-24">
 					{/* Title & Meta */}
 					<div className="mb-8">

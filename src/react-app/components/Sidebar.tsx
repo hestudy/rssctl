@@ -21,11 +21,9 @@ import {
 import { useState } from "react";
 import type { Feed, Folder } from "../../shared/types";
 import type { FeedCounts } from "../lib/api";
+import type { NavSelection } from "../lib/navigation";
 
-export type NavSelection =
-	| { kind: "view"; view: "unread" | "all" | "high-score" | "starred" | "newsletters" | "digest" }
-	| { kind: "folder"; folderId: string; name: string }
-	| { kind: "feed"; feedId: string; name: string };
+export type { NavSelection };
 
 interface SidebarProps {
 	folders: Folder[];

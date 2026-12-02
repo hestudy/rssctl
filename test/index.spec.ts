@@ -1,4 +1,10 @@
 import { describe, expect, it } from "vitest";
+import {
+	buildRoutePath,
+	isAppHistoryState,
+	isSameSelection,
+	parseRoutePath,
+} from "../src/react-app/lib/navigation";
 import { isFastNewsFolderName } from "../src/worker/routes/feeds";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
 import { generateOpml, parseFeedText, parseOpml } from "../src/worker/services/rss-fetcher";
@@ -175,5 +181,67 @@ describe("AI quota guardrails: word count, title translation, and fast-news fold
 		expect(parseNonNegativeInt("-5", 100)).toBe(100);
 		expect(parseNonNegativeInt("abc", 150)).toBe(150);
 		expect(parseNonNegativeInt("999999", 150, 10000)).toBe(10000);
+	});
+});
+
+describe("Path-based SPA navigation routes", () => {
+	it("parses and builds smart view & article paths cleanly", () => {
+		expect(parseRoutePath("/")).toEqual({ selection: { kind: "view", view: "unread" }, articleId: null });
+		expect(parseRoutePath("/unread")).toEqual({ selection: { kind: "view", view: "unread" }, articleId: null });
+		expect(parseRoutePath("/articles/art-123")).toEqual({
+			selection: { kind: "view", view: "unread" },
+			articleId: "art-123",
+		});
+		expect(parseRoutePath("/unread/articles/art-123")).toEqual({
+			selection: { kind: "view", view: "unread" },
+			articleId: "art-123",
+		});
+		expect(parseRoutePath("/starred/articles/art-456")).toEqual({
+			selection: { kind: "view", view: "starred" },
+			articleId: "art-456",
+		});
+		expect(parseRoutePath("/digest")).toEqual({ selection: { kind: "view", view: "digest" }, articleId: null });
+
+		expect(buildRoutePath({ kind: "view", view: "unread" }, null)).toBe("/");
+		expect(buildRoutePath({ kind: "view", view: "unread" }, "art-123")).toBe("/articles/art-123");
+		expect(buildRoutePath({ kind: "view", view: "high-score" }, "art-123")).toBe("/high-score/articles/art-123");
+		expect(buildRoutePath({ kind: "view", view: "digest" }, "ignored")).toBe("/digest");
+	});
+
+	it("round-trips folder and feed article routes including special characters", () => {
+		const folderPath = buildRoutePath({ kind: "folder", folderId: "folder-ai", name: "AI" }, "a/b 1");
+		expect(folderPath).toBe("/folders/folder-ai/articles/a%2Fb%201");
+		expect(parseRoutePath(folderPath)).toEqual({
+			selection: { kind: "folder", folderId: "folder-ai", name: "" },
+			articleId: "a/b 1",
+		});
+
+		const feedPath = buildRoutePath({ kind: "feed", feedId: "feed-01", name: "Blog" }, null);
+		expect(feedPath).toBe("/feeds/feed-01");
+		expect(parseRoutePath(feedPath)).toEqual({
+			selection: { kind: "feed", feedId: "feed-01", name: "" },
+			articleId: null,
+		});
+
+		expect(parseRoutePath("/feeds/feed-01/articles/art-99/?foo=bar")).toEqual({
+			selection: { kind: "feed", feedId: "feed-01", name: "" },
+			articleId: "art-99",
+		});
+	});
+
+	it("falls back to default unread view for unrecognized paths and validates history state", () => {
+		expect(parseRoutePath("/not-a-valid/route/here")).toEqual({
+			selection: { kind: "view", view: "unread" },
+			articleId: null,
+		});
+		expect(
+			isSameSelection(
+				{ kind: "feed", feedId: "f1", name: "Old Name" },
+				{ kind: "feed", feedId: "f1", name: "" },
+			),
+		).toBe(true);
+		expect(isAppHistoryState({ __cfRss: true, layer: "article", inApp: true })).toBe(true);
+		expect(isAppHistoryState({ layer: "article" })).toBe(false);
+		expect(isAppHistoryState(null)).toBe(false);
 	});
 });

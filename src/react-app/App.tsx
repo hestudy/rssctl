@@ -1,19 +1,39 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ArticleDetail, ArticleSummary, Feed, Folder } from "../shared/types";
 import { ArticleList } from "./components/ArticleList";
 import { ArticleReader } from "./components/ArticleReader";
 import { DigestView } from "./components/DigestView";
 import { AddFeedModal, EditFeedModal, FolderPolicyModal, OpmlModal, SettingsModal } from "./components/Modals";
-import { type NavSelection, Sidebar } from "./components/Sidebar";
+import { Sidebar } from "./components/Sidebar";
 import { api } from "./lib/api";
+import {
+	buildRoutePath,
+	ensureInitialHistoryState,
+	getCurrentHistoryState,
+	isSameSelection,
+	type NavSelection,
+	type OverlayKind,
+	type ParsedRoute,
+	parseRoutePath,
+	pushHistoryEntry,
+	readCurrentRoute,
+	replaceHistoryEntry,
+} from "./lib/navigation";
 
 export function App() {
 	const queryClient = useQueryClient();
 	const searchInputRef = useRef<HTMLInputElement | null>(null);
+	const listScrollRef = useRef<HTMLDivElement | null>(null);
+	const savedListScrollTopRef = useRef(0);
 
-	const [selection, setSelection] = useState<NavSelection>({ kind: "view", view: "unread" });
-	const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+	const initialRouteRef = useRef<ParsedRoute | null>(null);
+	if (!initialRouteRef.current) {
+		initialRouteRef.current = readCurrentRoute();
+	}
+
+	const [selection, setSelection] = useState<NavSelection>(() => initialRouteRef.current!.selection);
+	const [selectedArticleId, setSelectedArticleId] = useState<string | null>(() => initialRouteRef.current!.articleId);
 	const [searchQuery, setSearchQuery] = useState("");
 	const [unreadOnly, setUnreadOnly] = useState(false);
 	const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -36,6 +56,127 @@ export function App() {
 		document.documentElement.classList.toggle("dark", darkMode);
 		localStorage.setItem("cf-rss-theme", darkMode ? "dark" : "light");
 	}, [darkMode]);
+
+	const clearAllOverlays = useCallback(() => {
+		setMobileDrawerOpen(false);
+		setShowAddFeed(false);
+		setEditingFeed(null);
+		setEditingFolder(null);
+		setShowOpml(false);
+		setShowSettings(false);
+	}, []);
+
+	// Initialize History state on mount and sync React state with browser back/forward gestures
+	useEffect(() => {
+		if (initialRouteRef.current) {
+			ensureInitialHistoryState(initialRouteRef.current);
+		}
+
+		const onPopState = () => {
+			const historyState = getCurrentHistoryState();
+			const parsed = parseRoutePath(window.location.pathname);
+
+			if (!prevArticleIdRef.current && parsed.articleId && listScrollRef.current) {
+				savedListScrollTopRef.current = listScrollRef.current.scrollTop;
+			}
+
+			setSelection((prev) => (isSameSelection(prev, parsed.selection) ? prev : parsed.selection));
+			setSelectedArticleId(parsed.articleId);
+
+			if (historyState?.layer === "overlay") {
+				setMobileDrawerOpen(historyState.overlay === "drawer");
+				setShowAddFeed(historyState.overlay === "add-feed");
+				setShowOpml(historyState.overlay === "opml");
+				setShowSettings(historyState.overlay === "settings");
+				if (historyState.overlay !== "edit-feed") setEditingFeed(null);
+				if (historyState.overlay !== "edit-folder") setEditingFolder(null);
+			} else {
+				clearAllOverlays();
+			}
+		};
+
+		window.addEventListener("popstate", onPopState);
+		return () => window.removeEventListener("popstate", onPopState);
+	}, [clearAllOverlays]);
+
+	// Restore ArticleList scroll position when returning from an article (especially on mobile where list was display:none)
+	const prevArticleIdRef = useRef<string | null>(selectedArticleId);
+	useLayoutEffect(() => {
+		const returnedToList = prevArticleIdRef.current !== null && selectedArticleId === null;
+		prevArticleIdRef.current = selectedArticleId;
+		if (!returnedToList) return;
+
+		const targetTop = savedListScrollTopRef.current;
+		if (listScrollRef.current) {
+			listScrollRef.current.scrollTop = targetTop;
+		}
+		const rafId = window.requestAnimationFrame(() => {
+			if (listScrollRef.current) {
+				listScrollRef.current.scrollTop = targetTop;
+			}
+		});
+		return () => window.cancelAnimationFrame(rafId);
+	}, [selectedArticleId]);
+
+	const openOverlay = useCallback(
+		(overlay: OverlayKind, payload?: { feed?: Feed; folder?: Folder }) => {
+			clearAllOverlays();
+			if (overlay === "drawer") setMobileDrawerOpen(true);
+			else if (overlay === "add-feed") setShowAddFeed(true);
+			else if (overlay === "edit-feed" && payload?.feed) setEditingFeed(payload.feed);
+			else if (overlay === "edit-folder" && payload?.folder) setEditingFolder(payload.folder);
+			else if (overlay === "opml") setShowOpml(true);
+			else if (overlay === "settings") setShowSettings(true);
+
+			const currentState = getCurrentHistoryState();
+			const nextState = { __cfRss: true as const, layer: "overlay" as const, overlay, inApp: true as const };
+			if (currentState?.layer === "overlay") {
+				replaceHistoryEntry(nextState, window.location.pathname);
+			} else {
+				pushHistoryEntry(nextState, window.location.pathname);
+			}
+		},
+		[clearAllOverlays],
+	);
+
+	const closeOverlay = useCallback(() => {
+		clearAllOverlays();
+		const currentState = getCurrentHistoryState();
+		if (currentState?.layer === "overlay" && currentState.inApp) {
+			window.history.back();
+		}
+	}, [clearAllOverlays]);
+
+	const navigateToSelection = useCallback(
+		(nextSelection: NavSelection) => {
+			clearAllOverlays();
+			savedListScrollTopRef.current = 0;
+			if (listScrollRef.current) {
+				listScrollRef.current.scrollTop = 0;
+			}
+
+			const nextPath = buildRoutePath(nextSelection, null);
+			const currentState = getCurrentHistoryState();
+
+			setSelection(nextSelection);
+			setSelectedArticleId(null);
+
+			if (currentState?.layer === "overlay") {
+				if (nextPath === window.location.pathname) {
+					if (currentState.inApp) {
+						window.history.back();
+					} else {
+						replaceHistoryEntry({ __cfRss: true, layer: "list" }, nextPath);
+					}
+				} else {
+					replaceHistoryEntry({ __cfRss: true, layer: "list", inApp: true }, nextPath);
+				}
+			} else if (nextPath !== window.location.pathname) {
+				pushHistoryEntry({ __cfRss: true, layer: "list", inApp: true }, nextPath);
+			}
+		},
+		[clearAllOverlays],
+	);
 
 	const notify = useCallback((msg: string, tone: "info" | "error" = "info") => {
 		setToast({ msg, tone });
@@ -117,6 +258,23 @@ export function App() {
 
 	const handleSelectArticle = useCallback(
 		async (article: ArticleSummary) => {
+			const nextPath = buildRoutePath(selection, article.id);
+			const currentState = getCurrentHistoryState();
+
+			if (!selectedArticleId) {
+				savedListScrollTopRef.current = listScrollRef.current?.scrollTop ?? 0;
+				pushHistoryEntry({ __cfRss: true, layer: "article", inApp: true }, nextPath);
+			} else if (selectedArticleId !== article.id) {
+				replaceHistoryEntry(
+					{
+						__cfRss: true,
+						layer: "article",
+						...(currentState?.inApp ? { inApp: true as const } : {}),
+					},
+					nextPath,
+				);
+			}
+
 			setSelectedArticleId(article.id);
 			if (!article.is_read) {
 				await api.updateArticle(article.id, { is_read: true }).catch(() => {});
@@ -125,8 +283,19 @@ export function App() {
 				queryClient.invalidateQueries({ queryKey: ["articles"] });
 			}
 		},
-		[queryClient],
+		[selection, selectedArticleId, queryClient],
 	);
+
+	const handleBackToList = useCallback(() => {
+		const currentState = getCurrentHistoryState();
+		if (currentState?.layer === "article" && currentState.inApp) {
+			window.history.back();
+			return;
+		}
+		const listPath = buildRoutePath(selection, null);
+		replaceHistoryEntry({ __cfRss: true, layer: "list" }, listPath);
+		setSelectedArticleId(null);
+	}, [selection]);
 
 	const handleToggleRead = useCallback(
 		async (article: ArticleDetail) => {
@@ -160,9 +329,11 @@ export function App() {
 	// Keyboard shortcuts: j/k navigate, m read, s star, o open original, / search
 	useEffect(() => {
 		const onKeyDown = (e: KeyboardEvent) => {
+			if (mobileDrawerOpen || showAddFeed || editingFeed || editingFolder || showOpml || showSettings) return;
 			const target = e.target as HTMLElement | null;
 			if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
 			if (e.metaKey || e.ctrlKey || e.altKey) return;
+			if (getCurrentHistoryState()?.layer === "overlay") return;
 
 			if (e.key === "/") {
 				e.preventDefault();
@@ -188,10 +359,31 @@ export function App() {
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [isDigestMode, articles, selectedArticleId, articleDetailQuery.data, handleSelectArticle, handleToggleRead, handleToggleStar]);
+	}, [
+		isDigestMode,
+		articles,
+		selectedArticleId,
+		articleDetailQuery.data,
+		handleSelectArticle,
+		handleToggleRead,
+		handleToggleStar,
+		mobileDrawerOpen,
+		showAddFeed,
+		editingFeed,
+		editingFolder,
+		showOpml,
+		showSettings,
+	]);
 
 	const listTitle = useMemo(() => {
-		if (selection.kind === "feed" || selection.kind === "folder") return selection.name;
+		if (selection.kind === "feed") {
+			const live = feedsQuery.data?.feeds.find((f) => f.id === selection.feedId);
+			return live?.title || selection.name || "订阅源";
+		}
+		if (selection.kind === "folder") {
+			const live = foldersQuery.data?.folders.find((f) => f.id === selection.folderId);
+			return live?.name || selection.name || "文件夹";
+		}
 		const map: Record<string, string> = {
 			unread: "全部未读",
 			all: "全部文章",
@@ -201,7 +393,16 @@ export function App() {
 			digest: "每日简报",
 		};
 		return map[selection.view] || "全部文章";
-	}, [selection]);
+	}, [selection, feedsQuery.data?.feeds, foldersQuery.data?.folders]);
+
+	useEffect(() => {
+		const activeArticle = articleDetailQuery.data?.article;
+		if (selectedArticleId && activeArticle) {
+			document.title = `${activeArticle.title_zh || activeArticle.title} · cf-rss`;
+		} else {
+			document.title = `${listTitle} · cf-rss`;
+		}
+	}, [selectedArticleId, articleDetailQuery.data?.article, listTitle]);
 
 	const counts = feedsQuery.data?.counts ?? {
 		total: 0,
@@ -217,16 +418,12 @@ export function App() {
 			feeds={feedsQuery.data?.feeds ?? []}
 			counts={counts}
 			selection={selection}
-			onSelect={(sel) => {
-				setSelection(sel);
-				setSelectedArticleId(null);
-				setMobileDrawerOpen(false);
-			}}
-			onOpenAddFeed={() => setShowAddFeed(true)}
-			onOpenOpml={() => setShowOpml(true)}
-			onOpenSettings={() => setShowSettings(true)}
-			onEditFeed={(feed) => setEditingFeed(feed)}
-			onEditFolder={(folder) => setEditingFolder(folder)}
+			onSelect={navigateToSelection}
+			onOpenAddFeed={() => openOverlay("add-feed")}
+			onOpenOpml={() => openOverlay("opml")}
+			onOpenSettings={() => settingsQuery.data && openOverlay("settings")}
+			onEditFeed={(feed) => openOverlay("edit-feed", { feed })}
+			onEditFolder={(folder) => openOverlay("edit-folder", { folder })}
 			onRefreshAll={() => refreshAllMutation.mutate()}
 			isRefreshingAll={refreshAllMutation.isPending}
 			darkMode={darkMode}
@@ -243,7 +440,7 @@ export function App() {
 			{mobileDrawerOpen && (
 				<div className="fixed inset-0 z-40 flex md:hidden">
 					<div className="relative z-10 h-full shadow-2xl">{sidebarNode}</div>
-					<div className="flex-1 bg-black/45 backdrop-blur-[1px]" onClick={() => setMobileDrawerOpen(false)} />
+					<div className="flex-1 bg-black/45 backdrop-blur-[1px]" onClick={closeOverlay} />
 				</div>
 			)}
 
@@ -254,7 +451,7 @@ export function App() {
 					isLoading={digestsQuery.isLoading}
 					isGenerating={generateDigestMutation.isPending}
 					onGenerate={() => generateDigestMutation.mutate()}
-					onOpenMobileMenu={() => setMobileDrawerOpen(true)}
+					onOpenMobileMenu={() => openOverlay("drawer")}
 				/>
 			) : (
 				<div className="flex min-w-0 flex-1 overflow-hidden">
@@ -269,6 +466,7 @@ export function App() {
 							searchQuery={searchQuery}
 							onSearchChange={setSearchQuery}
 							searchInputRef={searchInputRef}
+							scrollContainerRef={listScrollRef}
 							unreadOnly={unreadOnly}
 							onToggleUnreadOnly={() => setUnreadOnly((v) => !v)}
 							onMarkAllRead={handleMarkAllRead}
@@ -276,7 +474,7 @@ export function App() {
 								selection.kind === "feed" ? () => refreshSingleMutation.mutate(selection.feedId) : undefined
 							}
 							isRefreshing={refreshSingleMutation.isPending}
-							onOpenMobileMenu={() => setMobileDrawerOpen(true)}
+							onOpenMobileMenu={() => openOverlay("drawer")}
 						/>
 					</div>
 
@@ -286,11 +484,18 @@ export function App() {
 							const currentIndex = articles.findIndex((a) => a.id === selectedArticleId);
 							const hasPrev = currentIndex > 0;
 							const hasNext = currentIndex >= 0 && currentIndex < articles.length - 1;
+							const articleError =
+								selectedArticleId && articleDetailQuery.isError
+									? articleDetailQuery.error instanceof Error
+										? articleDetailQuery.error.message
+										: "文章加载失败或已不存在"
+									: null;
 							return (
 								<ArticleReader
 									article={articleDetailQuery.data?.article ?? null}
 									isLoading={articleDetailQuery.isLoading && Boolean(selectedArticleId)}
-									onBack={() => setSelectedArticleId(null)}
+									error={articleError}
+									onBack={handleBackToList}
 									hasPrev={hasPrev}
 									hasNext={hasNext}
 									onPrev={() => hasPrev && handleSelectArticle(articles[currentIndex - 1])}
@@ -310,7 +515,7 @@ export function App() {
 			{showAddFeed && (
 				<AddFeedModal
 					folders={foldersQuery.data?.folders ?? []}
-					onClose={() => setShowAddFeed(false)}
+					onClose={closeOverlay}
 					onCreated={invalidateAll}
 					onNotify={notify}
 				/>
@@ -319,7 +524,7 @@ export function App() {
 				<EditFeedModal
 					feed={editingFeed}
 					folders={foldersQuery.data?.folders ?? []}
-					onClose={() => setEditingFeed(null)}
+					onClose={closeOverlay}
 					onUpdated={invalidateAll}
 					onNotify={notify}
 				/>
@@ -328,25 +533,22 @@ export function App() {
 				<FolderPolicyModal
 					folder={editingFolder}
 					feeds={(feedsQuery.data?.feeds ?? []).filter((f) => f.folder_id === editingFolder.id)}
-					onClose={() => setEditingFolder(null)}
+					onClose={closeOverlay}
 					onUpdated={invalidateAll}
 					onNotify={notify}
 				/>
 			)}
-			{showOpml && (
-				<OpmlModal onClose={() => setShowOpml(false)} onImported={invalidateAll} onNotify={notify} />
-			)}
+			{showOpml && <OpmlModal onClose={closeOverlay} onImported={invalidateAll} onNotify={notify} />}
 			{showSettings && settingsQuery.data && (
 				<SettingsModal
 					settings={settingsQuery.data.settings}
 					dailyAiUsage={settingsQuery.data.dailyAiUsage}
 					capabilities={settingsQuery.data.capabilities}
-					onClose={() => setShowSettings(false)}
+					onClose={closeOverlay}
 					onSaved={() => queryClient.invalidateQueries({ queryKey: ["settings"] })}
 					onNewsletterSimulated={() => {
 						invalidateAll();
-						setSelection({ kind: "view", view: "newsletters" });
-						setShowSettings(false);
+						navigateToSelection({ kind: "view", view: "newsletters" });
 					}}
 					onNotify={notify}
 				/>
