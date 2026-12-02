@@ -1,4 +1,5 @@
 import { XMLParser } from "fast-xml-parser";
+import { escapeHtmlText } from "../../shared/article-dom";
 import type { Feed } from "../../shared/types";
 import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
@@ -119,7 +120,15 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 		const items: ParsedFeedItem[] = (json.items || []).slice(0, 50).map((item, index) => {
 			const url = item.url || item.external_url || null;
 			const guid = item.id || url || `${feedUrl}#${index}`;
-			const contentHtml = item.content_html || item.summary || (item.content_text ? `<p>${item.content_text}</p>` : "");
+			const contentHtml =
+				item.content_html ||
+				item.summary ||
+				(item.content_text
+					? item.content_text
+							.split(/\n{2,}/)
+							.map((para) => `<p>${escapeHtmlText(para).replace(/\n/g, "<br/>")}</p>`)
+							.join("\n")
+					: "");
 			const author = item.authors?.[0]?.name || item.author?.name || null;
 			return {
 				guid,
@@ -288,6 +297,7 @@ export async function refreshFeed(env: Env, feed: Feed): Promise<RefreshFeedResu
 			const sanitized = await sanitizeHtml(item.contentHtml, {
 				baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
 				imageProxySecret: env.IMAGE_PROXY_SECRET,
+				articleTitle: item.title,
 			});
 
 			const contentKey = `articles/${feed.id}/${articleId}/content.html`;

@@ -13,10 +13,21 @@ import {
 	Mail,
 	Sparkles,
 	Star,
+	Type,
+	X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ArticleDetail, TranslationSegment } from "../../shared/types";
 import { api } from "../lib/api";
+import {
+	buildNormalizedArticleHtml,
+	loadReaderPreferences,
+	type ReaderPreferences,
+	saveReaderPreferences,
+	syncInPlaceTranslations,
+} from "../lib/reader-dom";
+
+type ReadingMode = "original" | "bilingual" | "translated";
 
 interface ArticleReaderProps {
 	article: ArticleDetail | null;
@@ -48,20 +59,184 @@ export function ArticleReader({
 	onNotify,
 }: ArticleReaderProps) {
 	const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-	const [mode, setMode] = useState<"original" | "bilingual">("original");
+	const proseRef = useRef<HTMLDivElement | null>(null);
+	const mobileTypoMenuRef = useRef<HTMLDivElement | null>(null);
+	const desktopTypoMenuRef = useRef<HTMLDivElement | null>(null);
+
+	const [mode, setMode] = useState<ReadingMode>("original");
 	const [isFetchingFulltext, setIsFetchingFulltext] = useState(false);
 	const [isSummarizing, setIsSummarizing] = useState(false);
 	const [isTranslating, setIsTranslating] = useState(false);
+	const [streamBlocks, setStreamBlocks] = useState<Record<string, string>>({});
 	const [streamSegments, setStreamSegments] = useState<TranslationSegment[]>([]);
 	const [translateProgress, setTranslateProgress] = useState<{ current: number; total: number } | null>(null);
 
+	const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPreferences());
+	const [showTypoMenu, setShowTypoMenu] = useState(false);
+	const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+
+	const updateReaderPrefs = (patch: Partial<ReaderPreferences>) => {
+		setReaderPrefs((prev) => {
+			const next = { ...prev, ...patch };
+			saveReaderPreferences(next);
+			return next;
+		});
+	};
+
 	useEffect(() => {
 		setMode("original");
+		setStreamBlocks({});
 		setStreamSegments([]);
 		setTranslateProgress(null);
 		setIsTranslating(false);
+		setLightboxImage(null);
 		scrollContainerRef.current?.scrollTo({ top: 0 });
 	}, [article?.id]);
+
+	// Close typography popover on outside click or Escape, and close lightbox on Escape
+	useEffect(() => {
+		if (!showTypoMenu && !lightboxImage) return;
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") {
+				setShowTypoMenu(false);
+				setLightboxImage(null);
+			}
+		};
+		const onPointerDown = (e: MouseEvent) => {
+			const target = e.target as Node;
+			if (
+				showTypoMenu &&
+				!mobileTypoMenuRef.current?.contains(target) &&
+				!desktopTypoMenuRef.current?.contains(target)
+			) {
+				setShowTypoMenu(false);
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		document.addEventListener("mousedown", onPointerDown);
+		return () => {
+			window.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("mousedown", onPointerDown);
+		};
+	}, [showTypoMenu, lightboxImage]);
+
+	// Normalize article HTML and index deterministic data-t-id blocks (also repairs legacy R2 HTML)
+	const baseNormalizedHtml = useMemo(() => {
+		if (!article) return "";
+		return buildNormalizedArticleHtml(article.content_html, article.title);
+	}, [article?.id, article?.content_html, article?.title]);
+
+	// Determine effective block-level translations (v2 in-place DOM) vs legacy v1 segments
+	const activeTranslationBlocks = useMemo<Record<string, string>>(() => {
+		if (Object.keys(streamBlocks).length > 0) return streamBlocks;
+		if (article?.translation?.blocks && Object.keys(article.translation.blocks).length > 0) {
+			return article.translation.blocks;
+		}
+		return {};
+	}, [streamBlocks, article?.translation?.blocks]);
+
+	const hasInPlaceBlocks = Object.keys(activeTranslationBlocks).length > 0;
+	const legacySegments = !hasInPlaceBlocks && !isTranslating ? article?.translation?.segments || [] : [];
+	const isLegacyBilingualView = mode !== "original" && !isTranslating && !hasInPlaceBlocks && legacySegments.length > 0;
+	const translatedBlockCount = hasInPlaceBlocks
+		? Object.keys(activeTranslationBlocks).length
+		: streamSegments.length || article?.translation?.segments.length || 0;
+
+	// Sync in-place DOM translations without replacing innerHTML or flickering loaded images
+	useEffect(() => {
+		const container = proseRef.current;
+		if (!container || isLegacyBilingualView) return;
+		syncInPlaceTranslations(container, activeTranslationBlocks);
+	}, [baseNormalizedHtml, activeTranslationBlocks, isLegacyBilingualView]);
+
+	// Attach progressive DOM polish: image error fallback, tiny inline auto-detection, lightbox, and code copy buttons
+	useEffect(() => {
+		const container = proseRef.current;
+		if (!container || isLegacyBilingualView) return;
+
+		const cleanups: Array<() => void> = [];
+
+		// 1. Images: broken-image guard + naturalWidth tiny inline auto-detection + lightbox click
+		const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
+		for (const img of images) {
+			const checkInline = () => {
+				if (img.naturalWidth > 0 && img.naturalWidth <= 64 && img.naturalHeight <= 64) {
+					img.dataset.inline = "true";
+				}
+			};
+			if (img.complete) {
+				if (img.naturalWidth === 0) {
+					img.dataset.broken = "true";
+				} else {
+					checkInline();
+				}
+			}
+			const onLoad = () => {
+				delete img.dataset.broken;
+				checkInline();
+			};
+			const onError = () => {
+				img.dataset.broken = "true";
+			};
+			const onClick = (e: MouseEvent) => {
+				if (img.dataset.inline === "true" || img.dataset.broken === "true") return;
+				// If wrapped inside a link to an external page, still allow lightbox unless user holds modifier
+				if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+				const parentLink = img.closest("a");
+				if (parentLink) e.preventDefault();
+				setLightboxImage({
+					src: img.currentSrc || img.src,
+					alt: img.alt || "",
+				});
+			};
+
+			img.addEventListener("load", onLoad);
+			img.addEventListener("error", onError);
+			img.addEventListener("click", onClick);
+			cleanups.push(() => {
+				img.removeEventListener("load", onLoad);
+				img.removeEventListener("error", onError);
+				img.removeEventListener("click", onClick);
+			});
+		}
+
+		// 2. Code blocks: subtle copy-to-clipboard button
+		const pres = Array.from(container.querySelectorAll<HTMLPreElement>("pre"));
+		for (const pre of pres) {
+			if (pre.querySelector(":scope > .cf-rss-copy-btn")) continue;
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "cf-rss-copy-btn";
+			btn.textContent = "复制";
+			const onCopy = async () => {
+				const codeEl = pre.querySelector("code");
+				const text = (codeEl ? codeEl.textContent : pre.textContent) || "";
+				try {
+					await navigator.clipboard.writeText(text.trimEnd());
+					btn.textContent = "已复制";
+					btn.dataset.copied = "true";
+					window.setTimeout(() => {
+						btn.textContent = "复制";
+						delete btn.dataset.copied;
+					}, 1600);
+				} catch {
+					onNotify("复制失败，请手动选中复制", "error");
+				}
+			};
+			btn.addEventListener("click", onCopy);
+			pre.appendChild(btn);
+			cleanups.push(() => {
+				btn.removeEventListener("click", onCopy);
+				btn.remove();
+			});
+		}
+
+		return () => {
+			for (const fn of cleanups) fn();
+		};
+	}, [baseNormalizedHtml, isLegacyBilingualView, onNotify]);
+
+	const articleMaxWidthClass = readerPrefs.width === "wide" ? "max-w-[820px]" : "max-w-[680px]";
 
 	if (isLoading) {
 		return (
@@ -83,7 +258,7 @@ export function ArticleReader({
 				</header>
 				<div className="hidden h-14 shrink-0 border-b border-stone-200/80 md:block dark:border-stone-800/80" />
 				<div className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
-					<div className="mx-auto w-full max-w-[680px] animate-pulse space-y-5">
+					<div className={`mx-auto w-full ${articleMaxWidthClass} animate-pulse space-y-5`}>
 						<div className="h-3.5 w-1/3 rounded bg-stone-200/80 dark:bg-stone-800" />
 						<div className="h-8 w-4/5 rounded bg-stone-200/90 dark:bg-stone-800" />
 						<div className="h-28 w-full rounded-2xl bg-stone-100 dark:bg-stone-900" />
@@ -178,6 +353,9 @@ export function ArticleReader({
 		try {
 			const { result } = await api.fetchFulltext(article.id, preferBrowser);
 			if (result.updated) {
+				setStreamBlocks({});
+				setStreamSegments([]);
+				setMode("original");
 				onNotify(result.status === "browser" ? "已通过 Browser Run 抓取渲染全文" : "全文抓取成功");
 				onArticleUpdated();
 			} else {
@@ -204,12 +382,19 @@ export function ArticleReader({
 	};
 
 	const handleTranslate = async (force = false) => {
-		if (!force && article.translation && article.translation.segments.length > 0) {
-			setMode(mode === "bilingual" ? "original" : "bilingual");
+		const hasCached =
+			Boolean(article.translation?.blocks && Object.keys(article.translation.blocks).length > 0) ||
+			Boolean(article.translation && article.translation.segments.length > 0) ||
+			hasInPlaceBlocks;
+
+		if (!force && hasCached) {
+			setMode((prev) => (prev === "original" ? "bilingual" : "original"));
 			return;
 		}
+
 		setMode("bilingual");
 		setIsTranslating(true);
+		setStreamBlocks({});
 		setStreamSegments([]);
 		setTranslateProgress({ current: 0, total: 1 });
 
@@ -218,12 +403,24 @@ export function ArticleReader({
 				force,
 				onSegment: (segment, index, total) => {
 					setStreamSegments((prev) => [...prev, segment]);
+					if (segment.id) {
+						const segId = segment.id;
+						setStreamBlocks((prev) => ({ ...prev, [segId]: segment.translated }));
+					}
 					setTranslateProgress({ current: index + 1, total });
 				},
 			});
+			if (result.blocks && Object.keys(result.blocks).length > 0) {
+				setStreamBlocks(result.blocks);
+			}
 			setStreamSegments(result.segments);
-			onNotify("双语翻译完成并已缓存至 R2");
-			onArticleUpdated();
+			if (result.segments.length === 0) {
+				onNotify("该文章无需翻译或已是目标语言");
+				setMode("original");
+			} else {
+				onNotify("原位双语翻译完成并已缓存至 R2");
+				onArticleUpdated();
+			}
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "双语翻译失败", "error");
 			setMode("original");
@@ -233,7 +430,96 @@ export function ArticleReader({
 		}
 	};
 
-	const bilingualSegments = streamSegments.length > 0 ? streamSegments : article.translation?.segments || [];
+	const typographyPopover = showTypoMenu && (
+		<div className="absolute top-full right-0 z-30 mt-2 w-60 rounded-2xl border border-stone-200/90 bg-white p-3.5 shadow-xl dark:border-stone-800 dark:bg-stone-900">
+			<div className="space-y-3 text-xs">
+				<div>
+					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">字号</div>
+					<div className="grid grid-cols-3 gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
+						{(
+							[
+								["sm", "小"],
+								["md", "中"],
+								["lg", "大"],
+							] as const
+						).map(([val, label]) => (
+							<button
+								key={val}
+								type="button"
+								onClick={() => updateReaderPrefs({ fontSize: val })}
+								className={`rounded-md py-1.5 font-medium transition ${
+									readerPrefs.fontSize === val
+										? "bg-white text-stone-900 shadow-xs dark:bg-stone-700 dark:text-stone-50"
+										: "text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
+								}`}
+							>
+								{label}
+							</button>
+						))}
+					</div>
+				</div>
+
+				<div>
+					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">字体</div>
+					<div className="grid grid-cols-2 gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
+						{(
+							[
+								["sans", "无衬线"],
+								["serif", "衬线体"],
+							] as const
+						).map(([val, label]) => (
+							<button
+								key={val}
+								type="button"
+								onClick={() => updateReaderPrefs({ fontFamily: val })}
+								className={`rounded-md py-1.5 font-medium transition ${
+									readerPrefs.fontFamily === val
+										? "bg-white text-stone-900 shadow-xs dark:bg-stone-700 dark:text-stone-50"
+										: "text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
+								}`}
+							>
+								{label}
+							</button>
+						))}
+					</div>
+				</div>
+
+				<div className="hidden md:block">
+					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">阅读宽度</div>
+					<div className="grid grid-cols-2 gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
+						{(
+							[
+								["normal", "适中"],
+								["wide", "宽屏"],
+							] as const
+						).map(([val, label]) => (
+							<button
+								key={val}
+								type="button"
+								onClick={() => updateReaderPrefs({ width: val })}
+								className={`rounded-md py-1.5 font-medium transition ${
+									readerPrefs.width === val
+										? "bg-white text-stone-900 shadow-xs dark:bg-stone-700 dark:text-stone-50"
+										: "text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
+								}`}
+							>
+								{label}
+							</button>
+						))}
+					</div>
+				</div>
+			</div>
+		</div>
+	);
+
+	const proseClasses = [
+		"article-prose",
+		`reader-size-${readerPrefs.fontSize}`,
+		readerPrefs.fontFamily === "serif" ? "reader-font-serif" : "",
+		`article-mode-${mode}`,
+	]
+		.filter(Boolean)
+		.join(" ");
 
 	return (
 		<main className="flex h-full flex-1 flex-col overflow-hidden bg-white dark:bg-stone-950">
@@ -274,6 +560,17 @@ export function ArticleReader({
 						>
 							<ChevronRight className="h-5 w-5" />
 						</button>
+						<div className="relative" ref={mobileTypoMenuRef}>
+							<button
+								type="button"
+								onClick={() => setShowTypoMenu((v) => !v)}
+								aria-label="排版设置"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+							>
+								<Type className="h-4 w-4" />
+							</button>
+							{typographyPopover}
+						</div>
 						{article.url && (
 							<a
 								href={article.url}
@@ -371,9 +668,9 @@ export function ArticleReader({
 							type="button"
 							onClick={() => handleTranslate(false)}
 							disabled={isTranslating}
-							title="按需流式双语对照翻译并缓存至 R2"
+							title="原位保留排版流式双语翻译并缓存至 R2"
 							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition disabled:opacity-50 ${
-								mode === "bilingual"
+								mode !== "original"
 									? "bg-sky-500/12 text-sky-700 ring-1 ring-sky-500/25 ring-inset dark:bg-sky-500/20 dark:text-sky-300 dark:ring-sky-400/30"
 									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 							}`}
@@ -381,32 +678,47 @@ export function ArticleReader({
 							{isTranslating ? (
 								<Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
 							) : (
-								<Languages className={`h-3.5 w-3.5 ${mode === "bilingual" ? "" : "text-sky-500"}`} />
+								<Languages className={`h-3.5 w-3.5 ${mode !== "original" ? "" : "text-sky-500"}`} />
 							)}
-							<span className="hidden lg:inline">{mode === "bilingual" ? "返回原文" : "双语翻译"}</span>
+							<span className="hidden lg:inline">{mode !== "original" ? "显示原文" : "双语翻译"}</span>
 						</button>
 
+						<span className="mx-1 h-4 w-px bg-stone-200 dark:bg-stone-800" />
+
+						<div className="relative" ref={desktopTypoMenuRef}>
+							<button
+								type="button"
+								onClick={() => setShowTypoMenu((v) => !v)}
+								title="阅读排版设置（字号 / 字体 / 宽度）"
+								className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+									showTypoMenu
+										? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
+										: "text-stone-500 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+								}`}
+							>
+								<Type className="h-4 w-4" />
+							</button>
+							{typographyPopover}
+						</div>
+
 						{article.url && (
-							<>
-								<span className="mx-1 h-4 w-px bg-stone-200 dark:bg-stone-800" />
-								<a
-									href={article.url}
-									target="_blank"
-									rel="noopener noreferrer"
-									title="在新标签页打开原文 (o)"
-									className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
-								>
-									<ExternalLink className="h-4 w-4" />
-								</a>
-							</>
+							<a
+								href={article.url}
+								target="_blank"
+								rel="noopener noreferrer"
+								title="在新标签页打开原文 (o)"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+							>
+								<ExternalLink className="h-4 w-4" />
+							</a>
 						)}
 					</div>
 				</div>
 			</header>
 
-			{/* Scrollable Editorial Article Content (680px optimal reading measure) */}
+			{/* Scrollable Editorial Article Content */}
 			<div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
-				<article className="mx-auto w-full max-w-[680px] pb-24">
+				<article className={`mx-auto w-full ${articleMaxWidthClass} pb-24 transition-[max-width] duration-200`}>
 					{/* Title & Meta */}
 					<div className="mb-8">
 						<div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-stone-500 dark:text-stone-400">
@@ -496,42 +808,110 @@ export function ArticleReader({
 						</div>
 					)}
 
-					{/* Reading Body: Original HTML vs Clean Editorial Bilingual View */}
-					{mode === "bilingual" ? (
-						<div>
-							<div className="mb-6 flex items-center justify-between gap-3 rounded-xl border border-sky-200/80 bg-sky-50/60 px-4 py-2.5 text-xs text-sky-800 dark:border-sky-500/25 dark:bg-sky-950/25 dark:text-sky-200">
-								<span className="tabular-nums">
+					{/* Translation Control Bar (shown while translating or when translation view is active) */}
+					{(mode !== "original" || isTranslating) && (
+						<div className="mb-6 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-sky-200/80 bg-sky-50/60 px-3.5 py-2.5 text-xs text-sky-800 dark:border-sky-500/25 dark:bg-sky-950/25 dark:text-sky-200">
+							<div className="flex items-center gap-2 tabular-nums">
+								{isTranslating && <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />}
+								<span>
 									{isTranslating && translateProgress
-										? `正在流式翻译段落 (${translateProgress.current} / ${translateProgress.total})…`
-										: `双语对照模式（共 ${bilingualSegments.length} 段${article.translation?.model ? ` · ${article.translation.model}` : ""}）`}
+										? `正在原位流式翻译 (${translateProgress.current} / ${translateProgress.total})…`
+										: isLegacyBilingualView
+											? `旧版纯文本缓存（共 ${legacySegments.length} 段）`
+											: `原位保留排版（已翻译 ${translatedBlockCount} 块${article.translation?.model ? ` · ${article.translation.model}` : ""}）`}
 								</span>
+							</div>
+
+							<div className="flex items-center gap-2">
+								{!isLegacyBilingualView && (
+									<div className="inline-flex rounded-lg bg-white/85 p-0.5 ring-1 ring-sky-200/70 dark:bg-stone-900/80 dark:ring-sky-500/25">
+										{(
+											[
+												["original", "原文"],
+												["bilingual", "双语"],
+												["translated", "仅译文"],
+											] as const
+										).map(([val, label]) => (
+											<button
+												key={val}
+												type="button"
+												onClick={() => setMode(val)}
+												className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+													mode === val
+														? "bg-sky-500 text-white shadow-xs"
+														: "text-stone-600 hover:text-stone-900 dark:text-stone-300 dark:hover:text-stone-100"
+												}`}
+											>
+												{label}
+											</button>
+										))}
+									</div>
+								)}
+
 								{!isTranslating && (
 									<button
 										type="button"
 										onClick={() => handleTranslate(true)}
 										className="shrink-0 font-medium underline underline-offset-2 transition hover:text-sky-600 dark:hover:text-sky-100"
 									>
-										重新翻译
+										{isLegacyBilingualView ? "升级为原位排版翻译" : "重新翻译"}
 									</button>
 								)}
 							</div>
+						</div>
+					)}
 
-							<div className="divide-y divide-stone-100 dark:divide-stone-800/80">
-								{bilingualSegments.map((seg, idx) => (
-									<div key={idx} className="py-5 first:pt-1">
-										<p className="text-[14.5px] leading-[1.75] text-stone-500 dark:text-stone-400">{seg.original}</p>
-										<p className="mt-3 border-l-2 border-orange-300/80 pl-3.5 text-[16px] leading-[1.85] text-stone-900 dark:border-orange-500/50 dark:text-stone-100">
-											{seg.translated}
-										</p>
-									</div>
-								))}
-							</div>
+					{/* Reading Body: In-Place Preserved DOM (Original / Bilingual / Translated) or Legacy V1 Fallback */}
+					{isLegacyBilingualView ? (
+						<div className="divide-y divide-stone-100 dark:divide-stone-800/80">
+							{legacySegments.map((seg, idx) => (
+								<div key={idx} className="py-5 first:pt-1">
+									<p className="text-[14.5px] leading-[1.75] text-stone-500 dark:text-stone-400">{seg.original}</p>
+									<p className="mt-3 border-l-2 border-orange-300/80 pl-3.5 text-[16px] leading-[1.85] text-stone-900 dark:border-orange-500/50 dark:text-stone-100">
+										{seg.translated}
+									</p>
+								</div>
+							))}
 						</div>
 					) : (
-						<div className="article-prose" dangerouslySetInnerHTML={{ __html: article.content_html }} />
+						<div
+							key={`${article.id}:${article.fulltext_status}:${baseNormalizedHtml.length}`}
+							ref={proseRef}
+							className={proseClasses}
+							dangerouslySetInnerHTML={{ __html: baseNormalizedHtml }}
+						/>
 					)}
 				</article>
 			</div>
+
+			{/* Fullscreen Image Lightbox */}
+			{lightboxImage && (
+				<div
+					role="dialog"
+					aria-modal="true"
+					aria-label="放大查看图片"
+					onClick={() => setLightboxImage(null)}
+					className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 backdrop-blur-xs"
+				>
+					<button
+						type="button"
+						onClick={() => setLightboxImage(null)}
+						aria-label="关闭大图预览"
+						className="absolute top-4 right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
+					>
+						<X className="h-5 w-5" />
+					</button>
+					<img
+						src={lightboxImage.src}
+						alt={lightboxImage.alt}
+						onClick={(e) => e.stopPropagation()}
+						className="max-h-[86vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+					/>
+					{lightboxImage.alt && (
+						<p className="mt-3 max-w-xl text-center text-xs text-stone-300">{lightboxImage.alt}</p>
+					)}
+				</div>
+			)}
 
 			{/* Mobile Thumb-Friendly Bottom Action Bar */}
 			<footer className="safe-bottom shrink-0 border-t border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
@@ -575,11 +955,11 @@ export function ArticleReader({
 						onClick={() => handleTranslate(false)}
 						disabled={isTranslating}
 						className={`flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition active:bg-sky-50 disabled:opacity-40 dark:active:bg-stone-800 ${
-							mode === "bilingual" ? "text-sky-600 dark:text-sky-400" : "text-stone-600 dark:text-stone-300"
+							mode !== "original" ? "text-sky-600 dark:text-sky-400" : "text-stone-600 dark:text-stone-300"
 						}`}
 					>
 						{isTranslating ? <Loader2 className="h-4 w-4 animate-spin text-sky-500" /> : <Languages className="h-4 w-4" />}
-						<span>{mode === "bilingual" ? "原文" : "翻译"}</span>
+						<span>{mode !== "original" ? "原文" : "翻译"}</span>
 					</button>
 				</div>
 			</footer>

@@ -107,10 +107,11 @@ export async function ingestNewsletterEmail(
 		},
 	});
 
-	// 2. Sanitize newsletter HTML (strips 1x1 open-tracking pixels & unsafe scripts)
+	// 2. Sanitize newsletter HTML (strips 1x1 open-tracking pixels, layout tables & unsafe scripts)
 	const cleanedHtml = await sanitizeHtml(rawHtml, {
 		baseUrl: webUrl || siteUrl,
 		imageProxySecret: env.IMAGE_PROXY_SECRET,
+		articleTitle: title,
 	});
 	const contentKey = `articles/${feed.id}/${articleId}/content.html`;
 	await env.BUCKET.put(contentKey, cleanedHtml, {

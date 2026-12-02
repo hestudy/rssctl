@@ -2,7 +2,7 @@ import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 import type { FulltextMode, FulltextStatus } from "../../shared/types";
 import { isSafeHttpUrl } from "./crypto";
-import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
+import { countEffectiveWords, createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 
 const TRUNCATION_PATTERNS = [
 	/\.\.\.\s*$/,
@@ -25,7 +25,7 @@ export function shouldAttemptFulltext(
 	if (mode === "always" || mode === "browser") return true;
 
 	const plain = htmlToPlainText(existingHtml);
-	if (plain.length < 750) return true;
+	if (countEffectiveWords(plain) < 180) return true;
 	if (TRUNCATION_PATTERNS.some((re) => re.test(plain))) return true;
 	return false;
 }
@@ -39,7 +39,11 @@ export interface FulltextResult {
 /**
  * Tier 2: Lightweight HTTP fetch + linkedom + @mozilla/readability
  */
-async function extractViaFetch(url: string, imageProxySecret?: string): Promise<string | null> {
+async function extractViaFetch(
+	url: string,
+	imageProxySecret?: string,
+	articleTitle?: string | null,
+): Promise<string | null> {
 	if (!isSafeHttpUrl(url)) return null;
 
 	const res = await fetch(url, {
@@ -79,6 +83,7 @@ async function extractViaFetch(url: string, imageProxySecret?: string): Promise<
 	const cleaned = await sanitizeHtml(parsed.content, {
 		baseUrl: url,
 		imageProxySecret,
+		articleTitle: articleTitle || parsed.title,
 	});
 	const plain = htmlToPlainText(cleaned);
 	return plain.length >= 180 ? cleaned : null;
@@ -88,7 +93,12 @@ async function extractViaFetch(url: string, imageProxySecret?: string): Promise<
  * Tier 3: Cloudflare Browser Run native Worker binding (`env.BROWSER.quickAction("content", ...)`).
  * Gracefully returns null if unavailable (e.g. offline local dev without remote binding).
  */
-async function extractViaBrowserRun(env: Env, url: string, imageProxySecret?: string): Promise<string | null> {
+async function extractViaBrowserRun(
+	env: Env,
+	url: string,
+	imageProxySecret?: string,
+	articleTitle?: string | null,
+): Promise<string | null> {
 	if (!isSafeHttpUrl(url) || !env.BROWSER) return null;
 
 	try {
@@ -102,10 +112,24 @@ async function extractViaBrowserRun(env: Env, url: string, imageProxySecret?: st
 		const json = (await res.json()) as { success?: boolean; result?: string };
 		if (json.success && typeof json.result === "string" && json.result.length > 200) {
 			const { document } = parseHTML(json.result);
+			try {
+				const baseEl = document.createElement("base");
+				baseEl.setAttribute("href", url);
+				document.head?.appendChild(baseEl);
+			} catch {
+				// ignore if document.head is unavailable
+			}
 			const reader = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0]);
 			const parsed = reader.parse();
-			const candidate = parsed?.content || json.result;
-			const cleaned = await sanitizeHtml(candidate, { baseUrl: url, imageProxySecret });
+			// Never fall back to raw full-page HTML (nav/sidebar/footer); at most fall back to <article>/<main>
+			const fallbackMain = !parsed?.content ? document.querySelector("article, main")?.innerHTML || null : null;
+			const candidate = parsed?.content || fallbackMain;
+			if (!candidate) return null;
+			const cleaned = await sanitizeHtml(candidate, {
+				baseUrl: url,
+				imageProxySecret,
+				articleTitle: articleTitle || parsed?.title,
+			});
 			if (htmlToPlainText(cleaned).length >= 150) {
 				return cleaned;
 			}
@@ -129,7 +153,7 @@ export async function extractFulltextForArticle(
 	options: { force?: boolean; preferBrowser?: boolean } = {},
 ): Promise<{ status: FulltextStatus; updated: boolean; excerpt?: string }> {
 	const row = await env.DB.prepare(
-		`SELECT a.id, a.feed_id, a.url, a.content_r2_key, a.fulltext_status, f.fulltext_mode
+		`SELECT a.id, a.feed_id, a.title, a.url, a.content_r2_key, a.fulltext_status, f.fulltext_mode
 		 FROM articles a
 		 JOIN feeds f ON f.id = a.feed_id
 		 WHERE a.id = ?`,
@@ -138,6 +162,7 @@ export async function extractFulltextForArticle(
 		.first<{
 			id: string;
 			feed_id: string;
+			title: string;
 			url: string | null;
 			content_r2_key: string | null;
 			fulltext_status: FulltextStatus;
@@ -161,7 +186,7 @@ export async function extractFulltextForArticle(
 
 	if (!useBrowserFirst) {
 		try {
-			extractedHtml = await extractViaFetch(row.url, env.IMAGE_PROXY_SECRET);
+			extractedHtml = await extractViaFetch(row.url, env.IMAGE_PROXY_SECRET, row.title);
 			if (extractedHtml) {
 				newStatus = "fetched";
 			}
@@ -179,13 +204,13 @@ export async function extractFulltextForArticle(
 
 	// Fallback to Tier 3 Browser Run when Tier 2 failed or browser mode is explicitly requested
 	if (!extractedHtml) {
-		extractedHtml = await extractViaBrowserRun(env, row.url, env.IMAGE_PROXY_SECRET);
+		extractedHtml = await extractViaBrowserRun(env, row.url, env.IMAGE_PROXY_SECRET, row.title);
 		if (extractedHtml) {
 			newStatus = "browser";
 		} else if (useBrowserFirst) {
 			// If browser mode was preferred but unavailable, still try lightweight fetch as fallback
 			try {
-				extractedHtml = await extractViaFetch(row.url, env.IMAGE_PROXY_SECRET);
+				extractedHtml = await extractViaFetch(row.url, env.IMAGE_PROXY_SECRET, row.title);
 				if (extractedHtml) {
 					newStatus = "fetched";
 				}
@@ -218,8 +243,9 @@ export async function extractFulltextForArticle(
 	});
 
 	const excerpt = createExcerpt(extractedHtml);
+	// Invalidate stale translation_r2_key since article body HTML has changed
 	await env.DB.prepare(
-		"UPDATE articles SET content_r2_key = ?, fulltext_status = ?, excerpt = ? WHERE id = ?",
+		"UPDATE articles SET content_r2_key = ?, fulltext_status = ?, excerpt = ?, translation_r2_key = NULL WHERE id = ?",
 	)
 		.bind(contentKey, newStatus, excerpt, articleId)
 		.run();

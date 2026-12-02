@@ -64,14 +64,18 @@ export interface ArticleSummary {
 }
 
 export interface TranslationSegment {
+	id?: string;
+	tag?: string;
 	original: string;
 	translated: string;
 }
 
 export interface ArticleTranslation {
+	version?: 2;
 	target_language: string;
 	model: string;
 	translated_at: number;
+	blocks?: Record<string, string>;
 	segments: TranslationSegment[];
 }
 

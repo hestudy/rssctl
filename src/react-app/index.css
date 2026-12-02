@@ -32,14 +32,41 @@
 
 /* Editorial typography for sanitized RSS / Newsletter HTML */
 .article-prose {
-	font-size: 1.03125rem;
-	line-height: 1.85;
+	--reader-font-size: 1.03125rem;
+	--reader-line-height: 1.85;
+	font-family:
+		-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto,
+		"Noto Sans SC", sans-serif;
+	font-size: var(--reader-font-size);
+	line-height: var(--reader-line-height);
 	color: #292524;
 	word-break: break-word;
+	overflow-wrap: anywhere;
+	-webkit-font-smoothing: antialiased;
 }
 
 .dark .article-prose {
 	color: #e7e5e4;
+}
+
+.article-prose.reader-font-serif {
+	font-family:
+		"Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", Georgia, Cambria, "Times New Roman", Times, serif;
+}
+
+.article-prose.reader-size-sm {
+	--reader-font-size: 0.9375rem;
+	--reader-line-height: 1.8;
+}
+
+.article-prose.reader-size-md {
+	--reader-font-size: 1.03125rem;
+	--reader-line-height: 1.85;
+}
+
+.article-prose.reader-size-lg {
+	--reader-font-size: 1.15625rem;
+	--reader-line-height: 1.9;
 }
 
 .article-prose > :first-child {
@@ -49,9 +76,11 @@
 .article-prose h1,
 .article-prose h2,
 .article-prose h3,
-.article-prose h4 {
+.article-prose h4,
+.article-prose h5,
+.article-prose h6 {
 	font-weight: 700;
-	line-height: 1.35;
+	line-height: 1.38;
 	letter-spacing: -0.01em;
 	margin-top: 1.85em;
 	margin-bottom: 0.65em;
@@ -61,18 +90,30 @@
 .dark .article-prose h1,
 .dark .article-prose h2,
 .dark .article-prose h3,
-.dark .article-prose h4 {
+.dark .article-prose h4,
+.dark .article-prose h5,
+.dark .article-prose h6 {
 	color: #fafaf9;
 }
 
 .article-prose h1 {
-	font-size: 1.5rem;
+	font-size: 1.45em;
 }
 .article-prose h2 {
-	font-size: 1.25rem;
+	font-size: 1.24em;
+	padding-bottom: 0.25em;
+	border-bottom: 1px solid rgba(231, 229, 228, 0.7);
+}
+.dark .article-prose h2 {
+	border-bottom-color: rgba(41, 37, 36, 0.85);
 }
 .article-prose h3 {
-	font-size: 1.125rem;
+	font-size: 1.1em;
+}
+.article-prose h4,
+.article-prose h5,
+.article-prose h6 {
+	font-size: 1em;
 }
 
 .article-prose p {
@@ -97,63 +138,187 @@
 	text-decoration-color: rgba(251, 146, 60, 0.4);
 }
 
+.article-prose strong,
+.article-prose b {
+	font-weight: 650;
+	color: #1c1917;
+}
+
+.dark .article-prose strong,
+.dark .article-prose b {
+	color: #fafaf9;
+}
+
 .article-prose ul,
 .article-prose ol {
-	margin: 1.15em 0;
-	padding-left: 1.5em;
+	margin: 1.1em 0;
+	padding-left: 1.55em;
 }
 
 .article-prose ul {
 	list-style-type: disc;
 }
 
+.article-prose ul ul {
+	list-style-type: circle;
+	margin: 0.4em 0;
+}
+
+.article-prose ul ul ul {
+	list-style-type: square;
+}
+
 .article-prose ol {
 	list-style-type: decimal;
+}
+
+.article-prose ol ol {
+	margin: 0.4em 0;
 }
 
 .article-prose li {
 	margin: 0.45em 0;
 }
 
+.article-prose li > p {
+	margin-top: 0.35em;
+	margin-bottom: 0.35em;
+}
+
+.article-prose li > p:first-child {
+	margin-top: 0;
+}
+
+.article-prose li > p:last-child {
+	margin-bottom: 0;
+}
+
 .article-prose blockquote {
 	border-left: 3px solid #f97316;
+	background: rgba(250, 250, 249, 0.85);
+	border-radius: 0 0.6rem 0.6rem 0;
 	margin: 1.4em 0;
-	padding: 0.35em 0 0.35em 1.1em;
+	padding: 0.65em 1.1em;
 	color: #57534e;
-	font-style: italic;
+	font-style: normal;
+}
+
+.article-prose blockquote > :first-child {
+	margin-top: 0;
+}
+
+.article-prose blockquote > :last-child {
+	margin-bottom: 0;
 }
 
 .dark .article-prose blockquote {
+	background: rgba(28, 25, 23, 0.65);
 	color: #a8a29e;
 }
 
 .article-prose pre {
+	position: relative;
 	background: #1c1917;
 	color: #f5f5f4;
-	padding: 1.1rem 1.25rem;
+	padding: 1.05rem 1.2rem;
 	border-radius: 0.75rem;
 	overflow-x: auto;
 	overscroll-behavior-x: contain;
 	margin: 1.4em 0;
-	font-size: 0.875rem;
+	font-size: 0.86rem;
 	line-height: 1.65;
+	word-break: normal;
+	overflow-wrap: normal;
+}
+
+.dark .article-prose pre {
+	background: #141210;
+	border: 1px solid rgba(68, 64, 60, 0.45);
+}
+
+.article-prose .cf-rss-copy-btn {
+	position: absolute;
+	top: 0.55rem;
+	right: 0.55rem;
+	border-radius: 0.4rem;
+	background: rgba(68, 64, 60, 0.75);
+	color: #e7e5e4;
+	font-family: ui-sans-serif, system-ui, sans-serif;
+	font-size: 0.7rem;
+	line-height: 1;
+	padding: 0.35rem 0.55rem;
+	cursor: pointer;
+	opacity: 0;
+	transition:
+		opacity 150ms ease,
+		background-color 150ms ease;
+}
+
+.article-prose pre:hover .cf-rss-copy-btn,
+.article-prose .cf-rss-copy-btn:focus-visible,
+.article-prose .cf-rss-copy-btn[data-copied="true"] {
+	opacity: 1;
+}
+
+.article-prose .cf-rss-copy-btn:hover {
+	background: rgba(120, 113, 108, 0.9);
 }
 
 .article-prose code {
 	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-	font-size: 0.86em;
+	font-size: 0.85em;
 	background: #f5f5f4;
-	padding: 0.15em 0.4em;
+	color: #44403c;
+	padding: 0.14em 0.38em;
 	border-radius: 0.35rem;
+	word-break: break-word;
 }
 
 .dark .article-prose code {
 	background: #292524;
+	color: #e7e5e4;
 }
 
 .article-prose pre code {
 	background: transparent;
+	color: inherit;
 	padding: 0;
+	font-size: inherit;
+	word-break: normal;
+}
+
+.article-prose kbd {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 0.8em;
+	background: #fafaf9;
+	border: 1px solid #d6d3d1;
+	border-bottom-width: 2px;
+	border-radius: 0.35rem;
+	padding: 0.1em 0.4em;
+	color: #44403c;
+}
+
+.dark .article-prose kbd {
+	background: #1c1917;
+	border-color: #44403c;
+	color: #d6d3d1;
+}
+
+.article-prose mark {
+	background: rgba(251, 191, 36, 0.3);
+	color: inherit;
+	padding: 0.05em 0.25em;
+	border-radius: 0.25rem;
+}
+
+.dark .article-prose mark {
+	background: rgba(245, 158, 11, 0.28);
+}
+
+.article-prose sup,
+.article-prose sub {
+	font-size: 0.75em;
+	line-height: 0;
 }
 
 .article-prose img {
@@ -162,39 +327,194 @@
 	border-radius: 0.75rem;
 	margin: 1.5em auto;
 	display: block;
+	cursor: zoom-in;
+}
+
+.article-prose img[data-inline="true"] {
+	display: inline-block;
+	margin: 0 0.2em;
+	border-radius: 0.25rem;
+	max-height: 1.85em;
+	width: auto;
+	vertical-align: -0.22em;
+	cursor: default;
+}
+
+.article-prose img[data-broken="true"] {
+	display: none;
+}
+
+.article-prose svg {
+	max-width: 100%;
+	height: auto;
+	display: block;
+	margin: 1.25em auto;
+}
+
+.article-prose svg.article-inline-svg {
+	display: inline-block;
+	max-height: 1.25em;
+	max-width: 1.25em;
+	margin: 0 0.2em;
+	vertical-align: -0.15em;
+}
+
+.article-prose video,
+.article-prose audio {
+	max-width: 100%;
+	border-radius: 0.75rem;
+	margin: 1.4em 0;
+	display: block;
 }
 
 .article-prose figure {
 	margin: 1.5em 0;
 }
 
+.article-prose figure img {
+	margin-top: 0;
+	margin-bottom: 0;
+}
+
 .article-prose figcaption {
 	text-align: center;
-	font-size: 0.85rem;
+	font-size: 0.85em;
+	line-height: 1.55;
 	color: #78716c;
 	margin-top: 0.6rem;
 }
 
-.article-prose table {
-	display: block;
+.dark .article-prose figcaption {
+	color: #a8a29e;
+}
+
+/* Genuine data tables inside horizontal scroll wrapper */
+.article-prose .article-table-wrap {
 	width: 100%;
 	overflow-x: auto;
 	overscroll-behavior-x: contain;
+	margin: 1.4em 0;
+	border: 1px solid #e7e5e4;
+	border-radius: 0.65rem;
+}
+
+.dark .article-prose .article-table-wrap {
+	border-color: #292524;
+}
+
+.article-prose .article-table-wrap table {
+	width: 100%;
+	margin: 0;
+	border-collapse: collapse;
+	font-size: 0.88em;
+	line-height: 1.6;
+}
+
+.article-prose table {
+	width: 100%;
 	border-collapse: collapse;
 	margin: 1.4em 0;
-	font-size: 0.9rem;
+	font-size: 0.88em;
+	line-height: 1.6;
 }
 
 .article-prose th,
 .article-prose td {
-	border: 1px solid #e7e5e4;
-	padding: 0.6rem 0.85rem;
+	border-bottom: 1px solid #e7e5e4;
+	border-right: 1px solid #e7e5e4;
+	padding: 0.55rem 0.8rem;
 	text-align: left;
+	vertical-align: top;
+}
+
+.article-prose th:last-child,
+.article-prose td:last-child {
+	border-right: none;
+}
+
+.article-prose tr:last-child td {
+	border-bottom: none;
+}
+
+.article-prose thead th,
+.article-prose th {
+	background: #fafaf9;
+	font-weight: 650;
+	color: #1c1917;
 }
 
 .dark .article-prose th,
 .dark .article-prose td {
 	border-color: #292524;
+}
+
+.dark .article-prose thead th,
+.dark .article-prose th {
+	background: #1c1917;
+	color: #f5f5f4;
+}
+
+/* Definition lists & collapsible details */
+.article-prose dl {
+	margin: 1.2em 0;
+}
+
+.article-prose dt {
+	font-weight: 650;
+	margin-top: 0.9em;
+	color: #1c1917;
+}
+
+.dark .article-prose dt {
+	color: #fafaf9;
+}
+
+.article-prose dd {
+	margin-left: 1.25em;
+	margin-top: 0.25em;
+	color: #57534e;
+}
+
+.dark .article-prose dd {
+	color: #a8a29e;
+}
+
+.article-prose details {
+	margin: 1.2em 0;
+	border: 1px solid #e7e5e4;
+	border-radius: 0.65rem;
+	padding: 0.7rem 1rem;
+	background: #fafaf9;
+}
+
+.dark .article-prose details {
+	border-color: #292524;
+	background: #1c1917;
+}
+
+.article-prose summary {
+	font-weight: 600;
+	cursor: pointer;
+}
+
+/* Safe iframe replacement card */
+.article-prose .article-embed-card {
+	margin: 1.35em 0;
+	padding: 0.8rem 1rem;
+	border-radius: 0.75rem;
+	border: 1px solid #e7e5e4;
+	background: #fafaf9;
+	font-size: 0.875rem;
+}
+
+.dark .article-prose .article-embed-card {
+	border-color: #292524;
+	background: #1c1917;
+}
+
+.article-prose .article-embed-card a {
+	text-decoration: none;
+	font-weight: 550;
 }
 
 .article-prose hr {
@@ -205,4 +525,92 @@
 
 .dark .article-prose hr {
 	border-top-color: #292524;
+}
+
+/* ============================================================================
+ * In-Place DOM Bilingual & Translated-Only Modes (Preserves full layout & media)
+ * ============================================================================ */
+
+.article-prose .cf-rss-li-head {
+	display: block;
+}
+
+/* Original mode: hide injected translation nodes completely */
+.article-prose.article-mode-original .cf-rss-tr {
+	display: none;
+}
+
+/* Bilingual mode: keep original above (gently muted) and render translation in-place below */
+.article-prose.article-mode-bilingual [data-has-translation="true"] > .cf-rss-orig {
+	display: block;
+	color: #78716c;
+	font-size: 0.91em;
+	line-height: 1.7;
+}
+
+.dark .article-prose.article-mode-bilingual [data-has-translation="true"] > .cf-rss-orig {
+	color: #a8a29e;
+}
+
+.article-prose.article-mode-bilingual [data-has-translation="true"] > .cf-rss-tr {
+	display: block;
+	margin-top: 0.42em;
+	padding-left: 0.75em;
+	border-left: 2px solid rgba(249, 115, 22, 0.55);
+	color: #1c1917;
+	font-size: 1em;
+	line-height: var(--reader-line-height);
+}
+
+.dark .article-prose.article-mode-bilingual [data-has-translation="true"] > .cf-rss-tr {
+	border-left-color: rgba(251, 146, 60, 0.5);
+	color: #f5f5f4;
+}
+
+/* Headings in bilingual mode: preserve heading scale without heavy paragraph left border */
+.article-prose.article-mode-bilingual :is(h1, h2, h3, h4, h5, h6)[data-has-translation="true"] > .cf-rss-orig {
+	font-size: 0.72em;
+	font-weight: 500;
+	line-height: 1.45;
+	color: #78716c;
+}
+
+.dark .article-prose.article-mode-bilingual :is(h1, h2, h3, h4, h5, h6)[data-has-translation="true"] > .cf-rss-orig {
+	color: #a8a29e;
+}
+
+.article-prose.article-mode-bilingual :is(h1, h2, h3, h4, h5, h6)[data-has-translation="true"] > .cf-rss-tr {
+	margin-top: 0.2em;
+	padding-left: 0;
+	border-left: none;
+	font-size: 1em;
+	font-weight: 700;
+	line-height: 1.38;
+}
+
+/* Blockquote & table cells & figcaptions in bilingual mode: keep clean without double borders */
+.article-prose.article-mode-bilingual blockquote [data-has-translation="true"] > .cf-rss-tr,
+.article-prose.article-mode-bilingual blockquote[data-has-translation="true"] > .cf-rss-tr,
+.article-prose.article-mode-bilingual :is(td, th)[data-has-translation="true"] > .cf-rss-tr,
+.article-prose.article-mode-bilingual figcaption[data-has-translation="true"] > .cf-rss-tr {
+	padding-left: 0;
+	border-left: none;
+}
+
+.article-prose.article-mode-bilingual figcaption[data-has-translation="true"] > .cf-rss-tr {
+	color: #57534e;
+	font-size: 0.95em;
+}
+
+.dark .article-prose.article-mode-bilingual figcaption[data-has-translation="true"] > .cf-rss-tr {
+	color: #d6d3d1;
+}
+
+/* Translated-only mode: hide original text while preserving 100% of DOM structure, images, code & layout */
+.article-prose.article-mode-translated [data-has-translation="true"] > .cf-rss-orig {
+	display: none;
+}
+
+.article-prose.article-mode-translated [data-has-translation="true"] > .cf-rss-tr {
+	display: inline;
 }

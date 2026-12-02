@@ -1,4 +1,12 @@
+import { parseHTML } from "linkedom";
 import { describe, expect, it } from "vitest";
+import {
+	type DomDocumentLike,
+	hydrateTranslatedInline,
+	indexTranslatableBlocks,
+	needsBlockTranslation,
+	normalizeArticleDocument,
+} from "../src/shared/article-dom";
 import {
 	buildRoutePath,
 	isAppHistoryState,
@@ -243,5 +251,104 @@ describe("Path-based SPA navigation routes", () => {
 		expect(isAppHistoryState({ __cfRss: true, layer: "article", inApp: true })).toBe(true);
 		expect(isAppHistoryState({ layer: "article" })).toBe(false);
 		expect(isAppHistoryState(null)).toBe(false);
+	});
+});
+
+describe("Reader DOM normalization & in-place translation block engine", () => {
+	it("strips polluting Tailwind classes, unwraps newsletter layout tables, and preserves real data tables", async () => {
+		const messyHtml = `
+			<h1 class="text-xs hidden fixed">Duplicate Article Title</h1>
+			<table role="presentation" width="600" bgcolor="#fff">
+				<tr><td><p class="p-10 bg-black">Newsletter paragraph one.</p></td></tr>
+				<tr><td><table><tr><td>Nested newsletter paragraph two.</td></tr></table></td></tr>
+			</table>
+			<table>
+				<thead><tr><th>Name</th><th>Latency</th></tr></thead>
+				<tbody><tr><td>Workers</td><td>10ms</td></tr></tbody>
+			</table>
+		`;
+		const clean = await sanitizeHtml(messyHtml, {
+			baseUrl: "https://news.example.com/",
+			articleTitle: "Duplicate Article Title",
+		});
+
+		expect(clean).not.toContain("Duplicate Article Title");
+		expect(clean).not.toContain("bg-black");
+		expect(clean).not.toContain("hidden");
+		expect(clean).not.toContain("bgcolor");
+		expect(clean).toContain("Newsletter paragraph one.");
+		expect(clean).toContain("Nested newsletter paragraph two.");
+		// Layout tables unwrapped, real data table preserved inside scroll wrapper
+		expect(clean).toContain('class="article-table-wrap"');
+		expect((clean.match(/<table/g) || []).length).toBe(1);
+	});
+
+	it("rescues lazy-loaded images, marks inline emojis, collapses code tables, and converts iframes to cards", async () => {
+		const raw = `
+			<p>Hello <img src="https://cdn.example.com/twemoji/1f680.png" width="18" height="18" alt="🚀" /> world</p>
+			<img src="data:image/svg+xml,<svg/>" data-src="/real-photo.jpg" />
+			<noscript><img src="/fallback-photo.jpg" /></noscript>
+			<table><tr><td><pre>1\n2</pre></td><td><pre><code class="language-ts">const x = 1;\nconst y = 2;</code></pre></td></tr></table>
+			<iframe src="https://www.youtube.com/watch?v=dQw4w9WgXcQ"></iframe>
+			<h2>Heading <a href="#sec"><svg width="16" height="16"><path d="M0 0"/></svg></a></h2>
+		`;
+		const clean = await sanitizeHtml(raw, {
+			baseUrl: "https://blog.example.com/p/1",
+		});
+
+		expect(clean).toContain('data-inline="true"');
+		expect(clean).toContain('src="https://blog.example.com/real-photo.jpg"');
+		expect(clean).toContain('src="https://blog.example.com/fallback-photo.jpg"');
+		expect(clean).toContain('class="language-ts"');
+		expect(clean).not.toContain("<table");
+		expect(clean).toContain('class="article-embed-card"');
+		expect(clean).toContain("YouTube");
+		expect(clean).not.toContain("<svg");
+	});
+
+	it("indexes leaf translatable blocks deterministically while skipping code and preserving nested lists & inline markup", () => {
+		const html = `
+			<h2>Overview</h2>
+			<p>Use <a href="https://developers.cloudflare.com/workers/">Cloudflare Workers</a> with <code>wrangler dev</code> for <strong>fast</strong> edge apps.</p>
+			<pre><code>export default { fetch() { return new Response("ok"); } };</code></pre>
+			<ul>
+				<li>Parent bullet point
+					<ul><li>Nested child item</li></ul>
+				</li>
+			</ul>
+			<p>这一段本来就是中文，不需要再次翻译。</p>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		const doc = document as unknown as DomDocumentLike;
+		normalizeArticleDocument(doc);
+		const blocks = indexTranslatableBlocks(doc);
+
+		// Should index: h2, p, parent li head, nested li, Chinese p — and SKIP <pre><code>
+		expect(blocks.map((b) => b.id)).toEqual(["b0", "b1", "b2", "b3", "b4"]);
+		expect(blocks[0].tag).toBe("h2");
+		expect(blocks[0].plainText).toBe("Overview");
+
+		expect(blocks[1].hasInlineMarkup).toBe(true);
+		expect(blocks[1].taggedText).toContain("<a0>Cloudflare Workers</a0>");
+		expect(blocks[1].taggedText).toContain("<c0/>");
+		expect(blocks[1].taggedText).toContain("<b>fast</b>");
+
+		expect(blocks[2].plainText).toBe("Parent bullet point");
+		expect(blocks[3].plainText).toBe("Nested child item");
+
+		// Language filter keeps short English heading & skips Chinese paragraph
+		expect(needsBlockTranslation(blocks[0].plainText, "zh-CN")).toBe(true);
+		expect(needsBlockTranslation(blocks[4].plainText, "zh-CN")).toBe(false);
+
+		// Safe inline hydration restores links, protected code, bold, and strips XSS or stray tags
+		const hydrated = hydrateTranslatedInline(
+			'使用 <a0>Cloudflare Workers</a0> 与 <c0/> 构建 <b>快速</b> 边缘应用 <script>alert(1)</script> <a9>stray</a9>',
+			blocks[1].inlineMap,
+		);
+		expect(hydrated).toContain('<a href="https://developers.cloudflare.com/workers/" target="_blank"');
+		expect(hydrated).toContain("<code>wrangler dev</code>");
+		expect(hydrated).toContain("<strong>快速</strong>");
+		expect(hydrated).not.toContain("<script>");
+		expect(hydrated).not.toContain("<a9>");
 	});
 });

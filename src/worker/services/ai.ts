@@ -1,10 +1,14 @@
-import type { AppSettings, ArticleTranslation, DigestRecord, TranslationSegment } from "../../shared/types";
+import { parseHTML } from "linkedom";
 import {
-	countEffectiveWords,
-	extractTranslatableParagraphs,
-	htmlToPlainText,
-	needsTitleTranslation,
-} from "./sanitizer";
+	type DomDocumentLike,
+	hydrateTranslatedInline,
+	indexTranslatableBlocks,
+	needsBlockTranslation,
+	normalizeArticleDocument,
+	type TranslatableBlock,
+} from "../../shared/article-dom";
+import type { AppSettings, ArticleTranslation, DigestRecord, TranslationSegment } from "../../shared/types";
+import { countEffectiveWords, htmlToPlainText, needsTitleTranslation } from "./sanitizer";
 import {
 	DEFAULT_AI_MIN_WORDS,
 	getAppSettings,
@@ -411,6 +415,31 @@ export async function drainPendingBatchTitleTranslations(
 	return batchTranslateArticleTitles(env, eligible);
 }
 
+function buildTranslationBatches(
+	blocks: TranslatableBlock[],
+	maxBatchChars = 2000,
+	maxBatchItems = 8,
+): TranslatableBlock[][] {
+	const batches: TranslatableBlock[][] = [];
+	let current: TranslatableBlock[] = [];
+	let currentChars = 0;
+
+	for (const block of blocks) {
+		const len = (block.hasInlineMarkup ? block.taggedText : block.plainText).length;
+		if (current.length > 0 && (current.length >= maxBatchItems || currentChars + len > maxBatchChars)) {
+			batches.push(current);
+			current = [];
+			currentChars = 0;
+		}
+		current.push(block);
+		currentChars += len;
+	}
+	if (current.length > 0) {
+		batches.push(current);
+	}
+	return batches;
+}
+
 export async function translateArticleBilingual(
 	env: Env,
 	articleId: string,
@@ -450,61 +479,120 @@ export async function translateArticleBilingual(
 
 	const contentObj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
 	const html = contentObj ? await contentObj.text() : `<p>${article.excerpt}</p>`;
-	const paragraphs = extractTranslatableParagraphs(html, 48);
 
-	if (paragraphs.length === 0) {
+	const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+	const doc = document as unknown as DomDocumentLike;
+	normalizeArticleDocument(doc, { articleTitle: article.title });
+	const allBlocks = indexTranslatableBlocks(doc);
+	const translatable = allBlocks
+		.filter((block) => needsBlockTranslation(block.plainText, targetLanguage))
+		.slice(0, 160);
+
+	if (translatable.length === 0) {
 		const emptyTranslation: ArticleTranslation = {
+			version: 2,
 			target_language: targetLanguage,
 			model: settings.ai_model,
 			translated_at: Math.floor(Date.now() / 1000),
+			blocks: {},
 			segments: [],
 		};
 		return emptyTranslation;
 	}
 
+	const blocksMap: Record<string, string> = {};
 	const segments: TranslationSegment[] = [];
 	let usedModel = settings.ai_model;
-	const batchSize = 4;
+	let completed = 0;
 
-	for (let start = 0; start < paragraphs.length; start += batchSize) {
-		const batch = paragraphs.slice(start, start + batchSize);
-		const numberedInput = batch.map((p, i) => `[${i}] ${p}`).join("\n\n");
+	const batches = buildTranslationBatches(translatable);
+	const cleanTitle = article.title.replace(/\s+/g, " ").trim();
+
+	for (const batch of batches) {
+		const batchHasInline = batch.some((b) => b.hasInlineMarkup);
+		const batchLines = batch.map((b) => `[${b.id}] ${b.hasInlineMarkup ? b.taggedText : b.plainText}`);
+		const userInput = `Article title: ${cleanTitle}\n\n${batchLines.join("\n\n")}`;
+		const batchChars = batchLines.reduce((sum, l) => sum + l.length, 0);
+
+		const inlineRule = batchHasInline
+			? `\n- Preserve inline markers exactly: keep <c0/>, <c1/>... verbatim in the natural position (they are protected code tokens), and keep <a0>...</a0>, <b>...</b>, <i>...</i> wrapping the matching translated words. Do not add any other HTML tags.`
+			: "";
+
+		const systemPrompt = `You are a professional technical & editorial translator.
+Translate each block labeled [bN] into natural, accurate ${targetLanguage}.
+Return ONLY a valid JSON object mapping each block ID to its translated text (no markdown fences, no extra prose):
+{"translations":{"${batch[0].id}":"..."}}
+Rules:
+- Keep headings concise and natural as headings.
+- Keep technical terms, product names, and acronyms natural where appropriate.${inlineRule}`;
 
 		const { text, model } = await runLlmCompletion(
 			env,
 			settings,
 			[
-				{
-					role: "system",
-					content: `You are a professional technical & editorial translator. Translate each numbered paragraph into natural, accurate ${targetLanguage}. Return ONLY a valid JSON object: {"translations": ["translated 0", "translated 1", ...]} with the exact same length and order as the input paragraphs.`,
-				},
-				{ role: "user", content: numberedInput },
+				{ role: "system", content: systemPrompt },
+				{ role: "user", content: userInput },
 			],
-			{ maxTokens: 1400, temperature: 0.15, jsonMode: true },
+			{
+				maxTokens: Math.min(2800, Math.max(900, Math.round(batchChars * 1.65))),
+				temperature: 0.15,
+				jsonMode: true,
+			},
 		);
 		usedModel = model;
 
 		const parsed = extractJsonObject(text);
-		const translatedList = Array.isArray(parsed?.translations)
-			? parsed.translations.map((item) => String(item).trim())
-			: text.split(/\n{2,}/).map((s) => s.replace(/^\[\d+\]\s*/, "").trim());
+		const rawTranslations = parsed?.translations;
+		const mapLookup: Record<string, string> = {};
+		let arrayFallback: string[] = [];
+
+		if (rawTranslations && typeof rawTranslations === "object" && !Array.isArray(rawTranslations)) {
+			for (const [k, v] of Object.entries(rawTranslations as Record<string, unknown>)) {
+				if (typeof v === "string") mapLookup[k.replace(/^\[|\]$/g, "")] = v.trim();
+			}
+		} else if (Array.isArray(rawTranslations)) {
+			arrayFallback = rawTranslations.map((item) => String(item).trim());
+		} else if (parsed) {
+			for (const [k, v] of Object.entries(parsed)) {
+				if (typeof v === "string") mapLookup[k.replace(/^\[|\]$/g, "")] = v.trim();
+			}
+		}
+
+		if (Object.keys(mapLookup).length === 0 && arrayFallback.length === 0) {
+			arrayFallback = text
+				.split(/\n{2,}/)
+				.map((s) => s.replace(/^\[?b\d+\]?\s*[:：]?\s*/i, "").trim())
+				.filter(Boolean);
+		}
 
 		for (let i = 0; i < batch.length; i++) {
+			const block = batch[i];
+			const rawTranslated = mapLookup[block.id] || arrayFallback[i] || "";
+			const hydrated = rawTranslated
+				? hydrateTranslatedInline(rawTranslated, block.inlineMap)
+				: hydrateTranslatedInline(block.hasInlineMarkup ? block.taggedText : block.plainText, block.inlineMap);
+
+			blocksMap[block.id] = hydrated;
 			const segment: TranslationSegment = {
-				original: batch[i],
-				translated: translatedList[i] || batch[i],
+				id: block.id,
+				tag: block.tag,
+				original: block.plainText,
+				translated: hydrated,
 			};
 			segments.push(segment);
+			completed++;
 			if (options.onSegment) {
-				await options.onSegment(segment, start + i, paragraphs.length);
+				await options.onSegment(segment, completed - 1, translatable.length);
 			}
 		}
 	}
 
 	const result: ArticleTranslation = {
+		version: 2,
 		target_language: targetLanguage,
 		model: usedModel,
 		translated_at: Math.floor(Date.now() / 1000),
+		blocks: blocksMap,
 		segments,
 	};
 

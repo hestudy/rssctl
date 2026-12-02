@@ -1,3 +1,5 @@
+import { parseHTML } from "linkedom";
+import { type DomDocumentLike, normalizeArticleDocument } from "../../shared/article-dom";
 import { buildSignedImageProxyPath, isSafeHttpUrl } from "./crypto";
 
 const TRACKER_PATTERNS = [
@@ -41,17 +43,31 @@ function resolveUrl(raw: string, baseUrl?: string | null): string | null {
 export interface SanitizeOptions {
 	baseUrl?: string | null;
 	imageProxySecret?: string;
+	articleTitle?: string | null;
 }
 
 /**
- * Streaming HTML sanitizer built on Cloudflare's native HTMLRewriter.
- * Strips dangerous tags/attributes, removes 1x1 newsletter tracking pixels,
- * resolves relative URLs, and optionally rewrites images through signed image-proxy.
+ * Two-stage HTML sanitizer:
+ * 1. Structural DOM normalization via `linkedom` (unwraps newsletter layout tables,
+ *    rescues `<noscript>` / lazy images, collapses code-highlight tables, strips polluting
+ *    classes & legacy presentation attributes, converts safe iframes to embed cards).
+ * 2. Streaming security & URL-rewrite pass via Cloudflare's native `HTMLRewriter`
+ *    (strips scripts/event handlers, resolves relative URLs, strips tracking pixels,
+ *    and signs images through `/api/image-proxy`).
  */
 export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {}): Promise<string> {
 	if (!rawHtml || !rawHtml.trim()) return "";
 
-	const { baseUrl, imageProxySecret } = options;
+	const { baseUrl, imageProxySecret, articleTitle } = options;
+
+	let preNormalized = rawHtml;
+	try {
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${rawHtml}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike, { articleTitle });
+		preNormalized = document.body?.innerHTML || rawHtml;
+	} catch {
+		preNormalized = rawHtml;
+	}
 
 	const rewriter = new HTMLRewriter()
 		.on("script, style, iframe, object, embed, form, input, button, textarea, select, meta, link, base, noscript", {
@@ -135,7 +151,9 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 			},
 		});
 
-	const transformed = rewriter.transform(new Response(rawHtml, { headers: { "content-type": "text/html; charset=utf-8" } }));
+	const transformed = rewriter.transform(
+		new Response(preNormalized, { headers: { "content-type": "text/html; charset=utf-8" } }),
+	);
 	return transformed.text();
 }
 
