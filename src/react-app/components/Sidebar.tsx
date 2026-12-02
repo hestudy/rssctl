@@ -61,7 +61,7 @@ export function Sidebar({
 	onToggleDarkMode,
 }: SidebarProps) {
 	const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
-	const navRef = useRef<HTMLElement | null>(null);
+	const feedsScrollRef = useRef<HTMLDivElement | null>(null);
 	const feedItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 	const lastFocusedFeedIdRef = useRef<string | null>(null);
 
@@ -82,7 +82,7 @@ export function Sidebar({
 		setCollapsedFolders((prev) => (prev[folderId] ? { ...prev, [folderId]: false } : prev));
 	}, [activeArticleFeedId, feeds]);
 
-	// Smoothly scroll the sidebar nav to keep the currently-read article's feed in view
+	// Smoothly scroll the sidebar feed list to keep the currently-read article's feed in view
 	useEffect(() => {
 		if (!activeArticleFeedId) {
 			lastFocusedFeedIdRef.current = null;
@@ -90,22 +90,22 @@ export function Sidebar({
 		}
 		if (lastFocusedFeedIdRef.current === activeArticleFeedId) return;
 
-		const navEl = navRef.current;
+		const scrollEl = feedsScrollRef.current;
 		const itemEl = feedItemRefs.current.get(activeArticleFeedId);
-		if (!navEl || !itemEl || navEl.clientHeight === 0) return;
+		if (!scrollEl || !itemEl || scrollEl.clientHeight === 0) return;
 
 		lastFocusedFeedIdRef.current = activeArticleFeedId;
 
-		const navRect = navEl.getBoundingClientRect();
+		const containerRect = scrollEl.getBoundingClientRect();
 		const itemRect = itemEl.getBoundingClientRect();
-		const comfortPad = Math.min(48, navRect.height * 0.15);
+		const comfortPad = Math.min(48, containerRect.height * 0.15);
 		const isComfortablyVisible =
-			itemRect.top >= navRect.top + comfortPad && itemRect.bottom <= navRect.bottom - comfortPad;
+			itemRect.top >= containerRect.top + comfortPad && itemRect.bottom <= containerRect.bottom - comfortPad;
 
 		if (!isComfortablyVisible) {
-			const itemOffsetTop = itemRect.top - navRect.top + navEl.scrollTop;
-			const targetTop = Math.max(0, itemOffsetTop - navEl.clientHeight / 2 + itemRect.height / 2);
-			navEl.scrollTo({ top: targetTop, behavior: "smooth" });
+			const itemOffsetTop = itemRect.top - containerRect.top + scrollEl.scrollTop;
+			const targetTop = Math.max(0, itemOffsetTop - scrollEl.clientHeight / 2 + itemRect.height / 2);
+			scrollEl.scrollTo({ top: targetTop, behavior: "smooth" });
 		}
 	}, [activeArticleFeedId, collapsedFolders, feeds]);
 
@@ -169,167 +169,172 @@ export function Sidebar({
 				</div>
 			</div>
 
-			{/* Scrollable Navigation */}
-			<nav ref={navRef} className="flex-1 overflow-y-auto px-3 py-3">
-				{/* Smart Views */}
-				<div className="space-y-0.5">
-					{smartViews.map((item) => {
-						const Icon = item.icon;
-						const active = selection.kind === "view" && selection.view === item.id;
-						return (
-							<button
-								key={item.id}
-								type="button"
-								onClick={() => onSelect({ kind: "view", view: item.id })}
-								className={`flex h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13.5px] transition ${
-									active
-										? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
-										: "text-stone-700 hover:bg-stone-200/70 dark:text-stone-300 dark:hover:bg-stone-800/80"
-								}`}
-							>
-								<span className="flex min-w-0 items-center gap-2.5">
-									<Icon className={`h-4 w-4 shrink-0 ${item.accent && !active ? "text-orange-500" : ""}`} />
-									<span className="truncate">{item.label}</span>
-								</span>
-								{typeof item.count === "number" && item.count > 0 && (
-									<span
-										className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
-											active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
-										}`}
-									>
-										{item.count}
-									</span>
-								)}
-							</button>
-						);
-					})}
-				</div>
-
-				{/* Section Header */}
-				<div className="mt-5 mb-2 flex items-center justify-between border-t border-stone-200/70 px-2.5 pt-4 dark:border-stone-800/80">
-					<span className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
-						订阅源
-					</span>
-					<span className="text-[11px] font-medium tabular-nums text-stone-400 dark:text-stone-500">
-						{feeds.length}
-					</span>
-				</div>
-
-				{/* Folders & Feeds */}
-				<div className="space-y-1">
-					{folders.map((folder) => {
-						const folderFeeds = feeds.filter((f) => f.folder_id === folder.id);
-						const isCollapsed = Boolean(collapsedFolders[folder.id]);
-						const folderActive = selection.kind === "folder" && selection.folderId === folder.id;
-						const isFastNewsFolder =
-							folderFeeds.length > 0 &&
-							folderFeeds.every((f) => f.fulltext_mode === "off" && f.ai_summary_enabled === 0);
-
-						return (
-							<div key={folder.id}>
-								<div
-									className={`group flex h-8 items-center justify-between gap-2 rounded-lg px-2.5 text-[13.5px] transition ${
-										folderActive
+			{/* Navigation */}
+			<nav className="flex min-h-0 flex-1 flex-col">
+				{/* Fixed Smart Views */}
+				<div className="shrink-0 border-b border-stone-200/70 px-3 py-3 dark:border-stone-800/80">
+					<div className="space-y-0.5">
+						{smartViews.map((item) => {
+							const Icon = item.icon;
+							const active = selection.kind === "view" && selection.view === item.id;
+							return (
+								<button
+									key={item.id}
+									type="button"
+									onClick={() => onSelect({ kind: "view", view: item.id })}
+									className={`flex h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13.5px] transition ${
+										active
 											? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
 											: "text-stone-700 hover:bg-stone-200/70 dark:text-stone-300 dark:hover:bg-stone-800/80"
 									}`}
 								>
-									<div className="flex min-w-0 flex-1 items-center gap-1.5">
-										<button
-											type="button"
-											onClick={() => toggleFolder(folder.id)}
-											aria-label={isCollapsed ? `展开 ${folder.name}` : `收起 ${folder.name}`}
-											className="-ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-stone-400 transition hover:text-stone-700 dark:hover:text-stone-200"
+									<span className="flex min-w-0 items-center gap-2.5">
+										<Icon className={`h-4 w-4 shrink-0 ${item.accent && !active ? "text-orange-500" : ""}`} />
+										<span className="truncate">{item.label}</span>
+									</span>
+									{typeof item.count === "number" && item.count > 0 && (
+										<span
+											className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
+												active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+											}`}
 										>
-											{isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-										</button>
-										<button
-											type="button"
-											onClick={() => onSelect({ kind: "folder", folderId: folder.id, name: folder.name })}
-											className="flex min-w-0 flex-1 items-center gap-2 text-left"
-										>
-											<FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-											<span className="truncate">{folder.name}</span>
-											{isFastNewsFolder && (
-												<span title="快讯模式（已省流跳过自动全文与单篇摘要）" className="shrink-0">
-													<Zap className="h-3 w-3 text-amber-500" />
+											{item.count}
+										</span>
+									)}
+								</button>
+							);
+						})}
+					</div>
+				</div>
+
+				{/* Scrollable Feeds List */}
+				<div ref={feedsScrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+					{/* Section Header */}
+					<div className="mb-2 flex items-center justify-between px-2.5">
+						<span className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
+							订阅源
+						</span>
+						<span className="text-[11px] font-medium tabular-nums text-stone-400 dark:text-stone-500">
+							{feeds.length}
+						</span>
+					</div>
+
+					{/* Folders & Feeds */}
+					<div className="space-y-1">
+						{folders.map((folder) => {
+							const folderFeeds = feeds.filter((f) => f.folder_id === folder.id);
+							const isCollapsed = Boolean(collapsedFolders[folder.id]);
+							const folderActive = selection.kind === "folder" && selection.folderId === folder.id;
+							const isFastNewsFolder =
+								folderFeeds.length > 0 &&
+								folderFeeds.every((f) => f.fulltext_mode === "off" && f.ai_summary_enabled === 0);
+
+							return (
+								<div key={folder.id}>
+									<div
+										className={`group flex h-8 items-center justify-between gap-2 rounded-lg px-2.5 text-[13.5px] transition ${
+											folderActive
+												? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
+												: "text-stone-700 hover:bg-stone-200/70 dark:text-stone-300 dark:hover:bg-stone-800/80"
+										}`}
+									>
+										<div className="flex min-w-0 flex-1 items-center gap-1.5">
+											<button
+												type="button"
+												onClick={() => toggleFolder(folder.id)}
+												aria-label={isCollapsed ? `展开 ${folder.name}` : `收起 ${folder.name}`}
+												className="-ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-stone-400 transition hover:text-stone-700 dark:hover:text-stone-200"
+											>
+												{isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+											</button>
+											<button
+												type="button"
+												onClick={() => onSelect({ kind: "folder", folderId: folder.id, name: folder.name })}
+												className="flex min-w-0 flex-1 items-center gap-2 text-left"
+											>
+												<FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+												<span className="truncate">{folder.name}</span>
+												{isFastNewsFolder && (
+													<span title="快讯模式（已省流跳过自动全文与单篇摘要）" className="shrink-0">
+														<Zap className="h-3 w-3 text-amber-500" />
+													</span>
+												)}
+											</button>
+										</div>
+										<div className="relative flex h-6 min-w-[24px] shrink-0 items-center justify-end gap-1">
+											{(folder.unread_count ?? 0) > 0 && (
+												<span
+													className={`text-right text-[11px] font-medium tabular-nums transition-opacity md:group-hover:opacity-0 md:group-focus-within:opacity-0 ${
+														folderActive ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+													}`}
+												>
+													{folder.unread_count}
 												</span>
 											)}
-										</button>
-									</div>
-									<div className="relative flex h-6 min-w-[24px] shrink-0 items-center justify-end gap-1">
-										{(folder.unread_count ?? 0) > 0 && (
-											<span
-												className={`text-right text-[11px] font-medium tabular-nums transition-opacity md:group-hover:opacity-0 md:group-focus-within:opacity-0 ${
-													folderActive ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
-												}`}
+											<button
+												type="button"
+												onClick={(e) => {
+													e.stopPropagation();
+													onEditFolder(folder);
+												}}
+												title="分组批量策略（快讯/深度模式）"
+												aria-label={`配置分组 ${folder.name}`}
+												className="flex h-6 w-6 items-center justify-center rounded-md text-stone-400 transition hover:bg-stone-300/60 hover:text-stone-700 md:pointer-events-none md:absolute md:right-0 md:opacity-0 md:group-hover:pointer-events-auto md:group-hover:opacity-100 md:focus-visible:pointer-events-auto md:focus-visible:opacity-100 dark:hover:bg-stone-700 dark:hover:text-stone-200"
 											>
-												{folder.unread_count}
-											</span>
-										)}
-										<button
-											type="button"
-											onClick={(e) => {
-												e.stopPropagation();
-												onEditFolder(folder);
-											}}
-											title="分组批量策略（快讯/深度模式）"
-											aria-label={`配置分组 ${folder.name}`}
-											className="flex h-6 w-6 items-center justify-center rounded-md text-stone-400 transition hover:bg-stone-300/60 hover:text-stone-700 md:pointer-events-none md:absolute md:right-0 md:opacity-0 md:group-hover:pointer-events-auto md:group-hover:opacity-100 md:focus-visible:pointer-events-auto md:focus-visible:opacity-100 dark:hover:bg-stone-700 dark:hover:text-stone-200"
-										>
-											<SlidersHorizontal className="h-3.5 w-3.5" />
-										</button>
+												<SlidersHorizontal className="h-3.5 w-3.5" />
+											</button>
+										</div>
 									</div>
+
+									{!isCollapsed && folderFeeds.length > 0 && (
+										<div className="mt-0.5 ml-3.5 space-y-0.5 border-l border-stone-200/80 pl-2.5 dark:border-stone-800/80">
+											{folderFeeds.map((feed) => (
+												<FeedNavItem
+													key={feed.id}
+													feed={feed}
+													nested
+													active={selection.kind === "feed" && selection.feedId === feed.id}
+													readingActive={activeArticleFeedId === feed.id}
+													itemRef={(el) => registerFeedItemRef(feed.id, el)}
+													onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
+													onEdit={() => onEditFeed(feed)}
+												/>
+											))}
+										</div>
+									)}
 								</div>
+							);
+						})}
 
-								{!isCollapsed && folderFeeds.length > 0 && (
-									<div className="mt-0.5 ml-3.5 space-y-0.5 border-l border-stone-200/80 pl-2.5 dark:border-stone-800/80">
-										{folderFeeds.map((feed) => (
-											<FeedNavItem
-												key={feed.id}
-												feed={feed}
-												nested
-												active={selection.kind === "feed" && selection.feedId === feed.id}
-												readingActive={activeArticleFeedId === feed.id}
-												itemRef={(el) => registerFeedItemRef(feed.id, el)}
-												onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
-												onEdit={() => onEditFeed(feed)}
-											/>
-										))}
-									</div>
-								)}
+						{ungroupedFeeds.length > 0 && (
+							<div className={`space-y-0.5 ${folders.length > 0 ? "pt-1.5" : ""}`}>
+								{ungroupedFeeds.map((feed) => (
+									<FeedNavItem
+										key={feed.id}
+										feed={feed}
+										active={selection.kind === "feed" && selection.feedId === feed.id}
+										readingActive={activeArticleFeedId === feed.id}
+										itemRef={(el) => registerFeedItemRef(feed.id, el)}
+										onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
+										onEdit={() => onEditFeed(feed)}
+									/>
+								))}
 							</div>
-						);
-					})}
+						)}
 
-					{ungroupedFeeds.length > 0 && (
-						<div className={`space-y-0.5 ${folders.length > 0 ? "pt-1.5" : ""}`}>
-							{ungroupedFeeds.map((feed) => (
-								<FeedNavItem
-									key={feed.id}
-									feed={feed}
-									active={selection.kind === "feed" && selection.feedId === feed.id}
-									readingActive={activeArticleFeedId === feed.id}
-									itemRef={(el) => registerFeedItemRef(feed.id, el)}
-									onSelect={() => onSelect({ kind: "feed", feedId: feed.id, name: feed.title })}
-									onEdit={() => onEditFeed(feed)}
-								/>
-							))}
-						</div>
-					)}
-
-					{feeds.length === 0 && (
-						<div className="mt-3 rounded-xl border border-dashed border-stone-300/90 bg-white/50 p-4 text-center text-xs text-stone-500 dark:border-stone-700/80 dark:bg-stone-900/40 dark:text-stone-400">
-							<p>还没有订阅源</p>
-							<button
-								type="button"
-								onClick={onOpenAddFeed}
-								className="mt-3 flex h-8 w-full items-center justify-center rounded-lg bg-orange-500 px-3 text-xs font-medium text-white transition hover:bg-orange-600"
-							>
-								+ 添加第一个 RSS 源
-							</button>
-						</div>
-					)}
+						{feeds.length === 0 && (
+							<div className="mt-3 rounded-xl border border-dashed border-stone-300/90 bg-white/50 p-4 text-center text-xs text-stone-500 dark:border-stone-700/80 dark:bg-stone-900/40 dark:text-stone-400">
+								<p>还没有订阅源</p>
+								<button
+									type="button"
+									onClick={onOpenAddFeed}
+									className="mt-3 flex h-8 w-full items-center justify-center rounded-lg bg-orange-500 px-3 text-xs font-medium text-white transition hover:bg-orange-600"
+								>
+									+ 添加第一个 RSS 源
+								</button>
+							</div>
+						)}
+					</div>
 				</div>
 			</nav>
 
