@@ -1,9 +1,27 @@
-import type { ArticleDetail, ArticleSummary } from "../../shared/types";
+import type { ArticleDetail, ArticleSummary, Feed } from "../../shared/types";
 
 export interface RetainedArticleState {
 	scopeKey: string;
 	index: number;
 	article: ArticleSummary;
+}
+
+/**
+ * Selects active (non-paused) RSS feeds ordered oldest-fetched first and splits their IDs
+ * into fixed-size batches suitable for Cloudflare Workers Free Plan limits.
+ */
+export function buildRefreshFeedBatches(feeds: Feed[], batchSize = 8): string[][] {
+	const safeSize = Math.max(1, Math.min(12, Math.floor(batchSize)));
+	const activeRss = feeds
+		.filter((f) => f.type === "rss" && f.is_paused === 0)
+		.slice()
+		.sort((a, b) => (a.last_fetched_at ?? 0) - (b.last_fetched_at ?? 0));
+
+	const batches: string[][] = [];
+	for (let i = 0; i < activeRss.length; i += safeSize) {
+		batches.push(activeRss.slice(i, i + safeSize).map((f) => f.id));
+	}
+	return batches;
 }
 
 /**

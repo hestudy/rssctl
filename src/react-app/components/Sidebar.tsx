@@ -25,6 +25,13 @@ import type { NavSelection } from "../lib/navigation";
 
 export type { NavSelection };
 
+export interface RefreshAllProgress {
+	completed: number;
+	total: number;
+	inserted: number;
+	cancelling?: boolean;
+}
+
 interface SidebarProps {
 	folders: Folder[];
 	feeds: Feed[];
@@ -39,6 +46,7 @@ interface SidebarProps {
 	onEditFolder: (folder: Folder) => void;
 	onRefreshAll: () => void;
 	isRefreshingAll: boolean;
+	refreshProgress?: RefreshAllProgress | null;
 	darkMode: boolean;
 	onToggleDarkMode: () => void;
 }
@@ -57,6 +65,7 @@ export function Sidebar({
 	onEditFolder,
 	onRefreshAll,
 	isRefreshingAll,
+	refreshProgress = null,
 	darkMode,
 	onToggleDarkMode,
 }: SidebarProps) {
@@ -143,8 +152,8 @@ export function Sidebar({
 						<button
 							type="button"
 							onClick={onRefreshAll}
-							disabled={isRefreshingAll}
-							title="刷新全部订阅源"
+							disabled={Boolean(refreshProgress?.cancelling)}
+							title={isRefreshingAll ? "点击取消剩余刷新" : "分批刷新全部 RSS 订阅源"}
 							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/80 hover:text-stone-900 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 						>
 							<RefreshCw className={`h-4 w-4 ${isRefreshingAll ? "animate-spin text-orange-500" : ""}`} />
@@ -167,6 +176,35 @@ export function Sidebar({
 						</button>
 					</div>
 				</div>
+				{refreshProgress && refreshProgress.total > 0 && (
+					<div className="px-4 pb-2.5">
+						<div className="mb-1 flex items-center justify-between text-[11px] text-stone-500 tabular-nums dark:text-stone-400">
+							<span>
+								{refreshProgress.cancelling
+									? "正在取消…"
+									: `刷新中 ${refreshProgress.completed}/${refreshProgress.total}`}
+								{refreshProgress.inserted > 0 ? ` · +${refreshProgress.inserted}` : ""}
+							</span>
+							{!refreshProgress.cancelling && (
+								<button
+									type="button"
+									onClick={onRefreshAll}
+									className="text-orange-600 hover:underline dark:text-orange-400"
+								>
+									停止
+								</button>
+							)}
+						</div>
+						<div className="h-1 w-full overflow-hidden rounded-full bg-stone-200 dark:bg-stone-800">
+							<div
+								className="h-full rounded-full bg-orange-500 transition-all duration-300"
+								style={{
+									width: `${Math.min(100, Math.max(4, Math.round((refreshProgress.completed / refreshProgress.total) * 100)))}%`,
+								}}
+							/>
+						</div>
+					</div>
+				)}
 			</div>
 
 			{/* Navigation */}

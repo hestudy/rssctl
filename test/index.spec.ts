@@ -8,6 +8,7 @@ import {
 	normalizeArticleDocument,
 } from "../src/shared/article-dom";
 import {
+	buildRefreshFeedBatches,
 	computeRetainedArticleIndex,
 	resolveVisibleArticles,
 } from "../src/react-app/lib/article-list";
@@ -17,11 +18,19 @@ import {
 	isSameSelection,
 	parseRoutePath,
 } from "../src/react-app/lib/navigation";
-import type { ArticleSummary } from "../src/shared/types";
+import type { ArticleSummary, Feed } from "../src/shared/types";
 import { isFastNewsFolderName } from "../src/worker/routes/feeds";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
 import { isBlockedOrErrorPage } from "../src/worker/services/fulltext";
-import { findMatchingFeedItem, generateOpml, parseFeedText, parseOpml } from "../src/worker/services/rss-fetcher";
+import {
+	clampFetchIntervalMin,
+	computeErrorBackoffMin,
+	computeNextFetchIntervalMin,
+	findMatchingFeedItem,
+	generateOpml,
+	parseFeedText,
+	parseOpml,
+} from "../src/worker/services/rss-fetcher";
 import {
 	countEffectiveWords,
 	createExcerpt,
@@ -455,5 +464,143 @@ describe("Single-article RSS item matching", () => {
 		expect(findMatchingFeedItem(items, "g-2", "https://example.com/1")?.title).toBe("Two");
 		expect(findMatchingFeedItem(items, "changed-guid", "https://example.com/1")?.title).toBe("One");
 		expect(findMatchingFeedItem(items, "missing", "https://example.com/999")).toBeNull();
+	});
+});
+
+describe("Adaptive polling backoff & batched manual refresh", () => {
+	it("clamps fetch intervals cleanly between 5m and 1440m", () => {
+		expect(clampFetchIntervalMin(1)).toBe(5);
+		expect(clampFetchIntervalMin(10)).toBe(10);
+		expect(clampFetchIntervalMin(5000)).toBe(1440);
+		expect(clampFetchIntervalMin(undefined, 30)).toBe(30);
+	});
+
+	it("grows quiet standard feed intervals progressively up to 6h and resets immediately on new items", () => {
+		const base = 30;
+		let lastFetchedAt = 1_700_000_000;
+		let nextFetchAt = lastFetchedAt + base * 60;
+		const progression: number[] = [];
+
+		for (let i = 0; i < 8; i++) {
+			const now = nextFetchAt;
+			const nextMin = computeNextFetchIntervalMin({
+				baseIntervalMin: base,
+				lastFetchedAt,
+				nextFetchAt,
+				errorCount: 0,
+				nowSec: now,
+				hasChanges: false,
+			});
+			progression.push(nextMin);
+			lastFetchedAt = now;
+			nextFetchAt = now + nextMin * 60;
+		}
+
+		expect(progression).toEqual([45, 68, 102, 153, 230, 345, 360, 360]);
+
+		// As soon as new articles appear, reset back to base interval immediately
+		const afterUpdate = computeNextFetchIntervalMin({
+			baseIntervalMin: base,
+			lastFetchedAt,
+			nextFetchAt,
+			errorCount: 0,
+			nowSec: nextFetchAt,
+			hasChanges: true,
+		});
+		expect(afterUpdate).toBe(30);
+	});
+
+	it("caps fast-news adaptive backoff at 60m and does not penalize early manual refreshes", () => {
+		let lastFetchedAt = 1_700_000_000;
+		let nextFetchAt = lastFetchedAt + 10 * 60;
+		const steps: number[] = [];
+
+		for (let i = 0; i < 6; i++) {
+			const now = nextFetchAt;
+			const nextMin = computeNextFetchIntervalMin({
+				baseIntervalMin: 10,
+				lastFetchedAt,
+				nextFetchAt,
+				errorCount: 0,
+				nowSec: now,
+				hasChanges: false,
+			});
+			steps.push(nextMin);
+			lastFetchedAt = now;
+			nextFetchAt = now + nextMin * 60;
+		}
+		expect(steps).toEqual([15, 23, 35, 53, 60, 60]);
+
+		// Early manual refresh before nextFetchAt preserves previous interval (23m) instead of multiplying
+		const earlyManual = computeNextFetchIntervalMin({
+			baseIntervalMin: 10,
+			lastFetchedAt: 1_700_000_000,
+			nextFetchAt: 1_700_000_000 + 23 * 60,
+			errorCount: 0,
+			nowSec: 1_700_000_000 + 5 * 60,
+			hasChanges: false,
+			isManual: true,
+		});
+		expect(earlyManual).toBe(23);
+
+		// Recovery after previous errors ignores old error backoff and restarts from base
+		const afterErrorRecovery = computeNextFetchIntervalMin({
+			baseIntervalMin: 10,
+			lastFetchedAt: 1_700_000_000,
+			nextFetchAt: 1_700_000_000 + 240 * 60,
+			errorCount: 4,
+			nowSec: 1_700_000_000 + 240 * 60,
+			hasChanges: false,
+		});
+		expect(afterErrorRecovery).toBe(15);
+	});
+
+	it("computes exponential error backoff capped at 24h", () => {
+		expect(computeErrorBackoffMin(1, 10)).toBe(15);
+		expect(computeErrorBackoffMin(2, 10)).toBe(30);
+		expect(computeErrorBackoffMin(1, 30)).toBe(30);
+		expect(computeErrorBackoffMin(3, 30)).toBe(120);
+		expect(computeErrorBackoffMin(10, 30)).toBe(1440);
+	});
+
+	it("builds oldest-first active RSS refresh batches excluding paused and newsletter feeds", () => {
+		const makeFeed = (id: string, overrides: Partial<Feed> = {}): Feed => ({
+			id,
+			folder_id: null,
+			type: "rss",
+			title: id,
+			feed_url: `https://example.com/${id}.xml`,
+			site_url: null,
+			description: null,
+			icon_url: null,
+			etag: null,
+			last_modified: null,
+			fetch_interval_min: 30,
+			next_fetch_at: 0,
+			last_fetched_at: 100,
+			error_count: 0,
+			last_error: null,
+			is_paused: 0,
+			fulltext_mode: "auto",
+			ai_summary_enabled: 1,
+			auto_translate: 0,
+			created_at: 1,
+			updated_at: 1,
+			...overrides,
+		});
+
+		const feeds = [
+			makeFeed("recent", { last_fetched_at: 300 }),
+			makeFeed("paused", { is_paused: 1, last_fetched_at: 10 }),
+			makeFeed("newsletter", { type: "newsletter", last_fetched_at: 5 }),
+			makeFeed("never", { last_fetched_at: null }),
+			makeFeed("old", { last_fetched_at: 100 }),
+			makeFeed("mid", { last_fetched_at: 200 }),
+		];
+
+		expect(buildRefreshFeedBatches(feeds, 2)).toEqual([
+			["never", "old"],
+			["mid", "recent"],
+		]);
 	});
 });

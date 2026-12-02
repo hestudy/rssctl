@@ -1,7 +1,13 @@
 import { Hono } from "hono";
 import type { Feed, Folder, FulltextMode } from "../../shared/types";
 import { isSafeHttpUrl } from "../services/crypto";
-import { generateOpml, parseOpml, refreshDueFeeds, refreshFeed } from "../services/rss-fetcher";
+import {
+	clampFetchIntervalMin,
+	generateOpml,
+	parseOpml,
+	refreshDueFeeds,
+	refreshFeed,
+} from "../services/rss-fetcher";
 import { getAppSettings } from "../services/settings";
 
 const FAST_NEWS_FOLDER_PATTERN = /(时讯|快讯|论坛|热点|社交|推特|bluesky|breaking|newsflash|forum|social)/i;
@@ -48,6 +54,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				fulltext_mode?: FulltextMode;
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
+				fetch_interval_min?: number;
 			}>()
 			.catch(() => ({} as Record<string, never>));
 
@@ -56,6 +63,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			.first<{ id: string; name: string }>();
 		if (!folder) return c.json({ error: "文件夹不存在" }, 404);
 
+		const now = Math.floor(Date.now() / 1000);
 		const fields: string[] = [];
 		const values: unknown[] = [];
 
@@ -71,12 +79,19 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			fields.push("auto_translate = ?");
 			values.push(body.auto_translate ? 1 : 0);
 		}
+		if (typeof body.fetch_interval_min === "number" && Number.isFinite(body.fetch_interval_min)) {
+			const intervalMin = clampFetchIntervalMin(body.fetch_interval_min, 30);
+			const maxNextFetchAt = now + intervalMin * 60;
+			fields.push("fetch_interval_min = ?");
+			values.push(intervalMin);
+			fields.push("next_fetch_at = CASE WHEN next_fetch_at > ? THEN ? ELSE next_fetch_at END");
+			values.push(maxNextFetchAt, maxNextFetchAt);
+		}
 
 		if (fields.length === 0) {
 			return c.json({ error: "请至少提供一项策略配置" }, 400);
 		}
 
-		const now = Math.floor(Date.now() / 1000);
 		fields.push("updated_at = ?");
 		values.push(now, id);
 
@@ -114,13 +129,15 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				COUNT(*) AS total,
 				SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
 				SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred,
-				SUM(CASE WHEN ai_score >= 4 AND is_read = 0 THEN 1 ELSE 0 END) AS high_score_unread
+				SUM(CASE WHEN ai_score >= 4 AND is_read = 0 THEN 1 ELSE 0 END) AS high_score_unread,
+				COALESCE(MAX(fetched_at), 0) AS latest_fetched_at
 			 FROM articles`,
 		).first<{
 			total: number;
 			unread: number;
 			starred: number;
 			high_score_unread: number;
+			latest_fetched_at: number;
 		}>();
 
 		const newsletterUnread = await c.env.DB.prepare(
@@ -137,6 +154,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				starred: stats?.starred ?? 0,
 				high_score_unread: stats?.high_score_unread ?? 0,
 				newsletter_unread: newsletterUnread?.cnt ?? 0,
+				latest_fetched_at: stats?.latest_fetched_at ?? 0,
 			},
 		});
 	})
@@ -149,6 +167,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				fulltext_mode?: FulltextMode;
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
+				fetch_interval_min?: number;
 			}>()
 			.catch(() => ({} as Record<string, never>));
 
@@ -169,11 +188,22 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		const now = Math.floor(Date.now() / 1000);
 		const fulltextMode: FulltextMode = body.fulltext_mode || settings.default_fulltext_mode || "auto";
 
+		let defaultInterval = 30;
+		if (body.folder_id) {
+			const folder = await c.env.DB.prepare("SELECT name FROM folders WHERE id = ?")
+				.bind(body.folder_id)
+				.first<{ name: string }>();
+			if (isFastNewsFolderName(folder?.name)) {
+				defaultInterval = 10;
+			}
+		}
+		const fetchIntervalMin = clampFetchIntervalMin(body.fetch_interval_min, defaultInterval);
+
 		await c.env.DB.prepare(
 			`INSERT INTO feeds (
 				id, folder_id, type, title, feed_url, fulltext_mode,
-				ai_summary_enabled, auto_translate, next_fetch_at, created_at, updated_at
-			) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?)`,
+				ai_summary_enabled, auto_translate, fetch_interval_min, next_fetch_at, created_at, updated_at
+			) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		)
 			.bind(
 				id,
@@ -183,6 +213,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				fulltextMode,
 				body.ai_summary_enabled === false ? 0 : 1,
 				body.auto_translate ? 1 : 0,
+				fetchIntervalMin,
 				now,
 				now,
 				now,
@@ -238,14 +269,19 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			fields.push("is_paused = ?");
 			values.push(body.is_paused ? 1 : 0);
 		}
-		if (typeof body.fetch_interval_min === "number" && body.fetch_interval_min >= 10) {
+		const now = Math.floor(Date.now() / 1000);
+		if (typeof body.fetch_interval_min === "number" && Number.isFinite(body.fetch_interval_min)) {
+			const intervalMin = clampFetchIntervalMin(body.fetch_interval_min, 30);
+			const maxNextFetchAt = now + intervalMin * 60;
 			fields.push("fetch_interval_min = ?");
-			values.push(Math.min(1440, Math.round(body.fetch_interval_min)));
+			values.push(intervalMin);
+			fields.push("next_fetch_at = CASE WHEN next_fetch_at > ? THEN ? ELSE next_fetch_at END");
+			values.push(maxNextFetchAt, maxNextFetchAt);
 		}
 
 		if (fields.length > 0) {
 			fields.push("updated_at = ?");
-			values.push(Math.floor(Date.now() / 1000), id);
+			values.push(now, id);
 			await c.env.DB.prepare(`UPDATE feeds SET ${fields.join(", ")} WHERE id = ?`)
 				.bind(...values)
 				.run();
@@ -287,16 +323,30 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			force: Boolean(body.force || body.overwriteExisting),
 			overwriteExisting: Boolean(body.overwriteExisting),
 			skipFulltext: Boolean(body.skipFulltext),
+			isManual: true,
 		});
 		return c.json({ result });
 	})
 	.post("/feeds/refresh-all", async (c) => {
-		const body = await c.req.json<{ force?: boolean }>().catch(() => ({ force: false }));
-		if (body.force) {
+		const body = await c.req
+			.json<{ force?: boolean; feedIds?: string[]; limit?: number }>()
+			.catch(() => ({} as { force?: boolean; feedIds?: string[]; limit?: number }));
+		const batchLimit = Math.min(12, Math.max(1, Math.round(Number(body.limit) || 10)));
+
+		if (Array.isArray(body.feedIds) && body.feedIds.length > 0) {
+			const uniqueIds = Array.from(
+				new Set(body.feedIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)),
+			).slice(0, 12);
+			if (uniqueIds.length === 0) return c.json({ results: [] });
+
+			const placeholders = uniqueIds.map(() => "?").join(", ");
 			const { results } = await c.env.DB.prepare(
-				"SELECT * FROM feeds WHERE type = 'rss' AND is_paused = 0 ORDER BY last_fetched_at ASC LIMIT 12",
-			).all<Feed>();
-			const settled = await Promise.allSettled(results.map((f) => refreshFeed(c.env, f)));
+				`SELECT * FROM feeds WHERE type = 'rss' AND is_paused = 0 AND id IN (${placeholders})`,
+			)
+				.bind(...uniqueIds)
+				.all<Feed>();
+
+			const settled = await Promise.allSettled(results.map((f) => refreshFeed(c.env, f, { isManual: true })));
 			const summary = settled.map((s, idx) =>
 				s.status === "fulfilled"
 					? s.value
@@ -304,7 +354,22 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			);
 			return c.json({ results: summary });
 		}
-		const results = await refreshDueFeeds(c.env, 12);
+
+		if (body.force) {
+			const { results } = await c.env.DB.prepare(
+				"SELECT * FROM feeds WHERE type = 'rss' AND is_paused = 0 ORDER BY COALESCE(last_fetched_at, 0) ASC LIMIT ?",
+			)
+				.bind(batchLimit)
+				.all<Feed>();
+			const settled = await Promise.allSettled(results.map((f) => refreshFeed(c.env, f, { isManual: true })));
+			const summary = settled.map((s, idx) =>
+				s.status === "fulfilled"
+					? s.value
+					: { feedId: results[idx].id, status: "error" as const, insertedCount: 0, error: String(s.reason) },
+			);
+			return c.json({ results: summary });
+		}
+		const results = await refreshDueFeeds(c.env, batchLimit);
 		return c.json({ results });
 	})
 	.post("/opml/import", async (c) => {
@@ -349,8 +414,8 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			const fastNews = isFastNewsFolderName(item.folderName);
 			const res = await c.env.DB.prepare(
 				`INSERT OR IGNORE INTO feeds (
-					id, folder_id, type, title, feed_url, site_url, fulltext_mode, ai_summary_enabled, next_fetch_at, created_at, updated_at
-				) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?)`,
+					id, folder_id, type, title, feed_url, site_url, fulltext_mode, ai_summary_enabled, fetch_interval_min, next_fetch_at, created_at, updated_at
+				) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 				.bind(
 					crypto.randomUUID(),
@@ -360,6 +425,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 					item.siteUrl,
 					fastNews ? "off" : "auto",
 					fastNews ? 0 : 1,
+					fastNews ? 10 : 30,
 					now,
 					now,
 					now,

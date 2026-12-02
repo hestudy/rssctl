@@ -1,4 +1,4 @@
-import { CheckCheck, Filter, Languages, Mail, Menu, RefreshCw, RotateCcw, Search, Sparkles, Star } from "lucide-react";
+import { ArrowUp, CheckCheck, Filter, Languages, Mail, Menu, RefreshCw, RotateCcw, Search, Sparkles, Star } from "lucide-react";
 import type { RefObject } from "react";
 import type { ArticleSummary } from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
@@ -20,6 +20,9 @@ interface ArticleListProps {
 	isRefreshing?: boolean;
 	onResyncCurrent?: () => void;
 	isResyncing?: boolean;
+	newArticlesCount?: number;
+	isLoadingNewArticles?: boolean;
+	onLoadNewArticles?: () => void;
 	onOpenMobileMenu: () => void;
 }
 
@@ -40,6 +43,9 @@ export function ArticleList({
 	isRefreshing,
 	onResyncCurrent,
 	isResyncing,
+	newArticlesCount = 0,
+	isLoadingNewArticles = false,
+	onLoadNewArticles,
 	onOpenMobileMenu,
 }: ArticleListProps) {
 	return (
@@ -119,6 +125,25 @@ export function ArticleList({
 					/>
 				</div>
 			</div>
+
+			{/* Non-disruptive New Articles Banner */}
+			{newArticlesCount > 0 && onLoadNewArticles && (
+				<div className="shrink-0 border-b border-orange-200/70 bg-orange-50/90 px-3 py-2 dark:border-orange-500/25 dark:bg-orange-950/35">
+					<button
+						type="button"
+						onClick={onLoadNewArticles}
+						disabled={isLoadingNewArticles}
+						className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-60"
+					>
+						{isLoadingNewArticles ? (
+							<RefreshCw className="h-3.5 w-3.5 animate-spin" />
+						) : (
+							<ArrowUp className="h-3.5 w-3.5" />
+						)}
+						<span>有 {newArticlesCount} 篇新文章，点击加载</span>
+					</button>
+				</div>
+			)}
 
 			{/* Inset Rounded Article Cards */}
 			<div ref={scrollContainerRef} className="safe-bottom flex-1 overflow-y-auto p-2.5">

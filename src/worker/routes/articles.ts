@@ -81,6 +81,51 @@ function sanitizeFtsQuery(input: string): string {
 	return tokens.map((t) => `"${t}"*`).join(" ");
 }
 
+function buildArticleFilterSql(params: {
+	view: string;
+	feedId?: string;
+	folderId?: string;
+	q: string;
+	unreadOnly: boolean;
+}): { joinFts: string; where: string[]; binds: unknown[] } {
+	const where: string[] = [];
+	const binds: unknown[] = [];
+	let joinFts = "";
+
+	if (params.q) {
+		const ftsQuery = sanitizeFtsQuery(params.q);
+		if (ftsQuery) {
+			joinFts = "JOIN articles_fts fts ON fts.rowid = a.rowid";
+			where.push("articles_fts MATCH ?");
+			binds.push(ftsQuery);
+		}
+	}
+
+	if (params.feedId) {
+		where.push("a.feed_id = ?");
+		binds.push(params.feedId);
+	}
+	if (params.folderId) {
+		where.push("f.folder_id = ?");
+		binds.push(params.folderId);
+	}
+
+	if (params.view === "unread" || params.unreadOnly) {
+		where.push("a.is_read = 0");
+	}
+	if (params.view === "starred") {
+		where.push("a.is_starred = 1");
+	}
+	if (params.view === "newsletters") {
+		where.push("f.type = 'newsletter'");
+	}
+	if (params.view === "high-score") {
+		where.push("a.ai_score >= 4");
+	}
+
+	return { joinFts, where, binds };
+}
+
 export const articlesRoutes = new Hono<{ Bindings: Env }>()
 	.get("/articles", async (c) => {
 		const view = c.req.query("view") || "all";
@@ -91,40 +136,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const limit = Math.min(100, Math.max(1, Number(c.req.query("limit")) || 40));
 		const offset = Math.max(0, Number(c.req.query("offset")) || 0);
 
-		const where: string[] = [];
-		const binds: unknown[] = [];
-		let joinFts = "";
-
-		if (q) {
-			const ftsQuery = sanitizeFtsQuery(q);
-			if (ftsQuery) {
-				joinFts = "JOIN articles_fts fts ON fts.rowid = a.rowid";
-				where.push("articles_fts MATCH ?");
-				binds.push(ftsQuery);
-			}
-		}
-
-		if (feedId) {
-			where.push("a.feed_id = ?");
-			binds.push(feedId);
-		}
-		if (folderId) {
-			where.push("f.folder_id = ?");
-			binds.push(folderId);
-		}
-
-		if (view === "unread" || unreadOnly) {
-			where.push("a.is_read = 0");
-		}
-		if (view === "starred") {
-			where.push("a.is_starred = 1");
-		}
-		if (view === "newsletters") {
-			where.push("f.type = 'newsletter'");
-		}
-		if (view === "high-score") {
-			where.push("a.ai_score >= 4");
-		}
+		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly });
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
 		const sql = `
@@ -137,14 +149,40 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			LIMIT ? OFFSET ?
 		`;
 
-		const { results } = await c.env.DB.prepare(sql)
-			.bind(...binds, limit, offset)
-			.all<ArticleRow>();
+		const [{ results }, latestRow] = await Promise.all([
+			c.env.DB.prepare(sql)
+				.bind(...binds, limit, offset)
+				.all<ArticleRow>(),
+			c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles").first<{ latest: number }>(),
+		]);
 
 		return c.json({
 			articles: results.map(mapArticleRow),
 			has_more: results.length === limit,
+			synced_at: latestRow?.latest ?? 0,
 		});
+	})
+	.get("/articles/updates", async (c) => {
+		const since = Math.max(0, Math.floor(Number(c.req.query("since")) || 0));
+		const view = c.req.query("view") || "all";
+		const feedId = c.req.query("feedId");
+		const folderId = c.req.query("folderId");
+		const q = c.req.query("q")?.trim() || "";
+		const unreadOnly = c.req.query("unreadOnly") === "true";
+
+		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly });
+		where.push("a.fetched_at > ?");
+		binds.push(since);
+
+		const sql = `
+			SELECT COUNT(*) AS count
+			FROM articles a
+			JOIN feeds f ON f.id = a.feed_id
+			${joinFts}
+			WHERE ${where.join(" AND ")}
+		`;
+		const row = await c.env.DB.prepare(sql).bind(...binds).first<{ count: number }>();
+		return c.json({ count: row?.count ?? 0 });
 	})
 	.get("/articles/:id", async (c) => {
 		const id = c.req.param("id");

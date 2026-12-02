@@ -5,9 +5,10 @@ import { ArticleList } from "./components/ArticleList";
 import { ArticleReader } from "./components/ArticleReader";
 import { DigestView } from "./components/DigestView";
 import { AddFeedModal, EditFeedModal, FolderPolicyModal, OpmlModal, SettingsModal } from "./components/Modals";
-import { Sidebar } from "./components/Sidebar";
+import { type RefreshAllProgress, Sidebar } from "./components/Sidebar";
 import { api } from "./lib/api";
 import {
+	buildRefreshFeedBatches,
 	computeRetainedArticleIndex,
 	resolveVisibleArticles,
 	type RetainedArticleState,
@@ -51,6 +52,9 @@ export function App() {
 	const [showSettings, setShowSettings] = useState(false);
 
 	const [toast, setToast] = useState<{ msg: string; tone: "info" | "error" } | null>(null);
+	const [refreshProgress, setRefreshProgress] = useState<RefreshAllProgress | null>(null);
+	const cancelRefreshAllRef = useRef(false);
+	const isRefreshingAllRef = useRef(false);
 	const [darkMode, setDarkMode] = useState(() => {
 		if (typeof window === "undefined") return false;
 		const saved = localStorage.getItem("cf-rss-theme");
@@ -193,8 +197,20 @@ export function App() {
 		}, 3500);
 	}, []);
 
-	const foldersQuery = useQuery({ queryKey: ["folders"], queryFn: api.getFolders });
-	const feedsQuery = useQuery({ queryKey: ["feeds"], queryFn: api.getFeeds });
+	const foldersQuery = useQuery({
+		queryKey: ["folders"],
+		queryFn: api.getFolders,
+		refetchOnWindowFocus: true,
+		refetchInterval: 60_000,
+		refetchIntervalInBackground: false,
+	});
+	const feedsQuery = useQuery({
+		queryKey: ["feeds"],
+		queryFn: api.getFeeds,
+		refetchOnWindowFocus: true,
+		refetchInterval: 60_000,
+		refetchIntervalInBackground: false,
+	});
 	const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
 
 	const isDigestMode = selection.kind === "view" && selection.view === "digest";
@@ -256,6 +272,42 @@ export function App() {
 		queryFn: api.getDigests,
 	});
 
+	const articlesSyncedAt = articlesQuery.data?.synced_at ?? null;
+	const latestGlobalFetchedAt = feedsQuery.data?.counts.latest_fetched_at ?? 0;
+	const hasPotentialNewArticles =
+		!isDigestMode &&
+		articlesSyncedAt !== null &&
+		latestGlobalFetchedAt > articlesSyncedAt;
+
+	const articleUpdatesQuery = useQuery({
+		queryKey: [
+			"article-updates",
+			selection,
+			searchQuery.trim(),
+			unreadOnly,
+			articlesSyncedAt,
+			latestGlobalFetchedAt,
+		],
+		enabled: hasPotentialNewArticles,
+		staleTime: 0,
+		queryFn: () =>
+			api.getArticleUpdates({
+				since: articlesSyncedAt!,
+				view: selection.kind === "view" ? selection.view : "all",
+				feedId: selection.kind === "feed" ? selection.feedId : null,
+				folderId: selection.kind === "folder" ? selection.folderId : null,
+				q: searchQuery.trim() || undefined,
+				unreadOnly,
+			}),
+	});
+
+	const newArticlesCount = hasPotentialNewArticles ? (articleUpdatesQuery.data?.count ?? 0) : 0;
+
+	const handleLoadNewArticles = useCallback(async () => {
+		await articlesQuery.refetch();
+		listScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+	}, [articlesQuery]);
+
 	const invalidateAll = useCallback(() => {
 		queryClient.invalidateQueries({ queryKey: ["folders"] });
 		queryClient.invalidateQueries({ queryKey: ["feeds"] });
@@ -265,15 +317,92 @@ export function App() {
 		}
 	}, [queryClient, selectedArticleId]);
 
-	const refreshAllMutation = useMutation({
-		mutationFn: () => api.refreshAllFeeds(true),
-		onSuccess: (data) => {
-			const inserted = data.results.reduce((sum, r) => sum + r.insertedCount, 0);
-			notify(`已刷新 ${data.results.length} 个订阅源，新增 ${inserted} 篇文章`);
+	const handleRefreshAll = useCallback(async () => {
+		if (isRefreshingAllRef.current) {
+			cancelRefreshAllRef.current = true;
+			setRefreshProgress((prev) => (prev ? { ...prev, cancelling: true } : prev));
+			return;
+		}
+
+		const feeds = feedsQuery.data?.feeds ?? [];
+		const batches = buildRefreshFeedBatches(feeds, 8);
+		const totalFeeds = batches.reduce((sum, b) => sum + b.length, 0);
+
+		isRefreshingAllRef.current = true;
+		cancelRefreshAllRef.current = false;
+
+		if (totalFeeds === 0) {
+			setRefreshProgress({ completed: 0, total: 1, inserted: 0 });
+			try {
+				const data = await api.refreshAllFeeds({ force: true, limit: 10 });
+				const inserted = data.results.reduce((sum, r) => sum + r.insertedCount, 0);
+				notify(`已刷新 ${data.results.length} 个订阅源，新增 ${inserted} 篇文章`);
+				invalidateAll();
+			} catch (err) {
+				notify(err instanceof Error ? err.message : "刷新失败", "error");
+			} finally {
+				isRefreshingAllRef.current = false;
+				setRefreshProgress(null);
+			}
+			return;
+		}
+
+		setRefreshProgress({ completed: 0, total: totalFeeds, inserted: 0 });
+		let completed = 0;
+		let insertedTotal = 0;
+		let errorCount = 0;
+		let cancelled = false;
+
+		try {
+			for (let idx = 0; idx < batches.length; idx++) {
+				if (cancelRefreshAllRef.current) {
+					cancelled = true;
+					break;
+				}
+				const batch = batches[idx];
+				try {
+					const data = await api.refreshAllFeeds({ feedIds: batch });
+					const batchInserted = data.results.reduce((sum, r) => sum + r.insertedCount, 0);
+					const batchErrors = data.results.filter((r) => r.status === "error").length;
+					completed += batch.length;
+					insertedTotal += batchInserted;
+					errorCount += batchErrors;
+					setRefreshProgress({
+						completed,
+						total: totalFeeds,
+						inserted: insertedTotal,
+						cancelling: cancelRefreshAllRef.current,
+					});
+
+					if (batchInserted > 0 || (idx + 1) % 2 === 0) {
+						queryClient.invalidateQueries({ queryKey: ["feeds"] });
+						queryClient.invalidateQueries({ queryKey: ["folders"] });
+					}
+				} catch {
+					completed += batch.length;
+					errorCount += batch.length;
+					setRefreshProgress({
+						completed,
+						total: totalFeeds,
+						inserted: insertedTotal,
+						cancelling: cancelRefreshAllRef.current,
+					});
+				}
+			}
+
 			invalidateAll();
-		},
-		onError: (err) => notify(err instanceof Error ? err.message : "刷新失败", "error"),
-	});
+			const errorSuffix = errorCount > 0 ? `（${errorCount} 个异常）` : "";
+			if (cancelled) {
+				notify(`已停止刷新：已完成 ${completed}/${totalFeeds} 个源，新增 ${insertedTotal} 篇文章${errorSuffix}`);
+			} else {
+				notify(`已刷新全部 ${completed} 个订阅源，新增 ${insertedTotal} 篇文章${errorSuffix}`);
+			}
+		} finally {
+			isRefreshingAllRef.current = false;
+			cancelRefreshAllRef.current = false;
+			setRefreshProgress(null);
+		}
+	}, [feedsQuery.data?.feeds, invalidateAll, notify, queryClient]);
 
 	const refreshSingleMutation = useMutation({
 		mutationFn: (feedId: string) => api.refreshFeed(feedId),
@@ -521,8 +650,9 @@ export function App() {
 			onOpenSettings={() => settingsQuery.data && openOverlay("settings")}
 			onEditFeed={(feed) => openOverlay("edit-feed", { feed })}
 			onEditFolder={(folder) => openOverlay("edit-folder", { folder })}
-			onRefreshAll={() => refreshAllMutation.mutate()}
-			isRefreshingAll={refreshAllMutation.isPending}
+			onRefreshAll={handleRefreshAll}
+			isRefreshingAll={refreshProgress !== null}
+			refreshProgress={refreshProgress}
 			darkMode={darkMode}
 			onToggleDarkMode={() => setDarkMode((v) => !v)}
 		/>
@@ -586,6 +716,9 @@ export function App() {
 									: undefined
 							}
 							isResyncing={resyncFeedMutation.isPending}
+							newArticlesCount={newArticlesCount}
+							isLoadingNewArticles={articlesQuery.isFetching}
+							onLoadNewArticles={handleLoadNewArticles}
 							onOpenMobileMenu={() => openOverlay("drawer")}
 						/>
 					</div>

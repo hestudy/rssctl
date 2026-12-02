@@ -244,6 +244,73 @@ export interface RefreshFeedOptions {
 	overwriteExisting?: boolean;
 	/** Skip automatic fulltext extraction in the downstream workflow for articles touched by this refresh */
 	skipFulltext?: boolean;
+	/** True when triggered manually by the user rather than scheduled Cron polling */
+	isManual?: boolean;
+}
+
+export const MIN_FETCH_INTERVAL_MIN = 5;
+export const MAX_FETCH_INTERVAL_MIN = 1440;
+
+export function clampFetchIntervalMin(minutes: number | null | undefined, fallback = 30): number {
+	const raw = typeof minutes === "number" && Number.isFinite(minutes) ? minutes : fallback;
+	return Math.min(MAX_FETCH_INTERVAL_MIN, Math.max(MIN_FETCH_INTERVAL_MIN, Math.round(raw)));
+}
+
+/**
+ * Computes the next polling interval (in minutes) using true stateful adaptive backoff.
+ * Derives the previous scheduled interval from `next_fetch_at - last_fetched_at` so no
+ * extra D1 column is required:
+ * - New/updated articles immediately reset to the feed's base `fetch_interval_min`.
+ * - Quiet feeds (304 or 200 with 0 new items) gradually back off by 1.5x up to an adaptive ceiling:
+ *   - Fast feeds (<= 15m base): up to 60m (or 6x base)
+ *   - Standard/slow feeds (> 15m base): up to 360m / 6h (or 6x base, capped at 24h)
+ * - Early manual refreshes (before `next_fetch_at`) do not prematurely penalize backoff.
+ */
+export function computeNextFetchIntervalMin(params: {
+	baseIntervalMin: number | null | undefined;
+	lastFetchedAt: number | null | undefined;
+	nextFetchAt: number | null | undefined;
+	errorCount: number | null | undefined;
+	nowSec: number;
+	hasChanges: boolean;
+	isManual?: boolean;
+}): number {
+	const base = clampFetchIntervalMin(params.baseIntervalMin, 30);
+	if (params.hasChanges) {
+		return base;
+	}
+
+	const adaptiveCap = Math.min(
+		MAX_FETCH_INTERVAL_MIN,
+		base <= 15 ? Math.max(base * 6, 60) : Math.max(base * 6, 360),
+	);
+
+	// Recovering from errors resets baseline instead of inheriting error backoff
+	const hasValidPreviousInterval =
+		(params.errorCount ?? 0) === 0 &&
+		params.lastFetchedAt != null &&
+		params.nextFetchAt != null &&
+		params.nextFetchAt > params.lastFetchedAt;
+
+	const prevInterval = hasValidPreviousInterval
+		? Math.min(
+				adaptiveCap,
+				Math.max(base, Math.round((params.nextFetchAt! - params.lastFetchedAt!) / 60)),
+			)
+		: base;
+
+	// If manually triggered before the feed was even due, preserve current interval instead of stretching further
+	if (params.isManual && params.nextFetchAt != null && params.nowSec < params.nextFetchAt) {
+		return prevInterval;
+	}
+
+	return Math.min(adaptiveCap, Math.max(base, Math.ceil(prevInterval * 1.5)));
+}
+
+export function computeErrorBackoffMin(nextErrors: number, baseIntervalMin: number | null | undefined): number {
+	const base = Math.max(clampFetchIntervalMin(baseIntervalMin, 30), 15);
+	const exponent = Math.max(0, nextErrors - 1);
+	return Math.min(Math.round(base * Math.pow(2, exponent)), MAX_FETCH_INTERVAL_MIN);
 }
 
 export async function refreshFeed(
@@ -255,6 +322,7 @@ export async function refreshFeed(
 	const force = Boolean(options.force || options.overwriteExisting);
 	const overwriteExisting = Boolean(options.overwriteExisting);
 	const skipFulltext = Boolean(options.skipFulltext);
+	const isManual = Boolean(options.isManual);
 
 	if (feed.type !== "rss") {
 		return { feedId: feed.id, status: "not_modified", insertedCount: 0, updatedCount: 0 };
@@ -281,8 +349,16 @@ export async function refreshFeed(
 		});
 
 		if (res.status === 304) {
-			const nextInterval = Math.min(Math.max(feed.fetch_interval_min, 30) * 1.25, 180);
-			const nextFetchAt = now + Math.round(nextInterval * 60);
+			const nextInterval = computeNextFetchIntervalMin({
+				baseIntervalMin: feed.fetch_interval_min,
+				lastFetchedAt: feed.last_fetched_at,
+				nextFetchAt: feed.next_fetch_at,
+				errorCount: feed.error_count,
+				nowSec: now,
+				hasChanges: false,
+				isManual,
+			});
+			const nextFetchAt = now + nextInterval * 60;
 			await env.DB.prepare(
 				"UPDATE feeds SET last_fetched_at = ?, next_fetch_at = ?, error_count = 0, last_error = NULL, updated_at = ? WHERE id = ?",
 			)
@@ -405,10 +481,16 @@ export async function refreshFeed(
 			workflowArticles.push({ id: articleId, isResync: false });
 		}
 
-		// Adaptive polling interval: active feeds check every ~30m, quiet feeds stretch gradually up to 3h
-		const baseInterval = Math.max(feed.fetch_interval_min || 30, 15);
-		const nextIntervalMin =
-			insertedCount > 0 || updatedCount > 0 ? baseInterval : Math.min(Math.round(baseInterval * 1.5), 180);
+		// Adaptive polling interval: active feeds stay at base frequency; quiet feeds stretch up to 1h (fast) / 6h (standard)
+		const nextIntervalMin = computeNextFetchIntervalMin({
+			baseIntervalMin: feed.fetch_interval_min,
+			lastFetchedAt: feed.last_fetched_at,
+			nextFetchAt: feed.next_fetch_at,
+			errorCount: feed.error_count,
+			nowSec: now,
+			hasChanges: insertedCount > 0 || updatedCount > 0,
+			isManual,
+		});
 		const nextFetchAt = now + nextIntervalMin * 60;
 
 		await env.DB.prepare(
@@ -484,8 +566,8 @@ export async function refreshFeed(
 	} catch (err) {
 		const errorMsg = err instanceof Error ? err.message : String(err);
 		const nextErrors = (feed.error_count || 0) + 1;
-		// Exponential backoff: 30m, 1h, 2h, 4h, 8h, capped at 24h
-		const backoffMinutes = Math.min(30 * Math.pow(2, nextErrors - 1), 24 * 60);
+		// Exponential backoff starting from max(baseInterval, 15m), capped at 24h
+		const backoffMinutes = computeErrorBackoffMin(nextErrors, feed.fetch_interval_min);
 		const nextFetchAt = now + backoffMinutes * 60;
 
 		await env.DB.prepare(

@@ -1,7 +1,27 @@
 import { BookOpen, Check, Copy, Download, Loader2, Mail, RotateCcw, Send, Trash2, Upload, X, Zap } from "lucide-react";
 import { useState } from "react";
 import type { AppSettings, DailyAiUsage, Feed, Folder, FulltextMode } from "../../shared/types";
-import { api, type Capabilities } from "../lib/api";
+import { api, type Capabilities, formatRelativeTime } from "../lib/api";
+
+const FETCH_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
+	{ value: 5, label: "每 5 分钟（极速快讯）" },
+	{ value: 10, label: "每 10 分钟（高频快讯 / 论坛）" },
+	{ value: 15, label: "每 15 分钟（较活跃资讯）" },
+	{ value: 30, label: "每 30 分钟（默认）" },
+	{ value: 60, label: "每 60 分钟（日常博客）" },
+	{ value: 180, label: "每 3 小时（低频专栏）" },
+];
+
+function formatNextFetchEta(nextFetchAt: number | null | undefined): string {
+	if (!nextFetchAt) return "等待下次 Cron";
+	const diffSec = nextFetchAt - Math.floor(Date.now() / 1000);
+	if (diffSec <= 60) return "即将抓取（下次 Cron）";
+	const diffMin = Math.round(diffSec / 60);
+	if (diffMin < 60) return `约 ${diffMin} 分钟后`;
+	const hours = Math.floor(diffMin / 60);
+	const remMin = diffMin % 60;
+	return remMin > 0 ? `约 ${hours} 小时 ${remMin} 分钟后` : `约 ${hours} 小时后`;
+}
 
 const labelClass = "mb-1.5 block text-xs font-medium text-stone-600 dark:text-stone-300";
 const inputClass =
@@ -55,6 +75,7 @@ export function AddFeedModal({
 	const [title, setTitle] = useState("");
 	const [folderId, setFolderId] = useState<string>("");
 	const [fulltextMode, setFulltextMode] = useState<FulltextMode>("auto");
+	const [fetchIntervalMin, setFetchIntervalMin] = useState<number>(30);
 	const [aiEnabled, setAiEnabled] = useState(true);
 	const [autoTranslate, setAutoTranslate] = useState(false);
 	const [submitting, setSubmitting] = useState(false);
@@ -69,6 +90,7 @@ export function AddFeedModal({
 				title: title.trim() || undefined,
 				folder_id: folderId || null,
 				fulltext_mode: fulltextMode,
+				fetch_interval_min: fetchIntervalMin,
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
 			});
@@ -127,18 +149,34 @@ export function AddFeedModal({
 					</div>
 				</div>
 
-				<div>
-					<label className={labelClass}>全文抓取策略</label>
-					<select
-						value={fulltextMode}
-						onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
-						className={inputClass}
-					>
-						<option value="auto">智能判断（摘要过短时自动抓取全文）</option>
-						<option value="always">总是抓取原文全文</option>
-						<option value="browser">优先使用 Browser Run 渲染抓取</option>
-						<option value="off">关闭（仅保留 RSS 原生内容）</option>
-					</select>
+				<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+					<div>
+						<label className={labelClass}>全文抓取策略</label>
+						<select
+							value={fulltextMode}
+							onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
+							className={inputClass}
+						>
+							<option value="auto">智能判断（摘要过短时抓全文）</option>
+							<option value="always">总是抓取原文全文</option>
+							<option value="browser">优先 Browser Run 渲染</option>
+							<option value="off">关闭（仅保留 RSS 原生内容）</option>
+						</select>
+					</div>
+					<div>
+						<label className={labelClass}>基准抓取频率</label>
+						<select
+							value={fetchIntervalMin}
+							onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
+							className={inputClass}
+						>
+							{FETCH_INTERVAL_OPTIONS.map((opt) => (
+								<option key={opt.value} value={opt.value}>
+									{opt.label}
+								</option>
+							))}
+						</select>
+					</div>
 				</div>
 
 				<div className={checkboxBoxClass}>
@@ -192,6 +230,7 @@ export function EditFeedModal({
 	const [title, setTitle] = useState(feed.title);
 	const [folderId, setFolderId] = useState(feed.folder_id || "");
 	const [fulltextMode, setFulltextMode] = useState<FulltextMode>(feed.fulltext_mode);
+	const [fetchIntervalMin, setFetchIntervalMin] = useState<number>(feed.fetch_interval_min || 30);
 	const [aiEnabled, setAiEnabled] = useState(feed.ai_summary_enabled === 1);
 	const [autoTranslate, setAutoTranslate] = useState(feed.auto_translate === 1);
 	const [isPaused, setIsPaused] = useState(feed.is_paused === 1);
@@ -206,6 +245,7 @@ export function EditFeedModal({
 				title,
 				folder_id: folderId || null,
 				fulltext_mode: fulltextMode,
+				...(feed.type === "rss" ? { fetch_interval_min: fetchIntervalMin } : {}),
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
 				is_paused: isPaused,
@@ -230,6 +270,7 @@ export function EditFeedModal({
 				title,
 				folder_id: folderId || null,
 				fulltext_mode: fulltextMode,
+				fetch_interval_min: fetchIntervalMin,
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
 				is_paused: isPaused,
@@ -294,19 +335,44 @@ export function EditFeedModal({
 				</div>
 
 				{feed.type === "rss" && (
-					<div>
-						<label className={labelClass}>全文抓取策略</label>
-						<select
-							value={fulltextMode}
-							onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
-							className={inputClass}
-						>
-							<option value="auto">智能判断</option>
-							<option value="always">总是抓取原文全文</option>
-							<option value="browser">优先 Browser Run 渲染</option>
-							<option value="off">关闭</option>
-						</select>
-					</div>
+					<>
+						<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+							<div>
+								<label className={labelClass}>全文抓取策略</label>
+								<select
+									value={fulltextMode}
+									onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
+									className={inputClass}
+								>
+									<option value="auto">智能判断</option>
+									<option value="always">总是抓取原文全文</option>
+									<option value="browser">优先 Browser Run 渲染</option>
+									<option value="off">关闭</option>
+								</select>
+							</div>
+							<div>
+								<label className={labelClass}>基准抓取频率</label>
+								<select
+									value={fetchIntervalMin}
+									onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
+									className={inputClass}
+								>
+									{!FETCH_INTERVAL_OPTIONS.some((opt) => opt.value === fetchIntervalMin) && (
+										<option value={fetchIntervalMin}>每 {fetchIntervalMin} 分钟</option>
+									)}
+									{FETCH_INTERVAL_OPTIONS.map((opt) => (
+										<option key={opt.value} value={opt.value}>
+											{opt.label}
+										</option>
+									))}
+								</select>
+							</div>
+						</div>
+						<p className="-mt-1.5 text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
+							上次抓取：{feed.last_fetched_at ? formatRelativeTime(feed.last_fetched_at) : "尚未抓取"} · 下次计划：
+							{isPaused ? "已暂停" : formatNextFetchEta(feed.next_fetch_at)}（连续无更新将自动退避以节省额度）
+						</p>
+					</>
 				)}
 
 				<div className={checkboxBoxClass}>
@@ -399,17 +465,28 @@ export function FolderPolicyModal({
 	const aiCount = feeds.filter((f) => f.ai_summary_enabled === 1).length;
 	const fulltextCount = feeds.filter((f) => f.fulltext_mode !== "off").length;
 	const isAllFastNews = feeds.length > 0 && aiCount === 0 && fulltextCount === 0;
+	const defaultInterval =
+		feeds.length > 0 && feeds.every((f) => f.fetch_interval_min === feeds[0].fetch_interval_min)
+			? feeds[0].fetch_interval_min
+			: isAllFastNews
+				? 10
+				: 30;
 
 	const [fulltextMode, setFulltextMode] = useState<FulltextMode>(isAllFastNews ? "off" : "auto");
+	const [fetchIntervalMin, setFetchIntervalMin] = useState<number>(defaultInterval);
 	const [aiEnabled, setAiEnabled] = useState(!isAllFastNews);
 	const [autoTranslate, setAutoTranslate] = useState(false);
 	const [saving, setSaving] = useState(false);
 
-	const applyPolicy = async (payload: {
-		fulltext_mode: FulltextMode;
-		ai_summary_enabled: boolean;
-		auto_translate: boolean;
-	}, label: string) => {
+	const applyPolicy = async (
+		payload: {
+			fulltext_mode: FulltextMode;
+			ai_summary_enabled: boolean;
+			auto_translate: boolean;
+			fetch_interval_min: number;
+		},
+		label: string,
+	) => {
 		setSaving(true);
 		try {
 			const res = await api.updateFolderPolicy(folder.id, payload);
@@ -430,6 +507,7 @@ export function FolderPolicyModal({
 				fulltext_mode: fulltextMode,
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
+				fetch_interval_min: fetchIntervalMin,
 			},
 			"自定义策略",
 		);
@@ -450,18 +528,18 @@ export function FolderPolicyModal({
 						disabled={saving || feeds.length === 0}
 						onClick={() =>
 							applyPolicy(
-								{ fulltext_mode: "off", ai_summary_enabled: false, auto_translate: false },
-								"快讯模式（省额度）",
+								{ fulltext_mode: "off", ai_summary_enabled: false, auto_translate: false, fetch_interval_min: 10 },
+								"快讯模式（10 分钟高频 + 省额度）",
 							)
 						}
 						className="flex flex-col items-start gap-1 rounded-xl border border-amber-200/90 bg-amber-50/60 p-3.5 text-left transition hover:border-amber-400 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-950/20 dark:hover:border-amber-400/60"
 					>
 						<span className="flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
 							<Zap className="h-3.5 w-3.5" />
-							<span>一键快讯模式（省额度）</span>
+							<span>一键快讯模式（高频 + 省额度）</span>
 						</span>
 						<span className="text-[11px] leading-relaxed text-amber-900/75 dark:text-amber-200/75">
-							关闭自动全文与单篇摘要，入库跳过 Workflow（0 steps / 0 浏览器渲染），外文标题自动批量翻译。
+							每 10 分钟高频拉取，关闭自动全文与单篇摘要（跳过 Workflow），外文标题自动批量翻译。
 						</span>
 					</button>
 
@@ -470,7 +548,7 @@ export function FolderPolicyModal({
 						disabled={saving || feeds.length === 0}
 						onClick={() =>
 							applyPolicy(
-								{ fulltext_mode: "auto", ai_summary_enabled: true, auto_translate: false },
+								{ fulltext_mode: "auto", ai_summary_enabled: true, auto_translate: false, fetch_interval_min: 30 },
 								"深度阅读模式",
 							)
 						}
@@ -481,25 +559,44 @@ export function FolderPolicyModal({
 							<span>一键深度阅读模式</span>
 						</span>
 						<span className="text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
-							开启智能全文抓取与自动 AI 摘要，并受全局最小字数阈值与每日上限保护。
+							每 30 分钟基准频率（空闲自动退避至 6 小时），开启智能全文抓取与自动 AI 摘要。
 						</span>
 					</button>
 				</div>
 
 				{/* Custom Fine-tuning */}
 				<form onSubmit={handleSubmit} className="space-y-4 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<div>
-						<label className={labelClass}>自定义全文抓取策略（应用于本组全部源）</label>
-						<select
-							value={fulltextMode}
-							onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
-							className={inputClass}
-						>
-							<option value="auto">智能判断（摘要过短时自动抓取全文）</option>
-							<option value="always">总是抓取原文全文</option>
-							<option value="browser">优先 Browser Run 渲染</option>
-							<option value="off">关闭（仅保留 RSS 原生内容）</option>
-						</select>
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+						<div>
+							<label className={labelClass}>全文抓取策略（全组应用）</label>
+							<select
+								value={fulltextMode}
+								onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
+								className={inputClass}
+							>
+								<option value="auto">智能判断（摘要过短时抓全文）</option>
+								<option value="always">总是抓取原文全文</option>
+								<option value="browser">优先 Browser Run 渲染</option>
+								<option value="off">关闭（仅保留 RSS 原生内容）</option>
+							</select>
+						</div>
+						<div>
+							<label className={labelClass}>基准抓取频率（全组应用）</label>
+							<select
+								value={fetchIntervalMin}
+								onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
+								className={inputClass}
+							>
+								{!FETCH_INTERVAL_OPTIONS.some((opt) => opt.value === fetchIntervalMin) && (
+									<option value={fetchIntervalMin}>每 {fetchIntervalMin} 分钟</option>
+								)}
+								{FETCH_INTERVAL_OPTIONS.map((opt) => (
+									<option key={opt.value} value={opt.value}>
+										{opt.label}
+									</option>
+								))}
+							</select>
+						</div>
 					</div>
 
 					<div className={checkboxBoxClass}>

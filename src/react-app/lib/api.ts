@@ -17,6 +17,7 @@ export interface FeedCounts {
 	starred: number;
 	high_score_unread: number;
 	newsletter_unread: number;
+	latest_fetched_at?: number;
 }
 
 export interface Capabilities {
@@ -55,6 +56,7 @@ export const api = {
 			fulltext_mode: FulltextMode;
 			ai_summary_enabled: boolean;
 			auto_translate: boolean;
+			fetch_interval_min: number;
 		}>,
 	) =>
 		requestJson<{ ok: boolean; updatedFeeds: number }>(`/api/folders/${id}/policy`, {
@@ -70,6 +72,7 @@ export const api = {
 		fulltext_mode?: FulltextMode;
 		ai_summary_enabled?: boolean;
 		auto_translate?: boolean;
+		fetch_interval_min?: number;
 	}) =>
 		requestJson<{ feed: Feed; refresh: { status: string; insertedCount: number; error?: string } }>("/api/feeds", {
 			method: "POST",
@@ -103,14 +106,16 @@ export const api = {
 				body: JSON.stringify(options || {}),
 			},
 		),
-	refreshAllFeeds: (force = false) =>
-		requestJson<{ results: Array<{ feedId: string; status: string; insertedCount: number; error?: string }> }>(
+	refreshAllFeeds: (options: boolean | { force?: boolean; feedIds?: string[]; limit?: number } = false) => {
+		const payload = typeof options === "boolean" ? { force: options } : options;
+		return requestJson<{ results: Array<{ feedId: string; status: string; insertedCount: number; error?: string }> }>(
 			"/api/feeds/refresh-all",
 			{
 				method: "POST",
-				body: JSON.stringify({ force }),
+				body: JSON.stringify(payload),
 			},
-		),
+		);
+	},
 
 	importOpml: (xml: string) =>
 		requestJson<{ imported: number; skipped: number; total: number }>("/api/opml/import", {
@@ -135,7 +140,27 @@ export const api = {
 		if (params.unreadOnly) sp.set("unreadOnly", "true");
 		if (params.limit) sp.set("limit", String(params.limit));
 		if (params.offset) sp.set("offset", String(params.offset));
-		return requestJson<{ articles: ArticleSummary[]; has_more: boolean }>(`/api/articles?${sp.toString()}`);
+		return requestJson<{ articles: ArticleSummary[]; has_more: boolean; synced_at: number }>(
+			`/api/articles?${sp.toString()}`,
+		);
+	},
+
+	getArticleUpdates: (params: {
+		since: number;
+		view?: string;
+		feedId?: string | null;
+		folderId?: string | null;
+		q?: string;
+		unreadOnly?: boolean;
+	}) => {
+		const sp = new URLSearchParams();
+		sp.set("since", String(params.since));
+		if (params.view) sp.set("view", params.view);
+		if (params.feedId) sp.set("feedId", params.feedId);
+		if (params.folderId) sp.set("folderId", params.folderId);
+		if (params.q) sp.set("q", params.q);
+		if (params.unreadOnly) sp.set("unreadOnly", "true");
+		return requestJson<{ count: number }>(`/api/articles/updates?${sp.toString()}`);
 	},
 
 	getArticle: (id: string) => requestJson<{ article: ArticleDetail }>(`/api/articles/${id}`),
