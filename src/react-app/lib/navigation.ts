@@ -10,12 +10,22 @@ export interface ParsedRoute {
 	articleId: string | null;
 }
 
-export type OverlayKind = "drawer" | "add-feed" | "edit-feed" | "edit-folder" | "opml" | "settings";
+export type OverlayKind =
+	| "drawer"
+	| "add-feed"
+	| "edit-feed"
+	| "edit-folder"
+	| "create-folder"
+	| "opml"
+	| "settings"
+	| "shortcuts";
 
 export interface AppHistoryState {
 	__cfRss: true;
 	layer: "list" | "article" | "overlay";
 	overlay?: OverlayKind;
+	/** Optional entity ID for overlays like edit-feed / edit-folder so browser forward can recover or gracefully fall back */
+	targetId?: string;
 	/** Marks entries pushed within the current app session so UI Back can safely call history.back() */
 	inApp?: true;
 }

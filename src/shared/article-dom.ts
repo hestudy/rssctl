@@ -647,9 +647,22 @@ export function normalizeArticleDocument(doc: DomDocumentLike, options: Normaliz
 		const isInlinePattern = INLINE_IMAGE_URL_PATTERNS.some((re) => re.test(finalSrc));
 		const isEmojiAlt = alt.length > 0 && alt.length <= 4 && /^[\p{Emoji}\p{Extended_Pictographic}]+$/u.test(alt);
 
-		if (isTinyDimension || isInlinePattern || isEmojiAlt) {
+		const isInline = isTinyDimension || isInlinePattern || isEmojiAlt;
+		if (isInline) {
 			img.setAttribute("data-inline", "true");
 		}
+
+		// Preserve valid numeric width/height pairs on block images so browsers compute aspect-ratio (reduces CLS)
+		if (!isInline && w !== null && h !== null && w > 2 && h > 2 && w <= 8192 && h <= 8192) {
+			img.setAttribute("width", String(Math.round(w)));
+			img.setAttribute("height", String(Math.round(h)));
+		} else {
+			img.removeAttribute("width");
+			img.removeAttribute("height");
+		}
+
+		img.setAttribute("loading", "lazy");
+		img.setAttribute("decoding", "async");
 	}
 
 	// 6. Filter decorative/oversized UI <svg> icons; keep diagram SVGs constrained
@@ -735,6 +748,15 @@ export function normalizeArticleDocument(doc: DomDocumentLike, options: Normaliz
 				continue;
 			}
 			if ((lower === "width" || lower === "height") && tag !== "svg" && tag !== "video") {
+				// Keep validated numeric width/height pairs on non-inline images (set in step 5) to prevent CLS
+				if (
+					tag === "img" &&
+					el.getAttribute("data-inline") !== "true" &&
+					/^\d+$/.test((el.getAttribute("width") || "").trim()) &&
+					/^\d+$/.test((el.getAttribute("height") || "").trim())
+				) {
+					continue;
+				}
 				el.removeAttribute(attr.name);
 				continue;
 			}
@@ -810,6 +832,15 @@ export function normalizeArticleDocument(doc: DomDocumentLike, options: Normaliz
 		if (el.parentNode && isEmptySemanticContainer(el)) {
 			el.remove();
 		}
+	}
+
+	// 14. Assign deterministic, safe section IDs to non-empty h2/h3 headings for long-article TOC navigation
+	let headingIndex = 0;
+	for (const heading of toArray(body.querySelectorAll("h2, h3"))) {
+		const text = (heading.textContent || "").replace(/\s+/g, " ").trim();
+		if (!text) continue;
+		heading.setAttribute("id", `cf-h-${headingIndex}`);
+		headingIndex++;
 	}
 }
 

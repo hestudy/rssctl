@@ -7,19 +7,28 @@ import {
 export type ReaderFontFamily = "sans" | "serif";
 export type ReaderFontSize = "sm" | "md" | "lg";
 export type ReaderWidth = "normal" | "wide";
+export type ReaderPaperTheme = "auto" | "light" | "sepia" | "dark" | "oled";
+export type ReaderLineHeight = "compact" | "normal" | "relaxed";
 
 export interface ReaderPreferences {
 	fontFamily: ReaderFontFamily;
 	fontSize: ReaderFontSize;
 	width: ReaderWidth;
+	paperTheme: ReaderPaperTheme;
+	lineHeight: ReaderLineHeight;
 }
 
 const PREFS_STORAGE_KEY = "cf-rss-reader-prefs";
+
+const VALID_PAPER_THEMES = new Set<ReaderPaperTheme>(["auto", "light", "sepia", "dark", "oled"]);
+const VALID_LINE_HEIGHTS = new Set<ReaderLineHeight>(["compact", "normal", "relaxed"]);
 
 export const DEFAULT_READER_PREFS: ReaderPreferences = {
 	fontFamily: "sans",
 	fontSize: "md",
 	width: "normal",
+	paperTheme: "auto",
+	lineHeight: "normal",
 };
 
 export function loadReaderPreferences(): ReaderPreferences {
@@ -28,10 +37,16 @@ export function loadReaderPreferences(): ReaderPreferences {
 		const raw = localStorage.getItem(PREFS_STORAGE_KEY);
 		if (!raw) return DEFAULT_READER_PREFS;
 		const parsed = JSON.parse(raw) as Partial<ReaderPreferences>;
+		const paperTheme =
+			parsed.paperTheme && VALID_PAPER_THEMES.has(parsed.paperTheme) ? parsed.paperTheme : "auto";
+		const lineHeight =
+			parsed.lineHeight && VALID_LINE_HEIGHTS.has(parsed.lineHeight) ? parsed.lineHeight : "normal";
 		return {
 			fontFamily: parsed.fontFamily === "serif" ? "serif" : "sans",
 			fontSize: parsed.fontSize === "sm" || parsed.fontSize === "lg" ? parsed.fontSize : "md",
 			width: parsed.width === "wide" ? "wide" : "normal",
+			paperTheme,
+			lineHeight,
 		};
 	} catch {
 		return DEFAULT_READER_PREFS;
@@ -131,6 +146,7 @@ function buildSafeInlineFragment(targetDoc: Document, html: string): DocumentFra
 export function syncInPlaceTranslations(
 	container: HTMLElement,
 	blocks: Record<string, string>,
+	options?: { animateNew?: boolean },
 ): void {
 	const doc = container.ownerDocument;
 	const nodes = container.querySelectorAll<HTMLElement>("[data-t-id]");
@@ -165,7 +181,7 @@ export function syncInPlaceTranslations(
 		let trNode = existingTr;
 		if (!trNode) {
 			trNode = doc.createElement("span");
-			trNode.className = "cf-rss-tr";
+			trNode.className = options?.animateNew ? "cf-rss-tr anim-tr-reveal" : "cf-rss-tr";
 			el.appendChild(trNode);
 		}
 

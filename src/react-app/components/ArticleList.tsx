@@ -1,7 +1,44 @@
-import { ArrowUp, CheckCheck, Filter, Languages, Mail, Menu, RefreshCw, RotateCcw, Search, Sparkles, Star } from "lucide-react";
-import type { RefObject } from "react";
+import {
+	AlertCircle,
+	ArrowUp,
+	CheckCheck,
+	CheckCircle2,
+	Circle,
+	ExternalLink,
+	Filter,
+	Languages,
+	LayoutList,
+	Loader2,
+	Mail,
+	Menu,
+	PanelLeftOpen,
+	Plus,
+	RefreshCw,
+	RotateCcw,
+	Rows3,
+	Search,
+	Sparkles,
+	Star,
+	X,
+} from "lucide-react";
+import type { CSSProperties, RefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ArticleSummary } from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
+import { prefersReducedMotion } from "../lib/motion";
+
+type ListDensity = "comfortable" | "compact";
+
+const LIST_DENSITY_KEY = "cf-rss-list-density";
+
+function loadListDensity(): ListDensity {
+	if (typeof window === "undefined") return "comfortable";
+	try {
+		return localStorage.getItem(LIST_DENSITY_KEY) === "compact" ? "compact" : "comfortable";
+	} catch {
+		return "comfortable";
+	}
+}
 
 interface ArticleListProps {
 	title: string;
@@ -9,10 +46,17 @@ interface ArticleListProps {
 	selectedId: string | null;
 	onSelect: (article: ArticleSummary) => void;
 	isLoading: boolean;
+	isFetching?: boolean;
+	error?: string | null;
+	onRetry?: () => void;
 	searchQuery: string;
 	onSearchChange: (q: string) => void;
+	onClearSearch?: () => void;
+	onSearchCompositionStart?: () => void;
+	onSearchCompositionEnd?: (value: string) => void;
 	searchInputRef: RefObject<HTMLInputElement | null>;
 	scrollContainerRef?: RefObject<HTMLDivElement | null>;
+	isUnreadView?: boolean;
 	unreadOnly: boolean;
 	onToggleUnreadOnly: () => void;
 	onMarkAllRead: () => void;
@@ -23,7 +67,17 @@ interface ArticleListProps {
 	newArticlesCount?: number;
 	isLoadingNewArticles?: boolean;
 	onLoadNewArticles?: () => void;
+	hasMore?: boolean;
+	isLoadingMore?: boolean;
+	onLoadMore?: () => void;
+	onQuickToggleRead?: (article: ArticleSummary) => void;
+	onQuickToggleStar?: (article: ArticleSummary) => void;
+	onOpenAddFeed?: () => void;
 	onOpenMobileMenu: () => void;
+	sidebarCollapsed?: boolean;
+	onToggleSidebar?: () => void;
+	width?: number;
+	instantSwitch?: boolean;
 }
 
 export function ArticleList({
@@ -32,10 +86,17 @@ export function ArticleList({
 	selectedId,
 	onSelect,
 	isLoading,
+	isFetching = false,
+	error = null,
+	onRetry,
 	searchQuery,
 	onSearchChange,
+	onClearSearch,
+	onSearchCompositionStart,
+	onSearchCompositionEnd,
 	searchInputRef,
 	scrollContainerRef,
+	isUnreadView = false,
 	unreadOnly,
 	onToggleUnreadOnly,
 	onMarkAllRead,
@@ -46,44 +107,151 @@ export function ArticleList({
 	newArticlesCount = 0,
 	isLoadingNewArticles = false,
 	onLoadNewArticles,
+	hasMore = false,
+	isLoadingMore = false,
+	onLoadMore,
+	onQuickToggleRead,
+	onQuickToggleStar,
+	onOpenAddFeed,
 	onOpenMobileMenu,
+	sidebarCollapsed = false,
+	onToggleSidebar,
+	width,
+	instantSwitch = false,
 }: ArticleListProps) {
+	const [density, setDensity] = useState<ListDensity>(loadListDensity);
+	const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+	const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+	const internalScrollRef = useRef<HTMLDivElement | null>(null);
+	const activeScrollRef = scrollContainerRef ?? internalScrollRef;
+
+	useEffect(() => {
+		try {
+			localStorage.setItem(LIST_DENSITY_KEY, density);
+		} catch {
+			// Ignore storage quota errors
+		}
+	}, [density]);
+
+	const registerCardRef = useCallback((id: string, el: HTMLDivElement | null) => {
+		if (el) {
+			cardRefs.current.set(id, el);
+		} else {
+			cardRefs.current.delete(id);
+		}
+	}, []);
+
+	// Keep the currently selected article visible when navigating with j/k
+	useEffect(() => {
+		if (!selectedId) return;
+		const cardEl = cardRefs.current.get(selectedId);
+		if (!cardEl) return;
+		cardEl.scrollIntoView({
+			block: "nearest",
+			behavior: instantSwitch || prefersReducedMotion() ? "auto" : "smooth",
+		});
+	}, [selectedId, instantSwitch]);
+
+	// Infinite scroll observer for loading subsequent pages seamlessly
+	useEffect(() => {
+		if (!hasMore || !onLoadMore || isLoadingMore || isLoading) return;
+		const sentinel = loadMoreSentinelRef.current;
+		if (!sentinel || typeof IntersectionObserver === "undefined") return;
+
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					onLoadMore();
+				}
+			},
+			{
+				root: activeScrollRef.current,
+				rootMargin: "240px 0px",
+			},
+		);
+		observer.observe(sentinel);
+		return () => observer.disconnect();
+	}, [hasMore, onLoadMore, isLoadingMore, isLoading, activeScrollRef, articles.length]);
+
+	const hasActiveSearch = searchQuery.trim().length > 0;
+	const showUnreadFilterBadge = unreadOnly && !isUnreadView;
+	const canMarkAllRead = articles.length > 0 && !isLoading;
+	const sectionStyle = width
+		? ({ "--list-width": `${width}px` } as CSSProperties)
+		: undefined;
+
 	return (
-		<section className="flex h-full w-full flex-col border-r border-stone-200/80 bg-stone-50/90 md:w-80 lg:w-[360px] xl:w-[392px] dark:border-stone-800/80 dark:bg-stone-900/30">
+		<section
+			style={sectionStyle}
+			className={`flex h-full w-full flex-col border-r border-stone-200/80 bg-stone-50/90 dark:border-stone-800/80 dark:bg-stone-900/30 ${
+				width ? "md:w-[var(--list-width)]" : "md:w-80 lg:w-[360px] xl:w-[392px]"
+			}`}
+		>
 			{/* Top Header Bar (fixed 56px datum height) */}
-			<div className="safe-top shrink-0 border-b border-stone-200/80 bg-white/75 backdrop-blur-sm dark:border-stone-800/80 dark:bg-stone-950/60">
+			<div className="safe-top shrink-0 border-b border-stone-200/80 bg-white/85 backdrop-blur-md dark:border-stone-800/80 dark:bg-stone-950/85">
 				<div className="flex h-14 items-center justify-between gap-2 px-4">
 					<div className="flex min-w-0 items-center gap-2">
 						<button
 							type="button"
 							onClick={onOpenMobileMenu}
 							aria-label="打开导航菜单"
-							className="-ml-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 md:hidden dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+							className="-ml-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 active:scale-[0.97] md:hidden dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 						>
 							<Menu className="h-5 w-5" />
 						</button>
-						<h2 className="truncate text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">{title}</h2>
+						{sidebarCollapsed && onToggleSidebar && (
+							<button
+								type="button"
+								onClick={onToggleSidebar}
+								title="展开侧边栏 ([)"
+								aria-label="展开侧边栏"
+								className="-ml-1.5 hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 active:scale-[0.97] md:flex dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+							>
+								<PanelLeftOpen className="h-4 w-4" />
+							</button>
+						)}
+						<h2 className="truncate text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">
+							{title}
+						</h2>
 					</div>
-					<div className="flex shrink-0 items-center gap-1">
+					<div className="flex shrink-0 items-center gap-0.5">
+						{!isUnreadView && (
+							<button
+								type="button"
+								onClick={onToggleUnreadOnly}
+								title={unreadOnly ? "显示全部文章 (u)" : "仅看未读 (u)"}
+								aria-label={unreadOnly ? "显示全部文章" : "仅看未读"}
+								aria-pressed={unreadOnly}
+								className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+									unreadOnly
+										? "bg-orange-500/15 text-orange-600 dark:bg-orange-500/20 dark:text-orange-400"
+										: "text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+								}`}
+							>
+								<Filter className="h-4 w-4" />
+							</button>
+						)}
 						<button
 							type="button"
-							onClick={onToggleUnreadOnly}
-							title={unreadOnly ? "显示全部文章" : "仅看未读"}
-							className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-								unreadOnly
-									? "bg-orange-500/15 text-orange-600 dark:bg-orange-500/20 dark:text-orange-400"
+							onClick={() => setDensity((d) => (d === "comfortable" ? "compact" : "comfortable"))}
+							title={density === "compact" ? "切换舒适视图" : "切换紧凑视图"}
+							aria-label={density === "compact" ? "切换舒适视图" : "切换紧凑视图"}
+							className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+								density === "compact"
+									? "bg-stone-200/80 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
 									: "text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 							}`}
 						>
-							<Filter className="h-4 w-4" />
+							{density === "compact" ? <LayoutList className="h-4 w-4" /> : <Rows3 className="h-4 w-4" />}
 						</button>
 						{onRefreshCurrent && (
 							<button
 								type="button"
 								onClick={onRefreshCurrent}
 								disabled={isRefreshing || isResyncing}
-								title="刷新当前订阅源（拉取新文章）"
-								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+								title="刷新当前订阅源 (r)"
+								aria-label="刷新当前订阅源"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 active:scale-[0.97] disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 							>
 								<RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin text-orange-500" : ""}`} />
 							</button>
@@ -94,7 +262,8 @@ export function ArticleList({
 								onClick={onResyncCurrent}
 								disabled={isRefreshing || isResyncing}
 								title="重拉并恢复 RSS 原文（覆盖已有文章正文）"
-								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-orange-600 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-orange-400"
+								aria-label="重拉并恢复 RSS 原文"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-orange-600 active:scale-[0.97] disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-orange-400"
 							>
 								<RotateCcw className={`h-4 w-4 ${isResyncing ? "animate-spin text-orange-500" : ""}`} />
 							</button>
@@ -102,8 +271,10 @@ export function ArticleList({
 						<button
 							type="button"
 							onClick={onMarkAllRead}
-							title="全部标为已读"
-							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+							disabled={!canMarkAllRead}
+							title="全部标为已读 (Shift+A)"
+							aria-label="全部标为已读"
+							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
 						>
 							<CheckCheck className="h-4 w-4" />
 						</button>
@@ -117,155 +288,388 @@ export function ArticleList({
 					<Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" />
 					<input
 						ref={searchInputRef}
-						type="search"
+						type="text"
+						inputMode="search"
 						value={searchQuery}
 						onChange={(e) => onSearchChange(e.target.value)}
+						onCompositionStart={onSearchCompositionStart}
+						onCompositionEnd={(e) => onSearchCompositionEnd?.(e.currentTarget.value)}
 						placeholder="搜索标题、AI 摘要、正文预览"
-						className="h-9 w-full rounded-lg border border-stone-200/90 bg-white pr-3 pl-9 text-base text-stone-800 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:ring-2 focus:ring-orange-500/15 sm:text-[13px] dark:border-stone-800 dark:bg-stone-900/90 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-orange-500 dark:focus:ring-orange-500/20"
+						className="h-9 w-full rounded-lg border border-stone-200/90 bg-white pr-9 pl-9 text-base text-stone-800 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:ring-2 focus:ring-orange-500/15 sm:text-[13px] dark:border-stone-800 dark:bg-stone-900/90 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-orange-500 dark:focus:ring-orange-500/20"
 					/>
+					{searchQuery ? (
+						<button
+							type="button"
+							onClick={() => {
+								if (onClearSearch) onClearSearch();
+								else onSearchChange("");
+							}}
+							aria-label="清空搜索"
+							title="清空搜索 (Esc)"
+							className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-stone-400 transition hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+						>
+							<X className="h-3.5 w-3.5" />
+						</button>
+					) : (
+						<kbd
+							aria-hidden="true"
+							className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 items-center justify-center rounded border border-stone-200 bg-stone-100/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-stone-400 sm:inline-flex dark:border-stone-700 dark:bg-stone-800/80 dark:text-stone-500"
+						>
+							/
+						</kbd>
+					)}
 				</div>
+
+				{(hasActiveSearch || showUnreadFilterBadge) && (
+					<div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+						{hasActiveSearch && (
+							<span className="inline-flex items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 font-medium text-orange-700 dark:bg-orange-500/20 dark:text-orange-300">
+								<span className="max-w-[140px] truncate">搜索：{searchQuery.trim()}</span>
+								<button
+									type="button"
+									onClick={() => (onClearSearch ? onClearSearch() : onSearchChange(""))}
+									aria-label="清除搜索条件"
+									className="rounded-full p-0.5 hover:bg-orange-500/20"
+								>
+									<X className="h-2.5 w-2.5" />
+								</button>
+							</span>
+						)}
+						{showUnreadFilterBadge && (
+							<span className="inline-flex items-center gap-1 rounded-full bg-stone-200/80 px-2 py-0.5 font-medium text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+								<span>仅看未读</span>
+								<button
+									type="button"
+									onClick={onToggleUnreadOnly}
+									aria-label="取消仅看未读"
+									className="rounded-full p-0.5 hover:bg-stone-300/80 dark:hover:bg-stone-700"
+								>
+									<X className="h-2.5 w-2.5" />
+								</button>
+							</span>
+						)}
+						{isFetching && !isLoading && (
+							<Loader2 className="ml-auto h-3 w-3 animate-spin text-stone-400" aria-label="更新中" />
+						)}
+					</div>
+				)}
 			</div>
 
-			{/* Non-disruptive New Articles Banner */}
-			{newArticlesCount > 0 && onLoadNewArticles && (
-				<div className="shrink-0 border-b border-orange-200/70 bg-orange-50/90 px-3 py-2 dark:border-orange-500/25 dark:bg-orange-950/35">
-					<button
-						type="button"
-						onClick={onLoadNewArticles}
-						disabled={isLoadingNewArticles}
-						className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-60"
-					>
-						{isLoadingNewArticles ? (
-							<RefreshCw className="h-3.5 w-3.5 animate-spin" />
-						) : (
-							<ArrowUp className="h-3.5 w-3.5" />
-						)}
-						<span>有 {newArticlesCount} 篇新文章，点击加载</span>
-					</button>
-				</div>
-			)}
-
-			{/* Inset Rounded Article Cards */}
-			<div ref={scrollContainerRef} className="safe-bottom flex-1 overflow-y-auto p-2.5">
-				{isLoading ? (
-					<div className="space-y-2">
-						{Array.from({ length: 6 }).map((_, i) => (
-							<div
-								key={i}
-								className="animate-pulse space-y-2.5 rounded-xl border border-stone-200/60 bg-white/80 p-3.5 dark:border-stone-800/60 dark:bg-stone-900/40"
-							>
-								<div className="h-3 w-1/3 rounded bg-stone-200/90 dark:bg-stone-800" />
-								<div className="h-4 w-5/6 rounded bg-stone-200/90 dark:bg-stone-800" />
-								<div className="h-3 w-full rounded bg-stone-100 dark:bg-stone-800/60" />
-							</div>
-						))}
+			{/* Scrollable Area + Floating New Articles Pill */}
+			<div className="relative min-h-0 flex-1 overflow-hidden">
+				{newArticlesCount > 0 && onLoadNewArticles && (
+					<div className="pointer-events-none absolute inset-x-0 top-2.5 z-20 flex justify-center px-3">
+						<button
+							type="button"
+							onClick={onLoadNewArticles}
+							disabled={isLoadingNewArticles}
+							className="anim-pill-enter pointer-events-auto flex h-8 items-center justify-center gap-1.5 rounded-full bg-orange-500 px-3.5 text-xs font-semibold text-white shadow-md ring-1 ring-orange-600/20 transition hover:bg-orange-600 active:scale-[0.97] disabled:opacity-60"
+						>
+							{isLoadingNewArticles ? (
+								<RefreshCw className="h-3.5 w-3.5 animate-spin" />
+							) : (
+								<ArrowUp className="h-3.5 w-3.5" />
+							)}
+							<span>有 {newArticlesCount} 篇新文章</span>
+						</button>
 					</div>
-				) : articles.length === 0 ? (
-					<div className="flex h-full flex-col items-center justify-center px-6 py-12 text-center text-stone-400">
-						<Sparkles className="mb-3 h-8 w-8 opacity-40" />
-						<p className="text-sm font-medium text-stone-500 dark:text-stone-400">暂无符合条件的文章</p>
-						<p className="mt-1.5 text-xs leading-relaxed">试试切换筛选条件、添加订阅源或点击右上角刷新</p>
-					</div>
-				) : (
-					<div className="space-y-2">
-						{articles.map((article) => {
-							const active = article.id === selectedId;
-							const primaryTitle = article.title_zh || article.title;
-							const secondaryTitle = article.title_zh && article.title_zh !== article.title ? article.title : null;
+				)}
 
-							return (
-								<button
-									key={article.id}
-									type="button"
-									onClick={() => onSelect(article)}
-									className={`block w-full rounded-xl border p-3.5 text-left transition-all ${
-										active
-											? "border-orange-200/90 bg-orange-50/90 shadow-2xs dark:border-orange-500/35 dark:bg-orange-950/35"
-											: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
-									}`}
+				<div ref={activeScrollRef} className="safe-bottom h-full overflow-y-auto p-2.5">
+					{isLoading ? (
+						<div className="space-y-2">
+							{Array.from({ length: 6 }).map((_, i) => (
+								<div
+									key={i}
+									className="animate-pulse space-y-2.5 rounded-xl border border-stone-200/60 bg-white/80 p-3.5 dark:border-stone-800/60 dark:bg-stone-900/40"
 								>
-									{/* Top Meta Row */}
-									<div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-stone-400">
-										<div className="flex min-w-0 items-center gap-1.5">
-											{!article.is_read && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" />}
-											{article.feed_type === "newsletter" && <Mail className="h-3 w-3 shrink-0 text-amber-500" />}
-											<span className="truncate font-medium">{article.feed_title || "订阅源"}</span>
-										</div>
-										<div className="flex shrink-0 items-center gap-1.5 tabular-nums">
-											{article.is_boosted && (
-												<span
-													title="命中必看规则"
-													className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
-												>
-													必看
-												</span>
-											)}
-											{article.feed_tier === "filter" &&
-												!article.is_boosted &&
-												(article.ai_score === null || article.ai_score < 4) && (
+									<div className="h-3 w-1/3 rounded bg-stone-200/90 dark:bg-stone-800" />
+									<div className="h-4 w-5/6 rounded bg-stone-200/90 dark:bg-stone-800" />
+									{density === "comfortable" && (
+										<div className="h-3 w-full rounded bg-stone-100 dark:bg-stone-800/60" />
+									)}
+								</div>
+							))}
+						</div>
+					) : error && articles.length === 0 ? (
+						<div className="flex h-full flex-col items-center justify-center px-6 py-12 text-center">
+							<div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-red-50 text-red-500 dark:bg-red-950/40 dark:text-red-400">
+								<AlertCircle className="h-5 w-5" />
+							</div>
+							<p className="text-sm font-semibold text-stone-700 dark:text-stone-200">文章列表加载失败</p>
+							<p className="mt-1.5 max-w-[240px] text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+								{error}
+							</p>
+							{onRetry && (
+								<button
+									type="button"
+									onClick={onRetry}
+									className="mt-4 flex h-8 items-center gap-1.5 rounded-lg bg-orange-500 px-3.5 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 active:scale-[0.97]"
+								>
+									<RefreshCw className="h-3.5 w-3.5" />
+									<span>重新加载</span>
+								</button>
+							)}
+						</div>
+					) : articles.length === 0 ? (
+						<div className="flex h-full flex-col items-center justify-center px-6 py-12 text-center text-stone-400">
+							{hasActiveSearch ? (
+								<>
+									<Search className="mb-3 h-8 w-8 opacity-40" />
+									<p className="text-sm font-medium text-stone-600 dark:text-stone-300">未找到匹配的文章</p>
+									<p className="mt-1.5 text-xs leading-relaxed">
+										当前关键词「{searchQuery.trim()}」没有命中任何标题或摘要
+									</p>
+									<button
+										type="button"
+										onClick={() => (onClearSearch ? onClearSearch() : onSearchChange(""))}
+										className="mt-4 flex h-8 items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+									>
+										<X className="h-3.5 w-3.5" />
+										<span>清空搜索词</span>
+									</button>
+								</>
+							) : showUnreadFilterBadge ? (
+								<>
+									<CheckCircle2 className="mb-3 h-8 w-8 text-emerald-500/70" />
+									<p className="text-sm font-medium text-stone-600 dark:text-stone-300">当前范围没有未读文章</p>
+									<p className="mt-1.5 text-xs leading-relaxed">可以切回全部文章查看历史记录</p>
+									<button
+										type="button"
+										onClick={onToggleUnreadOnly}
+										className="mt-4 flex h-8 items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+									>
+										<span>显示全部文章</span>
+									</button>
+								</>
+							) : isUnreadView ? (
+								<>
+									<CheckCircle2 className="mb-3 h-9 w-9 text-emerald-500/75" />
+									<p className="text-sm font-semibold text-stone-700 dark:text-stone-200">全部未读已清空</p>
+									<p className="mt-1.5 text-xs leading-relaxed">Inbox Zero 达成，享受清爽的阅读时光</p>
+								</>
+							) : (
+								<>
+									<Sparkles className="mb-3 h-8 w-8 opacity-40" />
+									<p className="text-sm font-medium text-stone-500 dark:text-stone-400">暂无文章</p>
+									<p className="mt-1.5 text-xs leading-relaxed">试试刷新订阅源或添加新的 RSS 源</p>
+									<div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+										{onRefreshCurrent && (
+											<button
+												type="button"
+												onClick={onRefreshCurrent}
+												disabled={isRefreshing}
+												className="flex h-8 items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+											>
+												<RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+												<span>刷新当前源</span>
+											</button>
+										)}
+										{onOpenAddFeed && (
+											<button
+												type="button"
+												onClick={onOpenAddFeed}
+												className="flex h-8 items-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 active:scale-[0.97]"
+											>
+												<Plus className="h-3.5 w-3.5" />
+												<span>添加订阅源</span>
+											</button>
+										)}
+									</div>
+								</>
+							)}
+						</div>
+					) : (
+						<div className={density === "compact" ? "space-y-1.5" : "space-y-2"}>
+							{articles.map((article) => {
+								const active = article.id === selectedId;
+								const primaryTitle = article.title_zh || article.title;
+								const secondaryTitle = article.title_zh && article.title_zh !== article.title ? article.title : null;
+								const isFilteredMuted =
+									article.feed_tier === "filter" &&
+									!article.is_boosted &&
+									(article.ai_score === null || article.ai_score < 4);
+
+								return (
+									<div
+										key={article.id}
+										ref={(el) => registerCardRef(article.id, el)}
+										role="button"
+										tabIndex={0}
+										aria-current={active ? "true" : undefined}
+										onClick={() => onSelect(article)}
+										onKeyDown={(e) => {
+											if (e.key === "Enter" || e.key === " ") {
+												e.preventDefault();
+												onSelect(article);
+											}
+										}}
+										className={`group relative block w-full cursor-pointer rounded-xl border text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-orange-500/40 ${
+											density === "compact" ? "px-3 py-2.5" : "p-3.5"
+										} ${
+											active
+												? "border-orange-200/90 bg-orange-50/90 shadow-2xs dark:border-orange-500/35 dark:bg-orange-950/35"
+												: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
+										}`}
+									>
+										{/* Desktop Hover Quick Actions */}
+										{(onQuickToggleRead || onQuickToggleStar || article.url) && (
+											<div
+												onClick={(e) => e.stopPropagation()}
+												className="pointer-events-none absolute top-2 right-2 z-10 hidden items-center gap-0.5 rounded-lg border border-stone-200/80 bg-white/95 p-0.5 opacity-0 shadow-xs backdrop-blur-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 md:flex dark:border-stone-700/80 dark:bg-stone-900/95"
+											>
+												{onQuickToggleRead && (
+													<button
+														type="button"
+														onClick={() => onQuickToggleRead(article)}
+														title={article.is_read ? "标为未读 (m)" : "标为已读 (m)"}
+														aria-label={article.is_read ? "标为未读" : "标为已读"}
+														className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+													>
+														{article.is_read ? (
+															<Circle className="h-3.5 w-3.5 text-orange-500" />
+														) : (
+															<CheckCircle2 className="h-3.5 w-3.5" />
+														)}
+													</button>
+												)}
+												{onQuickToggleStar && (
+													<button
+														type="button"
+														onClick={() => onQuickToggleStar(article)}
+														title={article.is_starred ? "取消星标 (s)" : "加入星标 (s)"}
+														aria-label={article.is_starred ? "取消星标" : "加入星标"}
+														className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-amber-500 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800"
+													>
+														<Star
+															className={`h-3.5 w-3.5 ${
+																article.is_starred ? "anim-icon-pop fill-amber-400 text-amber-400" : ""
+															}`}
+														/>
+													</button>
+												)}
+												{article.url && (
+													<a
+														href={article.url}
+														target="_blank"
+														rel="noopener noreferrer"
+														title="新标签打开原文 (o)"
+														aria-label="新标签打开原文"
+														className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+													>
+														<ExternalLink className="h-3.5 w-3.5" />
+													</a>
+												)}
+											</div>
+										)}
+
+										{/* Top Meta Row */}
+										<div
+											className={`flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-stone-400 ${
+												density === "compact" ? "mb-1" : "mb-2"
+											}`}
+										>
+											<div className="flex min-w-0 flex-1 items-center gap-1.5">
+												{!article.is_read && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" />}
+												{article.feed_type === "newsletter" && <Mail className="h-3 w-3 shrink-0 text-amber-500" />}
+												<span className="truncate font-medium">{article.feed_title || "订阅源"}</span>
+											</div>
+											<div className="flex shrink-0 items-center gap-1 tabular-nums">
+												{article.is_boosted ? (
+													<span
+														title="命中必看规则"
+														className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+													>
+														必看
+													</span>
+												) : isFilteredMuted ? (
 													<span
 														title="来自「仅看精选」源，未达 4★ 已在主未读流静默"
 														className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-400 dark:bg-stone-800 dark:text-stone-500"
 													>
 														静默
 													</span>
+												) : null}
+												{article.ai_score !== null && (
+													<span
+														className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${
+															article.ai_score >= 4
+																? "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
+																: "bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-400"
+														}`}
+													>
+														{article.ai_score}★
+													</span>
 												)}
-											{article.ai_score !== null && (
-												<span
-													className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${
-														article.ai_score >= 4
-															? "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
-															: "bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-400"
-													}`}
-												>
-													{article.ai_score}★
+												{article.has_translation && (
+													<span title="已缓存双语译文">
+														<Languages className="h-3 w-3 text-sky-500" />
+													</span>
+												)}
+												{article.is_starred && <Star className="h-3 w-3 fill-amber-400 text-amber-400" />}
+												<span className="text-stone-400 dark:text-stone-500">
+													{formatRelativeTime(article.published_at)}
 												</span>
-											)}
-											{article.has_translation && (
-												<span title="已缓存双语译文">
-													<Languages className="h-3 w-3 text-sky-500" />
-												</span>
-											)}
-											{article.is_starred && <Star className="h-3 w-3 fill-amber-400 text-amber-400" />}
-											<span className="text-stone-400 dark:text-stone-500">
-												{formatRelativeTime(article.published_at)}
-											</span>
+											</div>
 										</div>
-									</div>
 
-									{/* Title */}
-									<h3
-										className={`line-clamp-2 text-[14px] leading-[1.45] tracking-[-0.005em] ${
-											article.is_read
-												? "font-normal text-stone-600 dark:text-stone-400"
-												: "font-semibold text-stone-900 dark:text-stone-100"
-										}`}
-									>
-										{primaryTitle}
-									</h3>
+										{/* Title */}
+										<h3
+											className={`line-clamp-2 tracking-[-0.005em] ${
+												density === "compact" ? "text-[13.5px] leading-[1.4]" : "text-[14px] leading-[1.45]"
+											} ${
+												article.is_read
+													? "font-normal text-stone-600 dark:text-stone-400"
+													: "font-semibold text-stone-900 dark:text-stone-100"
+											}`}
+										>
+											{primaryTitle}
+										</h3>
 
-									{secondaryTitle && (
-										<p className="mt-1 line-clamp-1 text-[11.5px] leading-snug text-stone-400 dark:text-stone-500">
-											{secondaryTitle}
-										</p>
-									)}
-
-									{/* AI TL;DR or Excerpt */}
-									<p className="mt-2 line-clamp-2 text-[12.5px] leading-[1.55] text-stone-500 dark:text-stone-400">
-										{article.ai_tldr ? (
-											<>
-												<span className="mr-1 font-medium text-orange-600 dark:text-orange-400">AI:</span>
-												{article.ai_tldr}
-											</>
-										) : (
-											article.excerpt || "点击阅读正文…"
+										{density === "comfortable" && secondaryTitle && (
+											<p className="mt-1 line-clamp-1 text-[11.5px] leading-snug text-stone-400 dark:text-stone-500">
+												{secondaryTitle}
+											</p>
 										)}
+
+										{/* AI TL;DR or Excerpt (hidden in compact mode for fast headline triage) */}
+										{density === "comfortable" && (
+											<p className="mt-2 line-clamp-2 text-[12.5px] leading-[1.55] text-stone-500 dark:text-stone-400">
+												{article.ai_tldr ? (
+													<>
+														<span className="mr-1 font-medium text-orange-600 dark:text-orange-400">AI:</span>
+														{article.ai_tldr}
+													</>
+												) : (
+													article.excerpt || "点击阅读正文…"
+												)}
+											</p>
+										)}
+									</div>
+								);
+							})}
+
+							{/* Infinite Scroll Sentinel & Load More Footer */}
+							<div ref={loadMoreSentinelRef} className="pt-2 pb-4 text-center">
+								{hasMore && onLoadMore ? (
+									<button
+										type="button"
+										onClick={onLoadMore}
+										disabled={isLoadingMore}
+										className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-stone-200/80 bg-white/80 px-4 text-xs font-medium text-stone-600 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:opacity-60 dark:border-stone-800 dark:bg-stone-900/70 dark:text-stone-300 dark:hover:border-orange-500/50 dark:hover:text-orange-400"
+									>
+										{isLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />}
+										<span>{isLoadingMore ? "正在加载更多…" : "加载更多文章"}</span>
+									</button>
+								) : (
+									<p className="text-[11px] text-stone-400 dark:text-stone-600">
+										已显示全部 {articles.length} 篇文章
 									</p>
-								</button>
-							);
-						})}
-					</div>
-				)}
+								)}
+							</div>
+						</div>
+					)}
+				</div>
 			</div>
 		</section>
 	);

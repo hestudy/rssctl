@@ -1,6 +1,9 @@
 import {
 	ArrowLeft,
+	ArrowRight,
 	BookOpen,
+	Check,
+	ChevronDown,
 	ChevronLeft,
 	ChevronRight,
 	Circle,
@@ -9,29 +12,56 @@ import {
 	FileText,
 	Globe,
 	Languages,
+	List,
 	Loader2,
 	Mail,
+	PanelLeftClose,
+	PanelLeftOpen,
 	RefreshCw,
+	RotateCw,
 	Sparkles,
 	Star,
 	ThumbsDown,
 	Type,
 	X,
+	ZoomIn,
+	ZoomOut,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { ArticleDetail, TranslationSegment } from "../../shared/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ArticleDetail, FulltextStatus, TranslationSegment } from "../../shared/types";
 import { api } from "../lib/api";
+import { scrollSmooth, usePresence } from "../lib/motion";
 import {
 	buildNormalizedArticleHtml,
 	loadReaderPreferences,
+	type ReaderFontFamily,
+	type ReaderFontSize,
+	type ReaderLineHeight,
+	type ReaderPaperTheme,
 	type ReaderPreferences,
+	type ReaderWidth,
 	saveReaderPreferences,
 	syncInPlaceTranslations,
 } from "../lib/reader-dom";
+import { SegmentedControl } from "./ui";
 
 type ReadingMode = "original" | "bilingual" | "translated";
+type ActiveMenu = "typo" | "toc" | "fetch" | null;
 
-interface ArticleReaderProps {
+interface TocItem {
+	id: string;
+	text: string;
+	level: 2 | 3;
+}
+
+interface GalleryImage {
+	src: string;
+	originalSrc: string;
+	alt: string;
+	caption: string;
+}
+
+export interface ArticleReaderProps {
 	article: ArticleDetail | null;
 	isLoading: boolean;
 	error?: string | null;
@@ -45,6 +75,279 @@ interface ArticleReaderProps {
 	onToggleDislike: (article: ArticleDetail) => void;
 	onArticleUpdated: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
+	instantSwitch?: boolean;
+	nextArticle?: { id: string; title: string; feed_title?: string | null } | null;
+	prevArticle?: { id: string; title: string } | null;
+	onSelectArticle?: (articleId: string) => void;
+	onMarkReadAndNext?: () => void;
+	onSearchTag?: (tag: string) => void;
+	sidebarCollapsed?: boolean;
+	onToggleSidebar?: () => void;
+}
+
+const AI_COLLAPSED_STORAGE_KEY = "cf-rss-ai-card-collapsed";
+
+const LANGUAGE_LABELS: Record<string, string> = {
+	js: "JavaScript",
+	jsx: "JSX",
+	ts: "TypeScript",
+	tsx: "TSX",
+	py: "Python",
+	python: "Python",
+	rb: "Ruby",
+	rs: "Rust",
+	go: "Go",
+	sh: "Shell",
+	bash: "Bash",
+	zsh: "Zsh",
+	shell: "Shell",
+	yml: "YAML",
+	yaml: "YAML",
+	json: "JSON",
+	jsonc: "JSONC",
+	html: "HTML",
+	xml: "XML",
+	css: "CSS",
+	scss: "SCSS",
+	sql: "SQL",
+	md: "Markdown",
+	markdown: "Markdown",
+	cpp: "C++",
+	c: "C",
+	cs: "C#",
+	java: "Java",
+	kt: "Kotlin",
+	swift: "Swift",
+	php: "PHP",
+	dockerfile: "Dockerfile",
+	docker: "Docker",
+	toml: "TOML",
+	diff: "Diff",
+	graphql: "GraphQL",
+};
+
+const PAPER_THEME_OPTIONS: Array<{
+	value: ReaderPaperTheme;
+	label: string;
+	swatchClass: string;
+}> = [
+	{ value: "auto", label: "跟随", swatchClass: "bg-gradient-to-br from-white via-stone-100 to-stone-800" },
+	{ value: "light", label: "纯白", swatchClass: "bg-white" },
+	{ value: "sepia", label: "暖纸", swatchClass: "bg-[#f6f1e6]" },
+	{ value: "dark", label: "暗灰", swatchClass: "bg-stone-900" },
+	{ value: "oled", label: "纯黑", swatchClass: "bg-black" },
+];
+
+const PAPER_SURFACE_CLASS: Record<ReaderPaperTheme, string> = {
+	auto: "bg-white dark:bg-stone-950",
+	light: "reader-paper-light",
+	sepia: "reader-paper-sepia",
+	dark: "reader-paper-dark",
+	oled: "reader-paper-oled",
+};
+
+const HEADER_CHROME_CLASS =
+	"border-stone-200/80 bg-white/85 dark:border-stone-800/80 dark:bg-stone-950/85";
+
+function detectCodeLanguage(pre: HTMLPreElement): string {
+	const code = pre.querySelector("code");
+	const combined = `${code?.className || ""} ${pre.className || ""}`;
+	const match = combined.match(/(?:language|lang)-([a-z0-9_+-]+)/i);
+	if (!match) return "CODE";
+	const raw = match[1].toLowerCase();
+	return LANGUAGE_LABELS[raw] || raw.toUpperCase();
+}
+
+function estimateReadingStats(html: string): { wordCount: number; minutes: number } {
+	if (!html) return { wordCount: 0, minutes: 1 };
+	const plain = html
+		.replace(/<script[\s\S]*?<\/script>/gi, " ")
+		.replace(/<style[\s\S]*?<\/style>/gi, " ")
+		.replace(/<[^>]+>/g, " ")
+		.replace(/&[a-z#0-9]+;/gi, " ")
+		.trim();
+	if (!plain) return { wordCount: 0, minutes: 1 };
+	const cjkCount = (plain.match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+	const withoutCjk = plain.replace(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, " ");
+	const latinCount = (withoutCjk.match(/[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*/g) || []).length;
+	const wordCount = cjkCount + latinCount;
+	const minutes = Math.max(1, Math.round(cjkCount / 360 + latinCount / 220));
+	return { wordCount, minutes };
+}
+
+type EffectivePaperTone = "light" | "sepia" | "dark" | "auto";
+
+interface PaperPalette {
+	newsletterBadge: string;
+	aiCard: string;
+	aiHeaderBtn: string;
+	aiTagBtn: string;
+	aiTagStatic: string;
+	aiPointsBorder: string;
+	aiSkeletonBar: string;
+	aiErrorText: string;
+	aiRetryBtn: string;
+	trBar: string;
+	trBarText: string;
+	trRetranslateBtn: string;
+	trProgressTrack: string;
+	starredEndBtn: string;
+}
+
+function resolvePaperTone(paperTheme: ReaderPaperTheme): EffectivePaperTone {
+	if (paperTheme === "sepia") return "sepia";
+	if (paperTheme === "light") return "light";
+	if (paperTheme === "dark" || paperTheme === "oled") return "dark";
+	return "auto";
+}
+
+function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
+	const tone = resolvePaperTone(paperTheme);
+	if (tone === "sepia") {
+		return {
+			newsletterBadge: "bg-amber-600/15 text-amber-900",
+			aiCard: "border-[#dfc9a4] bg-[#efe5d2]/85",
+			aiHeaderBtn: "text-orange-800 hover:text-orange-950",
+			aiTagBtn:
+				"border border-[#e0cda9] bg-[#f8f3e8] text-[#57493c] hover:bg-orange-600/15 hover:text-orange-900",
+			aiTagStatic: "border border-[#e0cda9] bg-[#f8f3e8] text-[#57493c]",
+			aiPointsBorder: "border-[#dfc9a4]",
+			aiSkeletonBar: "bg-[#dcc7a2]/75",
+			aiErrorText: "text-rose-800",
+			aiRetryBtn: "bg-rose-600/14 text-rose-800 hover:bg-rose-600/22",
+			trBar: "border-sky-700/20 bg-[#e7f1f5]/95",
+			trBarText: "text-sky-900",
+			trRetranslateBtn: "hover:text-sky-700",
+			trProgressTrack: "bg-sky-700/15",
+			starredEndBtn: "border-amber-600/45 bg-amber-600/12 text-amber-900",
+		};
+	}
+	if (tone === "light") {
+		return {
+			newsletterBadge: "bg-amber-100 text-amber-900",
+			aiCard: "border-orange-200/80 bg-orange-50/70",
+			aiHeaderBtn: "text-orange-800 hover:text-orange-900",
+			aiTagBtn: "border border-orange-200/60 bg-white/95 text-stone-700 hover:bg-orange-500/15 hover:text-orange-800",
+			aiTagStatic: "border border-orange-200/60 bg-white/95 text-stone-700",
+			aiPointsBorder: "border-orange-200/70",
+			aiSkeletonBar: "bg-orange-200/70",
+			aiErrorText: "text-rose-700",
+			aiRetryBtn: "bg-rose-500/12 text-rose-700 hover:bg-rose-500/20",
+			trBar: "border-sky-200/90 bg-sky-50/95",
+			trBarText: "text-sky-900",
+			trRetranslateBtn: "hover:text-sky-700",
+			trProgressTrack: "bg-sky-200/70",
+			starredEndBtn: "border-amber-400/70 bg-amber-500/12 text-amber-800",
+		};
+	}
+	if (tone === "dark") {
+		return {
+			newsletterBadge: "bg-amber-500/20 text-amber-300",
+			aiCard: "border-orange-500/25 bg-orange-950/30",
+			aiHeaderBtn: "text-orange-300 hover:text-orange-200",
+			aiTagBtn: "bg-stone-800/90 text-stone-200 hover:bg-orange-500/20 hover:text-orange-300",
+			aiTagStatic: "bg-stone-800/90 text-stone-200",
+			aiPointsBorder: "border-orange-500/20",
+			aiSkeletonBar: "bg-orange-900/45",
+			aiErrorText: "text-rose-300",
+			aiRetryBtn: "bg-rose-500/20 text-rose-200 hover:bg-rose-500/30",
+			trBar: "border-sky-500/30 bg-sky-950/90",
+			trBarText: "text-sky-200",
+			trRetranslateBtn: "hover:text-sky-100",
+			trProgressTrack: "bg-sky-900/60",
+			starredEndBtn: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+		};
+	}
+	return {
+		newsletterBadge: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300",
+		aiCard: "border-orange-200/70 bg-orange-50/55 dark:border-orange-500/20 dark:bg-orange-950/20",
+		aiHeaderBtn: "text-orange-700 hover:text-orange-800 dark:text-orange-300 dark:hover:text-orange-200",
+		aiTagBtn:
+			"bg-white/85 text-stone-600 hover:bg-orange-500/15 hover:text-orange-700 dark:bg-stone-800/90 dark:text-stone-300 dark:hover:bg-orange-500/20 dark:hover:text-orange-300",
+		aiTagStatic: "bg-white/85 text-stone-600 dark:bg-stone-800/90 dark:text-stone-300",
+		aiPointsBorder: "border-orange-200/60 dark:border-orange-500/20",
+		aiSkeletonBar: "bg-orange-200/60 dark:bg-orange-900/40",
+		aiErrorText: "text-rose-600 dark:text-rose-400",
+		aiRetryBtn: "bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:bg-rose-500/20 dark:text-rose-300",
+		trBar: "border-sky-200/80 bg-sky-50/90 dark:border-sky-500/25 dark:bg-sky-950/85",
+		trBarText: "text-sky-800 dark:text-sky-200",
+		trRetranslateBtn: "hover:text-sky-600 dark:hover:text-sky-100",
+		trProgressTrack: "bg-sky-200/60 dark:bg-sky-900/60",
+		starredEndBtn: "border-amber-400/60 bg-amber-500/12 text-amber-700 dark:text-amber-300",
+	};
+}
+
+function formatFulltextBadge(
+	status: FulltextStatus,
+	paperTheme: ReaderPaperTheme,
+): { label: string; tone: string } | null {
+	const mode = resolvePaperTone(paperTheme);
+	const isLightPaper = mode === "light" || mode === "sepia";
+	const isDarkPaper = mode === "dark";
+
+	switch (status) {
+		case "fetched":
+			return {
+				label: "已抓全文",
+				tone: isLightPaper
+					? "bg-emerald-600/12 text-emerald-800"
+					: isDarkPaper
+						? "bg-emerald-500/18 text-emerald-300"
+						: "bg-emerald-500/12 text-emerald-800 dark:bg-emerald-500/18 dark:text-emerald-300",
+			};
+		case "browser":
+			return {
+				label: "Browser 渲染",
+				tone: isLightPaper
+					? "bg-sky-600/12 text-sky-800"
+					: isDarkPaper
+						? "bg-sky-500/18 text-sky-300"
+						: "bg-sky-500/12 text-sky-800 dark:bg-sky-500/18 dark:text-sky-300",
+			};
+		case "failed":
+			return {
+				label: "抓取失败",
+				tone: isLightPaper
+					? "bg-rose-600/12 text-rose-800 hover:bg-rose-600/20"
+					: isDarkPaper
+						? "bg-rose-500/18 text-rose-300 hover:bg-rose-500/28"
+						: "bg-rose-500/12 text-rose-800 hover:bg-rose-500/20 dark:bg-rose-500/18 dark:text-rose-300",
+			};
+		case "email":
+			return {
+				label: "邮件原文",
+				tone: isLightPaper
+					? "bg-amber-600/15 text-amber-900"
+					: isDarkPaper
+						? "bg-amber-500/18 text-amber-300"
+						: "bg-amber-500/14 text-amber-900 dark:bg-amber-500/18 dark:text-amber-300",
+			};
+		default:
+			return null;
+	}
+}
+
+function formatPublishedDate(tsSec: number): string {
+	try {
+		return new Date(tsSec * 1000).toLocaleString("zh-CN", {
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "2-digit",
+			minute: "2-digit",
+		});
+	} catch {
+		return "";
+	}
+}
+
+function loadAiCollapsedPref(): boolean {
+	if (typeof window === "undefined") return false;
+	try {
+		return localStorage.getItem(AI_COLLAPSED_STORAGE_KEY) === "1";
+	} catch {
+		return false;
+	}
 }
 
 export function ArticleReader({
@@ -61,11 +364,38 @@ export function ArticleReader({
 	onToggleDislike,
 	onArticleUpdated,
 	onNotify,
+	instantSwitch = false,
+	nextArticle,
+	prevArticle,
+	onSelectArticle,
+	onMarkReadAndNext,
+	onSearchTag,
+	sidebarCollapsed = false,
+	onToggleSidebar,
 }: ArticleReaderProps) {
 	const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+	const titleRef = useRef<HTMLHeadingElement | null>(null);
 	const proseRef = useRef<HTMLDivElement | null>(null);
+	const progressFillMobileRef = useRef<HTMLDivElement | null>(null);
+	const progressFillDesktopRef = useRef<HTMLDivElement | null>(null);
+
 	const mobileTypoMenuRef = useRef<HTMLDivElement | null>(null);
 	const desktopTypoMenuRef = useRef<HTMLDivElement | null>(null);
+	const mobileTocMenuRef = useRef<HTMLDivElement | null>(null);
+	const desktopTocMenuRef = useRef<HTMLDivElement | null>(null);
+	const mobileFetchMenuRef = useRef<HTMLDivElement | null>(null);
+	const desktopFetchMenuRef = useRef<HTMLDivElement | null>(null);
+
+	const preferredModeRef = useRef<ReadingMode>("original");
+	const lastGalleryIndexRef = useRef<number>(0);
+
+	// Guards against stale async responses (streaming translation / fulltext / refresh / AI summary) leaking across articles
+	const activeArticleIdRef = useRef<string | null>(article?.id ?? null);
+	activeArticleIdRef.current = article?.id ?? null;
+	const translateReqSeqRef = useRef(0);
+	const fulltextReqSeqRef = useRef(0);
+	const refreshReqSeqRef = useRef(0);
+	const summarizeReqSeqRef = useRef(0);
 
 	const [mode, setMode] = useState<ReadingMode>("original");
 	const [isFetchingFulltext, setIsFetchingFulltext] = useState(false);
@@ -77,59 +407,218 @@ export function ArticleReader({
 	const [translateProgress, setTranslateProgress] = useState<{ current: number; total: number } | null>(null);
 
 	const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPreferences());
-	const [showTypoMenu, setShowTypoMenu] = useState(false);
-	const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+	const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
+	const [aiCollapsed, setAiCollapsed] = useState<boolean>(() => loadAiCollapsedPref());
 
-	const updateReaderPrefs = (patch: Partial<ReaderPreferences>) => {
+	// Scroll-driven header & TOC state
+	const [isScrolled, setIsScrolled] = useState(false);
+	const [showStickyTitle, setShowStickyTitle] = useState(false);
+	const [tocItems, setTocItems] = useState<TocItem[]>([]);
+	const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
+
+	// Multi-image Lightbox state
+	const [galleryImages, setGalleryImages] = useState<GalleryImage[]>([]);
+	const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+	const [lightboxZoomed, setLightboxZoomed] = useState(false);
+
+	// Delayed skeleton (120ms) to avoid flashing skeleton during fast j/k switching
+	const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
+
+	// Micro-interaction pop keys triggered only when toggling active state on the same article
+	const [readPopKey, setReadPopKey] = useState(0);
+	const [starPopKey, setStarPopKey] = useState(0);
+	const [dislikePopKey, setDislikePopKey] = useState(0);
+	const prevActionStateRef = useRef<{
+		id: string | null;
+		is_read: boolean;
+		is_starred: boolean;
+		is_disliked: boolean;
+	}>({
+		id: null,
+		is_read: false,
+		is_starred: false,
+		is_disliked: false,
+	});
+
+	const typoPresence = usePresence(activeMenu === "typo", 150);
+	const tocPresence = usePresence(activeMenu === "toc", 150);
+	const fetchPresence = usePresence(activeMenu === "fetch", 150);
+	const lightboxPresence = usePresence(lightboxIndex !== null, 180);
+
+	const updateReaderPrefs = useCallback((patch: Partial<ReaderPreferences>) => {
 		setReaderPrefs((prev) => {
 			const next = { ...prev, ...patch };
 			saveReaderPreferences(next);
 			return next;
 		});
-	};
+	}, []);
+
+	const updateReadingMode = useCallback((nextMode: ReadingMode) => {
+		preferredModeRef.current = nextMode;
+		setMode(nextMode);
+	}, []);
+
+	const toggleAiCollapsed = useCallback(() => {
+		setAiCollapsed((prev) => {
+			const next = !prev;
+			try {
+				localStorage.setItem(AI_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
+			} catch {
+				// ignore storage quota errors
+			}
+			return next;
+		});
+	}, []);
+
+	// Delayed skeleton timer
+	useEffect(() => {
+		if (!isLoading) {
+			setShowDelayedSkeleton(false);
+			return;
+		}
+		const timer = window.setTimeout(() => setShowDelayedSkeleton(true), 120);
+		return () => window.clearTimeout(timer);
+	}, [isLoading]);
+
+	// Track icon pop animations on read/star/dislike activation (works for both clicks and shortcuts)
+	useEffect(() => {
+		if (!article) {
+			prevActionStateRef.current = { id: null, is_read: false, is_starred: false, is_disliked: false };
+			setReadPopKey(0);
+			setStarPopKey(0);
+			setDislikePopKey(0);
+			return;
+		}
+		const prev = prevActionStateRef.current;
+		if (prev.id === article.id) {
+			if (!prev.is_read && article.is_read) setReadPopKey((k) => k + 1);
+			if (!prev.is_starred && article.is_starred) setStarPopKey((k) => k + 1);
+			if (!prev.is_disliked && article.is_disliked) setDislikePopKey((k) => k + 1);
+		} else {
+			setReadPopKey(0);
+			setStarPopKey(0);
+			setDislikePopKey(0);
+		}
+		prevActionStateRef.current = {
+			id: article.id,
+			is_read: article.is_read,
+			is_starred: article.is_starred,
+			is_disliked: article.is_disliked,
+		};
+	}, [article?.id, article?.is_read, article?.is_starred, article?.is_disliked]);
+
+	// Reset per-article state on switch; carry over translation mode smoothly if new article already has cached translation
+	const hasArticleCachedTranslation = Boolean(
+		(article?.translation?.blocks && Object.keys(article.translation.blocks).length > 0) ||
+			(article?.translation?.segments && article.translation.segments.length > 0),
+	);
 
 	useEffect(() => {
-		setMode("original");
+		// Invalidate any in-flight async operations started on the previous article
+		translateReqSeqRef.current += 1;
+		fulltextReqSeqRef.current += 1;
+		refreshReqSeqRef.current += 1;
+		summarizeReqSeqRef.current += 1;
+
+		const shouldCarryMode = preferredModeRef.current !== "original" && hasArticleCachedTranslation;
+		setMode(shouldCarryMode ? preferredModeRef.current : "original");
 		setStreamBlocks({});
 		setStreamSegments([]);
 		setTranslateProgress(null);
 		setIsTranslating(false);
-		setLightboxImage(null);
+		setIsFetchingFulltext(false);
+		setIsRefreshingArticle(false);
+		setIsSummarizing(false);
+		setLightboxIndex(null);
+		setLightboxZoomed(false);
+		setActiveMenu(null);
+		setIsScrolled(false);
+		setShowStickyTitle(false);
+		setActiveHeadingId(null);
+
+		if (progressFillMobileRef.current) progressFillMobileRef.current.style.transform = "scaleX(0)";
+		if (progressFillDesktopRef.current) progressFillDesktopRef.current.style.transform = "scaleX(0)";
 		scrollContainerRef.current?.scrollTo({ top: 0 });
 	}, [article?.id]);
 
-	// Close typography popover on outside click or Escape, and close lightbox on Escape
+	// If translation cache finishes loading asynchronously for the same article and user prefers bilingual/translated, carry it over
 	useEffect(() => {
-		if (!showTypoMenu && !lightboxImage) return;
+		if (!article || isTranslating) return;
+		if (preferredModeRef.current !== "original" && hasArticleCachedTranslation && mode === "original") {
+			setMode(preferredModeRef.current);
+		}
+	}, [article?.id, hasArticleCachedTranslation]);
+
+	// Close popovers on outside click / Escape, and handle Lightbox keyboard navigation
+	useEffect(() => {
+		if (!activeMenu && lightboxIndex === null) return;
+
 		const onKeyDown = (e: KeyboardEvent) => {
-			if (e.key === "Escape") {
-				setShowTypoMenu(false);
-				setLightboxImage(null);
+			if (lightboxIndex !== null) {
+				if (e.key === "Escape") {
+					e.preventDefault();
+					e.stopPropagation();
+					setLightboxIndex(null);
+					setLightboxZoomed(false);
+					return;
+				}
+				if (galleryImages.length > 1) {
+					if (e.key === "ArrowLeft") {
+						e.preventDefault();
+						setLightboxZoomed(false);
+						setLightboxIndex((prev) => (prev === null ? null : (prev - 1 + galleryImages.length) % galleryImages.length));
+					} else if (e.key === "ArrowRight") {
+						e.preventDefault();
+						setLightboxZoomed(false);
+						setLightboxIndex((prev) => (prev === null ? null : (prev + 1) % galleryImages.length));
+					}
+				}
+				if (e.key === "+" || e.key === "=" || e.key === "0") {
+					e.preventDefault();
+					setLightboxZoomed((z) => (e.key === "0" ? false : !z));
+				}
+				return;
+			}
+
+			if (e.key === "Escape" && activeMenu) {
+				e.preventDefault();
+				e.stopPropagation();
+				setActiveMenu(null);
 			}
 		};
+
 		const onPointerDown = (e: MouseEvent) => {
+			if (!activeMenu) return;
 			const target = e.target as Node;
-			if (
-				showTypoMenu &&
-				!mobileTypoMenuRef.current?.contains(target) &&
-				!desktopTypoMenuRef.current?.contains(target)
-			) {
-				setShowTypoMenu(false);
+			const refs = [
+				mobileTypoMenuRef,
+				desktopTypoMenuRef,
+				mobileTocMenuRef,
+				desktopTocMenuRef,
+				mobileFetchMenuRef,
+				desktopFetchMenuRef,
+			];
+			const clickedInside = refs.some((r) => r.current?.contains(target));
+			if (!clickedInside) {
+				setActiveMenu(null);
 			}
 		};
-		window.addEventListener("keydown", onKeyDown);
+
+		window.addEventListener("keydown", onKeyDown, true);
 		document.addEventListener("mousedown", onPointerDown);
 		return () => {
-			window.removeEventListener("keydown", onKeyDown);
+			window.removeEventListener("keydown", onKeyDown, true);
 			document.removeEventListener("mousedown", onPointerDown);
 		};
-	}, [showTypoMenu, lightboxImage]);
+	}, [activeMenu, lightboxIndex, galleryImages.length]);
 
 	// Normalize article HTML and index deterministic data-t-id blocks (also repairs legacy R2 HTML)
 	const baseNormalizedHtml = useMemo(() => {
 		if (!article) return "";
 		return buildNormalizedArticleHtml(article.content_html, article.title);
 	}, [article?.id, article?.content_html, article?.title]);
+
+	const readingStats = useMemo(() => estimateReadingStats(baseNormalizedHtml), [baseNormalizedHtml]);
 
 	// Determine effective block-level translations (v2 in-place DOM) vs legacy v1 segments
 	const activeTranslationBlocks = useMemo<Record<string, string>>(() => {
@@ -147,52 +636,196 @@ export function ArticleReader({
 		? Object.keys(activeTranslationBlocks).length
 		: streamSegments.length || article?.translation?.segments.length || 0;
 
-	// Sync in-place DOM translations without replacing innerHTML or flickering loaded images
+	// Sync in-place DOM translations without replacing innerHTML or flickering loaded images.
+	// Only newly streamed translation nodes get `.anim-tr-reveal`; switching modes never replays animations.
 	useEffect(() => {
 		const container = proseRef.current;
 		if (!container || isLegacyBilingualView) return;
-		syncInPlaceTranslations(container, activeTranslationBlocks);
-	}, [baseNormalizedHtml, activeTranslationBlocks, isLegacyBilingualView]);
+		syncInPlaceTranslations(container, activeTranslationBlocks, { animateNew: isTranslating });
+	}, [baseNormalizedHtml, activeTranslationBlocks, isLegacyBilingualView, isTranslating]);
 
-	// Attach progressive DOM polish: image error fallback, tiny inline auto-detection, lightbox, and code copy buttons
+	// Extract TOC headings (h2 / h3 with deterministic id from article-dom.ts)
 	useEffect(() => {
 		const container = proseRef.current;
-		if (!container || isLegacyBilingualView) return;
+		if (!container || isLegacyBilingualView) {
+			setTocItems([]);
+			return;
+		}
+		const headings = Array.from(container.querySelectorAll<HTMLElement>("h2[id], h3[id]"));
+		const items: TocItem[] = [];
+		for (const h of headings) {
+			const id = h.getAttribute("id");
+			if (!id) continue;
+			const trText = mode !== "original" ? h.querySelector(":scope > .cf-rss-tr")?.textContent?.trim() : "";
+			const origText = h.querySelector(":scope > .cf-rss-orig")?.textContent?.trim();
+			const rawText = (trText || origText || h.textContent || "").replace(/\s+/g, " ").trim();
+			if (!rawText) continue;
+			items.push({
+				id,
+				text: rawText,
+				level: h.tagName.toLowerCase() === "h3" ? 3 : 2,
+			});
+		}
+		setTocItems(items);
+		if (items.length > 0 && !activeHeadingId) {
+			setActiveHeadingId(items[0].id);
+		}
+	}, [baseNormalizedHtml, mode, activeTranslationBlocks, isLegacyBilingualView]);
+
+	// Scroll progress bar (rAF GPU scaleX), sticky title visibility, header elevation shadow, and active TOC heading
+	useEffect(() => {
+		const scroller = scrollContainerRef.current;
+		if (!scroller || !article) return;
+
+		let rafId: number | null = null;
+		const updateScrollMetrics = () => {
+			rafId = null;
+			const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+			const ratio = maxScroll > 4 ? Math.min(1, Math.max(0, scroller.scrollTop / maxScroll)) : 0;
+			const scaleValue = `scaleX(${ratio.toFixed(4)})`;
+			if (progressFillMobileRef.current) progressFillMobileRef.current.style.transform = scaleValue;
+			if (progressFillDesktopRef.current) progressFillDesktopRef.current.style.transform = scaleValue;
+
+			const scrolled = scroller.scrollTop > 8;
+			setIsScrolled((prev) => (prev === scrolled ? prev : scrolled));
+
+			let passedTitle = scroller.scrollTop > 120;
+			if (titleRef.current) {
+				const titleRect = titleRef.current.getBoundingClientRect();
+				const scrollerRect = scroller.getBoundingClientRect();
+				passedTitle = titleRect.bottom < scrollerRect.top + 8;
+			}
+			setShowStickyTitle((prev) => (prev === passedTitle ? prev : passedTitle));
+
+			if (tocItems.length >= 3 && proseRef.current) {
+				const scrollerTop = scroller.getBoundingClientRect().top;
+				let currentId = tocItems[0]?.id ?? null;
+				for (const item of tocItems) {
+					const el = proseRef.current.querySelector<HTMLElement>(`#${CSS.escape(item.id)}`);
+					if (!el) continue;
+					if (el.getBoundingClientRect().top - scrollerTop <= 96) {
+						currentId = item.id;
+					} else {
+						break;
+					}
+				}
+				setActiveHeadingId((prev) => (prev === currentId ? prev : currentId));
+			}
+		};
+
+		const onScroll = () => {
+			if (rafId !== null) return;
+			rafId = window.requestAnimationFrame(updateScrollMetrics);
+		};
+
+		scroller.addEventListener("scroll", onScroll, { passive: true });
+		updateScrollMetrics();
+
+		return () => {
+			scroller.removeEventListener("scroll", onScroll);
+			if (rafId !== null) window.cancelAnimationFrame(rafId);
+		};
+	}, [article?.id, baseNormalizedHtml, tocItems]);
+
+	// Progressive DOM polish: broken-image fallback card, gallery lightbox collection, and code-block wrapper + sticky header
+	useEffect(() => {
+		const container = proseRef.current;
+		if (!container || isLegacyBilingualView) {
+			setGalleryImages([]);
+			return;
+		}
 
 		const cleanups: Array<() => void> = [];
+		const timers: number[] = [];
 
-		// 1. Images: broken-image guard + naturalWidth tiny inline auto-detection + lightbox click
+		// 1. Images: broken-image fallback card, inline auto-detection, and multi-image gallery collection
 		const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
+
+		const rebuildGallery = () => {
+			const list: GalleryImage[] = [];
+			for (const img of images) {
+				if (img.dataset.inline === "true" || img.dataset.broken === "true") continue;
+				const src = img.currentSrc || img.src;
+				if (!src) continue;
+				const originalSrc = img.getAttribute("data-original-src") || src;
+				const figureCaption = img.closest("figure")?.querySelector("figcaption")?.textContent?.trim() || "";
+				const alt = (img.alt || "").trim();
+				img.dataset.galleryIdx = String(list.length);
+				list.push({
+					src,
+					originalSrc,
+					alt,
+					caption: figureCaption || alt,
+				});
+			}
+			setGalleryImages(list);
+		};
+
+		const attachBrokenFallback = (img: HTMLImageElement) => {
+			img.dataset.broken = "true";
+			delete img.dataset.galleryIdx;
+			if (img.nextElementSibling?.classList.contains("cf-rss-img-fallback")) return;
+
+			const doc = container.ownerDocument;
+			const fallback = doc.createElement("div");
+			fallback.className = "cf-rss-img-fallback";
+
+			const label = doc.createElement("span");
+			label.textContent = img.alt ? `图片加载失败：${img.alt}` : "图片加载失败";
+			fallback.appendChild(label);
+
+			const originalHref = (img.getAttribute("data-original-src") || img.getAttribute("src") || "").trim();
+			if (/^https?:\/\//i.test(originalHref) || originalHref.startsWith("/")) {
+				const link = doc.createElement("a");
+				link.href = originalHref;
+				link.target = "_blank";
+				link.rel = "noopener noreferrer nofollow";
+				link.textContent = "查看原图 ↗";
+				fallback.appendChild(link);
+			}
+
+			img.insertAdjacentElement("afterend", fallback);
+			cleanups.push(() => fallback.remove());
+		};
+
 		for (const img of images) {
 			const checkInline = () => {
 				if (img.naturalWidth > 0 && img.naturalWidth <= 64 && img.naturalHeight <= 64) {
 					img.dataset.inline = "true";
 				}
 			};
+
 			if (img.complete) {
 				if (img.naturalWidth === 0) {
-					img.dataset.broken = "true";
+					attachBrokenFallback(img);
 				} else {
 					checkInline();
 				}
 			}
+
 			const onLoad = () => {
 				delete img.dataset.broken;
+				if (img.nextElementSibling?.classList.contains("cf-rss-img-fallback")) {
+					img.nextElementSibling.remove();
+				}
 				checkInline();
+				rebuildGallery();
 			};
 			const onError = () => {
-				img.dataset.broken = "true";
+				attachBrokenFallback(img);
+				rebuildGallery();
 			};
 			const onClick = (e: MouseEvent) => {
 				if (img.dataset.inline === "true" || img.dataset.broken === "true") return;
-				// If wrapped inside a link to an external page, still allow lightbox unless user holds modifier
 				if (e.metaKey || e.ctrlKey || e.shiftKey) return;
 				const parentLink = img.closest("a");
 				if (parentLink) e.preventDefault();
-				setLightboxImage({
-					src: img.currentSrc || img.src,
-					alt: img.alt || "",
-				});
+				const idx = Number(img.dataset.galleryIdx);
+				if (Number.isFinite(idx) && idx >= 0) {
+					lastGalleryIndexRef.current = idx;
+					setLightboxZoomed(false);
+					setLightboxIndex(idx);
+				}
 			};
 
 			img.addEventListener("load", onLoad);
@@ -202,17 +835,36 @@ export function ArticleReader({
 				img.removeEventListener("load", onLoad);
 				img.removeEventListener("error", onError);
 				img.removeEventListener("click", onClick);
+				delete img.dataset.galleryIdx;
 			});
 		}
 
-		// 2. Code blocks: subtle copy-to-clipboard button
+		rebuildGallery();
+
+		// 2. Code blocks: wrap <pre> in .cf-rss-code-block with fixed .cf-rss-code-header (language badge + copy button)
 		const pres = Array.from(container.querySelectorAll<HTMLPreElement>("pre"));
 		for (const pre of pres) {
-			if (pre.querySelector(":scope > .cf-rss-copy-btn")) continue;
-			const btn = document.createElement("button");
+			if (pre.parentElement?.classList.contains("cf-rss-code-block")) continue;
+			const parent = pre.parentNode;
+			if (!parent) continue;
+
+			const doc = container.ownerDocument;
+			const wrapper = doc.createElement("div");
+			wrapper.className = "cf-rss-code-block";
+
+			const header = doc.createElement("div");
+			header.className = "cf-rss-code-header";
+
+			const langSpan = doc.createElement("span");
+			langSpan.className = "cf-rss-code-lang";
+			langSpan.textContent = detectCodeLanguage(pre);
+
+			const btn = doc.createElement("button");
 			btn.type = "button";
 			btn.className = "cf-rss-copy-btn";
 			btn.textContent = "复制";
+			btn.setAttribute("aria-label", "复制代码块");
+
 			const onCopy = async () => {
 				const codeEl = pre.querySelector("code");
 				const text = (codeEl ? codeEl.textContent : pre.textContent) || "";
@@ -220,40 +872,70 @@ export function ArticleReader({
 					await navigator.clipboard.writeText(text.trimEnd());
 					btn.textContent = "已复制";
 					btn.dataset.copied = "true";
-					window.setTimeout(() => {
+					const t = window.setTimeout(() => {
 						btn.textContent = "复制";
 						delete btn.dataset.copied;
 					}, 1600);
+					timers.push(t);
 				} catch {
 					onNotify("复制失败，请手动选中复制", "error");
 				}
 			};
+
 			btn.addEventListener("click", onCopy);
-			pre.appendChild(btn);
+			header.appendChild(langSpan);
+			header.appendChild(btn);
+
+			parent.insertBefore(wrapper, pre);
+			wrapper.appendChild(header);
+			wrapper.appendChild(pre);
+
 			cleanups.push(() => {
 				btn.removeEventListener("click", onCopy);
-				btn.remove();
+				if (wrapper.parentNode) {
+					wrapper.parentNode.insertBefore(pre, wrapper);
+					wrapper.remove();
+				}
 			});
 		}
 
 		return () => {
+			for (const t of timers) window.clearTimeout(t);
 			for (const fn of cleanups) fn();
 		};
 	}, [baseNormalizedHtml, isLegacyBilingualView, onNotify]);
 
+	const handleJumpToHeading = (id: string) => {
+		const scroller = scrollContainerRef.current;
+		const container = proseRef.current;
+		if (!scroller || !container) return;
+		const target = container.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
+		if (!target) return;
+		const scrollerRect = scroller.getBoundingClientRect();
+		const targetRect = target.getBoundingClientRect();
+		const offset = mode !== "original" || isTranslating ? 76 : 24;
+		const nextTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - offset);
+		scrollSmooth(scroller, { top: nextTop, behavior: "smooth" });
+		setActiveHeadingId(id);
+		setActiveMenu(null);
+	};
+
+	const paperTheme = readerPrefs.paperTheme || "auto";
+	const lineHeight = readerPrefs.lineHeight || "normal";
+	const surfaceClass = PAPER_SURFACE_CLASS[paperTheme] || PAPER_SURFACE_CLASS.auto;
 	const articleMaxWidthClass = readerPrefs.width === "wide" ? "max-w-[820px]" : "max-w-[680px]";
 
 	if (isLoading) {
 		return (
 			<main className="flex flex-1 flex-col bg-white dark:bg-stone-950">
-				<header className="safe-top shrink-0 border-b border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
+				<header className={`safe-top shrink-0 border-b backdrop-blur-md md:hidden ${HEADER_CHROME_CLASS}`}>
 					<div className="flex h-14 items-center gap-2 px-3">
 						{onBack && (
 							<button
 								type="button"
 								onClick={onBack}
 								aria-label="返回文章列表"
-								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:scale-[0.97] active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 							>
 								<ArrowLeft className="h-5 w-5" />
 							</button>
@@ -261,18 +943,20 @@ export function ArticleReader({
 						<span className="truncate text-sm font-medium text-stone-500 dark:text-stone-400">正在加载文章…</span>
 					</div>
 				</header>
-				<div className="hidden h-14 shrink-0 border-b border-stone-200/80 md:block dark:border-stone-800/80" />
-				<div className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
-					<div className={`mx-auto w-full ${articleMaxWidthClass} animate-pulse space-y-5`}>
-						<div className="h-3.5 w-1/3 rounded bg-stone-200/80 dark:bg-stone-800" />
-						<div className="h-8 w-4/5 rounded bg-stone-200/90 dark:bg-stone-800" />
-						<div className="h-28 w-full rounded-2xl bg-stone-100 dark:bg-stone-900" />
-						<div className="space-y-3 pt-4">
-							<div className="h-4 w-full rounded bg-stone-200/80 dark:bg-stone-800" />
-							<div className="h-4 w-11/12 rounded bg-stone-200/80 dark:bg-stone-800" />
-							<div className="h-4 w-4/5 rounded bg-stone-200/80 dark:bg-stone-800" />
+				<div className={`hidden h-14 shrink-0 border-b md:block ${HEADER_CHROME_CLASS}`} />
+				<div className={`flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 ${surfaceClass}`}>
+					{showDelayedSkeleton && (
+						<div className={`mx-auto w-full ${articleMaxWidthClass} anim-fade-enter animate-pulse space-y-5`}>
+							<div className="h-3.5 w-1/3 rounded bg-[var(--reader-border)]" />
+							<div className="h-8 w-4/5 rounded bg-[var(--reader-border)]" />
+							<div className="h-28 w-full rounded-2xl bg-[var(--reader-surface)]" />
+							<div className="space-y-3 pt-4">
+								<div className="h-4 w-full rounded bg-[var(--reader-border)]" />
+								<div className="h-4 w-11/12 rounded bg-[var(--reader-border)]" />
+								<div className="h-4 w-4/5 rounded bg-[var(--reader-border)]" />
+							</div>
 						</div>
-					</div>
+					)}
 				</div>
 			</main>
 		);
@@ -281,14 +965,14 @@ export function ArticleReader({
 	if (!article && error) {
 		return (
 			<main className="flex flex-1 flex-col bg-white dark:bg-stone-950">
-				<header className="safe-top shrink-0 border-b border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
+				<header className={`safe-top shrink-0 border-b backdrop-blur-md md:hidden ${HEADER_CHROME_CLASS}`}>
 					<div className="flex h-14 items-center gap-2 px-3">
 						{onBack && (
 							<button
 								type="button"
 								onClick={onBack}
 								aria-label="返回文章列表"
-								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:scale-[0.97] active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 							>
 								<ArrowLeft className="h-5 w-5" />
 							</button>
@@ -296,15 +980,15 @@ export function ArticleReader({
 						<span className="truncate text-sm font-medium text-stone-600 dark:text-stone-300">返回文章列表</span>
 					</div>
 				</header>
-				<div className="hidden h-14 shrink-0 border-b border-stone-200/80 md:block dark:border-stone-800/80" />
-				<div className="flex flex-1 flex-col items-center justify-center px-8 text-center">
-					<BookOpen className="mb-3.5 h-10 w-10 text-stone-300 dark:text-stone-700" />
-					<p className="text-sm font-medium text-stone-600 dark:text-stone-300">{error}</p>
+				<div className={`hidden h-14 shrink-0 border-b md:block ${HEADER_CHROME_CLASS}`} />
+				<div className={`flex flex-1 flex-col items-center justify-center px-8 text-center ${surfaceClass}`}>
+					<BookOpen className="mb-3.5 h-10 w-10 text-[var(--reader-muted)] opacity-45" />
+					<p className="text-sm font-medium text-[var(--reader-fg)]">{error}</p>
 					{onBack && (
 						<button
 							type="button"
 							onClick={onBack}
-							className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-xl bg-stone-900 px-4 text-xs font-semibold text-white transition hover:bg-stone-800 dark:bg-orange-500 dark:hover:bg-orange-600"
+							className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-xl bg-stone-900 px-4 text-xs font-semibold text-white transition hover:bg-stone-800 active:scale-[0.97] dark:bg-orange-500 dark:hover:bg-orange-600"
 						>
 							<ArrowLeft className="h-3.5 w-3.5" />
 							<span>返回文章列表</span>
@@ -318,41 +1002,40 @@ export function ArticleReader({
 	if (!article) {
 		return (
 			<main className="hidden flex-1 flex-col bg-white md:flex dark:bg-stone-950">
-				<div className="h-14 shrink-0 border-b border-stone-200/80 dark:border-stone-800/80" />
+				<div className={`flex h-14 shrink-0 items-center border-b px-4 ${HEADER_CHROME_CLASS}`}>
+					{onToggleSidebar && (
+						<button
+							type="button"
+							onClick={onToggleSidebar}
+							title={sidebarCollapsed ? "展开侧边栏 ([)" : "收起侧边栏 ([)"}
+							aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.97] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+						>
+							{sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+						</button>
+					)}
+				</div>
 				<div className="flex flex-1 flex-col items-center justify-center px-8 text-center text-stone-400">
 					<BookOpen className="mb-3.5 h-10 w-10 opacity-30" />
 					<p className="text-sm font-medium text-stone-500 dark:text-stone-400">选择一篇文章开始阅读</p>
 					<div className="mt-5 flex flex-wrap justify-center gap-x-4 gap-y-2 text-[11px] text-stone-400">
-						<span className="inline-flex items-center gap-1.5">
-							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
-								j / k
-							</kbd>
-							<span>上下篇</span>
-						</span>
-						<span className="inline-flex items-center gap-1.5">
-							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
-								m
-							</kbd>
-							<span>已读</span>
-						</span>
-						<span className="inline-flex items-center gap-1.5">
-							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
-								s
-							</kbd>
-							<span>星标</span>
-						</span>
-						<span className="inline-flex items-center gap-1.5">
-							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
-								x
-							</kbd>
-							<span>不感兴趣</span>
-						</span>
-						<span className="inline-flex items-center gap-1.5">
-							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
-								o
-							</kbd>
-							<span>打开原文</span>
-						</span>
+						{(
+							[
+								["j / k", "上下篇"],
+								["m", "已读"],
+								["s", "星标"],
+								["x", "不感兴趣"],
+								["o", "打开原文"],
+								["?", "全部快捷键"],
+							] as const
+						).map(([key, label]) => (
+							<span key={key} className="inline-flex items-center gap-1.5">
+								<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
+									{key}
+								</kbd>
+								<span>{label}</span>
+							</span>
+						))}
 					</div>
 				</div>
 			</main>
@@ -360,33 +1043,48 @@ export function ArticleReader({
 	}
 
 	const handleFulltext = async (preferBrowser = false) => {
+		const targetId = article.id;
+		const reqSeq = ++fulltextReqSeqRef.current;
+		const isStale = () => activeArticleIdRef.current !== targetId || fulltextReqSeqRef.current !== reqSeq;
+
+		setActiveMenu(null);
 		setIsFetchingFulltext(true);
 		try {
-			const { result } = await api.fetchFulltext(article.id, preferBrowser);
+			const { result } = await api.fetchFulltext(targetId, preferBrowser);
+			if (isStale()) return;
 			if (result.updated) {
 				setStreamBlocks({});
 				setStreamSegments([]);
-				setMode("original");
+				updateReadingMode("original");
 				onNotify(result.status === "browser" ? "已通过 Browser Run 抓取渲染全文" : "全文抓取成功");
 				onArticleUpdated();
 			} else {
 				onNotify("未能提取到更完整的正文（可尝试 Browser Run 模式）", "error");
 			}
 		} catch (err) {
+			if (isStale()) return;
 			onNotify(err instanceof Error ? err.message : "全文抓取失败", "error");
 		} finally {
-			setIsFetchingFulltext(false);
+			if (!isStale()) {
+				setIsFetchingFulltext(false);
+			}
 		}
 	};
 
 	const handleRefreshArticle = async () => {
+		const targetId = article.id;
+		const reqSeq = ++refreshReqSeqRef.current;
+		const isStale = () => activeArticleIdRef.current !== targetId || refreshReqSeqRef.current !== reqSeq;
+
+		setActiveMenu(null);
 		setIsRefreshingArticle(true);
 		try {
-			const { result } = await api.refreshArticle(article.id);
+			const { result } = await api.refreshArticle(targetId);
+			if (isStale()) return;
 			if (result.updated) {
 				setStreamBlocks({});
 				setStreamSegments([]);
-				setMode("original");
+				updateReadingMode("original");
 				const msg =
 					result.source === "browser"
 						? "当前文章已通过 Browser Run 刷新正文"
@@ -399,46 +1097,60 @@ export function ArticleReader({
 				onNotify(result.message || "未能刷新当前文章", "error");
 			}
 		} catch (err) {
+			if (isStale()) return;
 			onNotify(err instanceof Error ? err.message : "刷新当前文章失败", "error");
 		} finally {
-			setIsRefreshingArticle(false);
+			if (!isStale()) {
+				setIsRefreshingArticle(false);
+			}
 		}
 	};
 
 	const handleSummarize = async () => {
+		const targetId = article.id;
+		const reqSeq = ++summarizeReqSeqRef.current;
+		const isStale = () => activeArticleIdRef.current !== targetId || summarizeReqSeqRef.current !== reqSeq;
+
 		setIsSummarizing(true);
+		setAiCollapsed(false);
 		try {
-			await api.summarizeArticle(article.id);
+			await api.summarizeArticle(targetId);
+			if (isStale()) return;
 			onNotify("AI 摘要与评分已更新");
 			onArticleUpdated();
 		} catch (err) {
+			if (isStale()) return;
 			onNotify(err instanceof Error ? err.message : "AI 摘要失败（请检查 Workers AI 或外部密钥）", "error");
 		} finally {
-			setIsSummarizing(false);
+			if (!isStale()) {
+				setIsSummarizing(false);
+			}
 		}
 	};
 
 	const handleTranslate = async (force = false) => {
-		const hasCached =
-			Boolean(article.translation?.blocks && Object.keys(article.translation.blocks).length > 0) ||
-			Boolean(article.translation && article.translation.segments.length > 0) ||
-			hasInPlaceBlocks;
+		const hasCached = hasArticleCachedTranslation || hasInPlaceBlocks;
 
 		if (!force && hasCached) {
-			setMode((prev) => (prev === "original" ? "bilingual" : "original"));
+			updateReadingMode(mode === "original" ? "bilingual" : "original");
 			return;
 		}
 
-		setMode("bilingual");
+		const targetId = article.id;
+		const reqSeq = ++translateReqSeqRef.current;
+		const isStale = () => activeArticleIdRef.current !== targetId || translateReqSeqRef.current !== reqSeq;
+
+		updateReadingMode("bilingual");
 		setIsTranslating(true);
 		setStreamBlocks({});
 		setStreamSegments([]);
 		setTranslateProgress({ current: 0, total: 1 });
 
 		try {
-			const result = await api.streamTranslateArticle(article.id, {
+			const result = await api.streamTranslateArticle(targetId, {
 				force,
 				onSegment: (segment, index, total) => {
+					if (isStale()) return;
 					setStreamSegments((prev) => [...prev, segment]);
 					if (segment.id) {
 						const segId = segment.id;
@@ -447,173 +1159,389 @@ export function ArticleReader({
 					setTranslateProgress({ current: index + 1, total });
 				},
 			});
+			if (isStale()) return;
 			if (result.blocks && Object.keys(result.blocks).length > 0) {
 				setStreamBlocks(result.blocks);
 			}
 			setStreamSegments(result.segments);
 			if (result.segments.length === 0) {
 				onNotify("该文章无需翻译或已是目标语言");
-				setMode("original");
+				updateReadingMode("original");
 			} else {
 				onNotify("原位双语翻译完成并已缓存至 R2");
 				onArticleUpdated();
 			}
 		} catch (err) {
+			if (isStale()) return;
 			onNotify(err instanceof Error ? err.message : "双语翻译失败", "error");
-			setMode("original");
+			updateReadingMode("original");
 		} finally {
-			setIsTranslating(false);
-			setTranslateProgress(null);
+			if (!isStale()) {
+				setIsTranslating(false);
+				setTranslateProgress(null);
+			}
 		}
 	};
 
-	const typographyPopover = showTypoMenu && (
-		<div className="absolute top-full right-0 z-30 mt-2 w-60 rounded-2xl border border-stone-200/90 bg-white p-3.5 shadow-xl dark:border-stone-800 dark:bg-stone-900">
-			<div className="space-y-3 text-xs">
+	const canRefreshOrFetch = article.feed_type === "rss" || Boolean(article.url);
+	const isBusyFetching = isRefreshingArticle || isFetchingFulltext;
+	const paperPalette = getPaperPalette(paperTheme);
+	const fulltextBadge = formatFulltextBadge(article.fulltext_status, paperTheme);
+	const displayTitle = article.title_zh || article.title;
+	const hasCachedTranslation = hasArticleCachedTranslation || hasInPlaceBlocks;
+	const showAiCard = Boolean(
+		article.ai_tldr || isSummarizing || article.ai_status === "processing" || article.ai_status === "failed",
+	);
+
+	// Title scales and switches font family in harmony with readerPrefs
+	const titleSizeClass =
+		readerPrefs.fontSize === "sm"
+			? "text-[22px] sm:text-[26px]"
+			: readerPrefs.fontSize === "lg"
+				? "text-[26px] sm:text-[34px]"
+				: "text-2xl sm:text-[30px]";
+
+	const subtitleSizeClass =
+		readerPrefs.fontSize === "sm"
+			? "text-[14px]"
+			: readerPrefs.fontSize === "lg"
+				? "text-[16.5px]"
+				: "text-[15px]";
+
+	const headingFontStyle =
+		readerPrefs.fontFamily === "serif"
+			? {
+					fontFamily:
+						'"Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", Georgia, Cambria, "Times New Roman", Times, serif',
+				}
+			: undefined;
+
+	const headerElevationClass = isScrolled
+		? "shadow-[0_1px_10px_-2px_rgba(28,25,23,0.08)] dark:shadow-[0_2px_12px_-2px_rgba(0,0,0,0.5)]"
+		: "";
+
+	// Popover 1: Typography & Paper Theme
+	const typographyPopover = typoPresence.mounted && (
+		<div
+			className={`absolute top-full right-0 z-30 mt-2 w-72 origin-top-right rounded-2xl border border-stone-200/90 bg-white/95 p-4 shadow-xl backdrop-blur-md dark:border-stone-800 dark:bg-stone-900/95 ${
+				typoPresence.state === "exiting" ? "anim-popover-exit" : "anim-popover-enter"
+			}`}
+		>
+			<div className="space-y-3.5 text-xs">
+				<div>
+					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">纸张主题</div>
+					<div className="grid grid-cols-5 gap-1.5">
+						{PAPER_THEME_OPTIONS.map((opt) => {
+							const active = paperTheme === opt.value;
+							return (
+								<button
+									key={opt.value}
+									type="button"
+									onClick={() => updateReaderPrefs({ paperTheme: opt.value })}
+									className={`flex flex-col items-center gap-1 rounded-xl py-1.5 transition active:scale-[0.96] ${
+										active
+											? "bg-orange-500/12 text-orange-700 ring-1 ring-orange-500/50 dark:bg-orange-500/20 dark:text-orange-300"
+											: "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-stone-800"
+									}`}
+								>
+									<span
+										className={`h-5 w-5 rounded-full border border-stone-300/90 shadow-2xs dark:border-stone-600 ${opt.swatchClass}`}
+									/>
+									<span className="text-[10px] font-medium">{opt.label}</span>
+								</button>
+							);
+						})}
+					</div>
+				</div>
+
 				<div>
 					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">字号</div>
-					<div className="grid grid-cols-3 gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
-						{(
-							[
-								["sm", "小"],
-								["md", "中"],
-								["lg", "大"],
-							] as const
-						).map(([val, label]) => (
-							<button
-								key={val}
-								type="button"
-								onClick={() => updateReaderPrefs({ fontSize: val })}
-								className={`rounded-md py-1.5 font-medium transition ${
-									readerPrefs.fontSize === val
-										? "bg-white text-stone-900 shadow-xs dark:bg-stone-700 dark:text-stone-50"
-										: "text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
-								}`}
-							>
-								{label}
-							</button>
-						))}
-					</div>
+					<SegmentedControl<ReaderFontSize>
+						ariaLabel="正文和标题字号"
+						value={readerPrefs.fontSize}
+						onChange={(fontSize) => updateReaderPrefs({ fontSize })}
+						options={[
+							{ value: "sm", label: "小" },
+							{ value: "md", label: "中" },
+							{ value: "lg", label: "大" },
+						]}
+					/>
 				</div>
 
 				<div>
 					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">字体</div>
-					<div className="grid grid-cols-2 gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
-						{(
-							[
-								["sans", "无衬线"],
-								["serif", "衬线体"],
-							] as const
-						).map(([val, label]) => (
-							<button
-								key={val}
-								type="button"
-								onClick={() => updateReaderPrefs({ fontFamily: val })}
-								className={`rounded-md py-1.5 font-medium transition ${
-									readerPrefs.fontFamily === val
-										? "bg-white text-stone-900 shadow-xs dark:bg-stone-700 dark:text-stone-50"
-										: "text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
-								}`}
-							>
-								{label}
-							</button>
-						))}
-					</div>
+					<SegmentedControl<ReaderFontFamily>
+						ariaLabel="正文字体族"
+						value={readerPrefs.fontFamily}
+						onChange={(fontFamily) => updateReaderPrefs({ fontFamily })}
+						options={[
+							{ value: "sans", label: "无衬线" },
+							{ value: "serif", label: "衬线体" },
+						]}
+					/>
+				</div>
+
+				<div>
+					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">行高</div>
+					<SegmentedControl<ReaderLineHeight>
+						ariaLabel="正文行高"
+						value={lineHeight}
+						onChange={(nextLh) => updateReaderPrefs({ lineHeight: nextLh })}
+						options={[
+							{ value: "compact", label: "紧凑" },
+							{ value: "normal", label: "适中" },
+							{ value: "relaxed", label: "宽松" },
+						]}
+					/>
 				</div>
 
 				<div className="hidden md:block">
 					<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">阅读宽度</div>
-					<div className="grid grid-cols-2 gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
-						{(
-							[
-								["normal", "适中"],
-								["wide", "宽屏"],
-							] as const
-						).map(([val, label]) => (
-							<button
-								key={val}
-								type="button"
-								onClick={() => updateReaderPrefs({ width: val })}
-								className={`rounded-md py-1.5 font-medium transition ${
-									readerPrefs.width === val
-										? "bg-white text-stone-900 shadow-xs dark:bg-stone-700 dark:text-stone-50"
-										: "text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
-								}`}
-							>
-								{label}
-							</button>
-						))}
-					</div>
+					<SegmentedControl<ReaderWidth>
+						ariaLabel="正文阅读宽度"
+						value={readerPrefs.width}
+						onChange={(width) => updateReaderPrefs({ width })}
+						options={[
+							{ value: "normal", label: "适中" },
+							{ value: "wide", label: "宽屏" },
+						]}
+					/>
 				</div>
 			</div>
+		</div>
+	);
+
+	// Popover 2: Table of Contents (TOC)
+	const tocPopover = tocPresence.mounted && tocItems.length >= 3 && (
+		<div
+			className={`absolute top-full right-0 z-30 mt-2 w-72 origin-top-right rounded-2xl border border-stone-200/90 bg-white/95 p-2 shadow-xl backdrop-blur-md dark:border-stone-800 dark:bg-stone-900/95 ${
+				tocPresence.state === "exiting" ? "anim-popover-exit" : "anim-popover-enter"
+			}`}
+		>
+			<div className="flex items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-stone-500 dark:text-stone-400">
+				<span>文章目录</span>
+				<span className="tabular-nums">{tocItems.length} 节</span>
+			</div>
+			<nav aria-label="文章目录" className="max-h-72 space-y-0.5 overflow-y-auto px-1 pb-1">
+				{tocItems.map((item) => {
+					const active = activeHeadingId === item.id;
+					return (
+						<button
+							key={item.id}
+							type="button"
+							onClick={() => handleJumpToHeading(item.id)}
+							className={`flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs transition ${
+								item.level === 3 ? "pl-5" : ""
+							} ${
+								active
+									? "bg-orange-500/12 font-semibold text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
+									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+							}`}
+						>
+							<span className="truncate">{item.text}</span>
+						</button>
+					);
+				})}
+			</nav>
+		</div>
+	);
+
+	// Popover 3: Unified Refresh / Fulltext / Browser Run Menu
+	const fetchPopover = fetchPresence.mounted && canRefreshOrFetch && (
+		<div
+			className={`absolute top-full right-0 z-30 mt-2 w-60 origin-top-right rounded-2xl border border-stone-200/90 bg-white/95 p-1.5 shadow-xl backdrop-blur-md dark:border-stone-800 dark:bg-stone-900/95 ${
+				fetchPresence.state === "exiting" ? "anim-popover-exit" : "anim-popover-enter"
+			}`}
+		>
+			<button
+				type="button"
+				disabled={isBusyFetching}
+				onClick={handleRefreshArticle}
+				className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-stone-800"
+			>
+				<RefreshCw
+					className={`mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-500 dark:text-stone-400 ${
+						isRefreshingArticle ? "animate-spin text-orange-500" : ""
+					}`}
+				/>
+				<div className="min-w-0">
+					<div className="text-xs font-medium text-stone-800 dark:text-stone-100">刷新当前文章</div>
+					<div className="text-[11px] text-stone-500 dark:text-stone-400">按订阅策略重新拉取本篇</div>
+				</div>
+			</button>
+
+			{article.url && (
+				<>
+					<button
+						type="button"
+						disabled={isBusyFetching}
+						onClick={() => handleFulltext(false)}
+						className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-stone-800"
+					>
+						<FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-500 dark:text-stone-400" />
+						<div className="min-w-0">
+							<div className="text-xs font-medium text-stone-800 dark:text-stone-100">轻量抓取全文</div>
+							<div className="text-[11px] text-stone-500 dark:text-stone-400">快速解析静态网页正文</div>
+						</div>
+					</button>
+					<button
+						type="button"
+						disabled={isBusyFetching}
+						onClick={() => handleFulltext(true)}
+						className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-stone-800"
+					>
+						<Globe className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-500" />
+						<div className="min-w-0">
+							<div className="text-xs font-medium text-stone-800 dark:text-stone-100">Browser Run 渲染抓取</div>
+							<div className="text-[11px] text-stone-500 dark:text-stone-400">适合 SPA / 动态加载网页</div>
+						</div>
+					</button>
+				</>
+			)}
 		</div>
 	);
 
 	const proseClasses = [
 		"article-prose",
 		`reader-size-${readerPrefs.fontSize}`,
+		`prose-lh-${lineHeight}`,
 		readerPrefs.fontFamily === "serif" ? "reader-font-serif" : "",
 		`article-mode-${mode}`,
 	]
 		.filter(Boolean)
 		.join(" ");
 
+	const activeLightboxIdx = lightboxIndex ?? lastGalleryIndexRef.current;
+	const currentLightboxImg = galleryImages[activeLightboxIdx] ?? null;
+
+	const translatePercent =
+		translateProgress && translateProgress.total > 0
+			? Math.min(1, Math.max(0.06, translateProgress.current / translateProgress.total))
+			: 0;
+
+	const handleNextAction = () => {
+		if (onMarkReadAndNext) {
+			onMarkReadAndNext();
+			return;
+		}
+		if (!article.is_read) {
+			onToggleRead(article);
+		}
+		if (nextArticle && onSelectArticle) {
+			onSelectArticle(nextArticle.id);
+		} else {
+			onNext?.();
+		}
+	};
+
+	const handlePrevAction = () => {
+		if (prevArticle && onSelectArticle) {
+			onSelectArticle(prevArticle.id);
+		} else {
+			onPrev?.();
+		}
+	};
+
+	const canGoPrev = Boolean(prevArticle || hasPrev);
+	const canGoNext = Boolean(nextArticle || hasNext);
+
 	return (
 		<main className="flex h-full flex-1 flex-col overflow-hidden bg-white dark:bg-stone-950">
-			{/* Mobile Compact Top Bar (fixed 56px datum height) */}
-			<header className="safe-top shrink-0 border-b border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
+			{/* Mobile Compact Top Bar (fixed 56px datum height + progress track) */}
+			<header
+				className={`safe-top relative z-20 shrink-0 border-b backdrop-blur-md transition-shadow duration-200 md:hidden ${HEADER_CHROME_CLASS} ${headerElevationClass}`}
+			>
 				<div className="flex h-14 items-center justify-between gap-2 px-3">
-					<div className="flex min-w-0 items-center gap-1.5">
+					<div className="flex min-w-0 flex-1 items-center gap-1.5">
 						{onBack && (
 							<button
 								type="button"
 								onClick={onBack}
 								aria-label="返回文章列表"
-								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+								className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-600 transition active:scale-[0.97] active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 							>
 								<ArrowLeft className="h-5 w-5" />
 							</button>
 						)}
-						<span className="truncate text-sm font-semibold text-stone-800 dark:text-stone-200">
-							{article.feed_title}
-						</span>
+						<div className="min-w-0 flex-1">
+							<div className="truncate text-sm font-semibold text-stone-800 transition-opacity duration-200 dark:text-stone-200">
+								{showStickyTitle ? displayTitle : article.feed_title}
+							</div>
+							{showStickyTitle && (
+								<div className="truncate text-[10px] text-stone-500 tabular-nums dark:text-stone-400">
+									{article.feed_title} · 约 {readingStats.minutes} 分钟
+								</div>
+							)}
+						</div>
 					</div>
 					<div className="flex shrink-0 items-center gap-0.5">
 						<button
 							type="button"
-							onClick={onPrev}
-							disabled={!hasPrev}
+							onClick={handlePrevAction}
+							disabled={!canGoPrev}
 							aria-label="上一篇"
-							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 disabled:opacity-30 dark:text-stone-300 dark:active:bg-stone-800"
+							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:scale-[0.97] active:bg-stone-100 disabled:opacity-30 dark:text-stone-300 dark:active:bg-stone-800"
 						>
 							<ChevronLeft className="h-5 w-5" />
 						</button>
 						<button
 							type="button"
-							onClick={onNext}
-							disabled={!hasNext}
+							onClick={() => (nextArticle && onSelectArticle ? onSelectArticle(nextArticle.id) : onNext?.())}
+							disabled={!canGoNext}
 							aria-label="下一篇"
-							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 disabled:opacity-30 dark:text-stone-300 dark:active:bg-stone-800"
+							className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:scale-[0.97] active:bg-stone-100 disabled:opacity-30 dark:text-stone-300 dark:active:bg-stone-800"
 						>
 							<ChevronRight className="h-5 w-5" />
 						</button>
-						{(article.feed_type === "rss" || article.url) && (
-							<button
-								type="button"
-								onClick={handleRefreshArticle}
-								disabled={isRefreshingArticle || isFetchingFulltext}
-								aria-label="刷新当前文章"
-								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 disabled:opacity-40 dark:text-stone-300 dark:active:bg-stone-800"
-							>
-								<RefreshCw className={`h-4 w-4 ${isRefreshingArticle ? "animate-spin text-orange-500" : ""}`} />
-							</button>
+						{tocItems.length >= 3 && (
+							<div className="relative" ref={mobileTocMenuRef}>
+								<button
+									type="button"
+									onClick={() => setActiveMenu((m) => (m === "toc" ? null : "toc"))}
+									aria-label="文章目录"
+									className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+										activeMenu === "toc"
+											? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
+											: "text-stone-600 active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+									}`}
+								>
+									<List className="h-4 w-4" />
+								</button>
+								{tocPopover}
+							</div>
+						)}
+						{canRefreshOrFetch && (
+							<div className="relative" ref={mobileFetchMenuRef}>
+								<button
+									type="button"
+									onClick={() => setActiveMenu((m) => (m === "fetch" ? null : "fetch"))}
+									disabled={isBusyFetching}
+									aria-label="刷新与抓取全文"
+									className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] disabled:opacity-40 ${
+										activeMenu === "fetch"
+											? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
+											: "text-stone-600 active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+									}`}
+								>
+									{isBusyFetching ? (
+										<Loader2 className="h-4 w-4 animate-spin text-orange-500" />
+									) : (
+										<RefreshCw className="h-4 w-4" />
+									)}
+								</button>
+								{fetchPopover}
+							</div>
 						)}
 						<div className="relative" ref={mobileTypoMenuRef}>
 							<button
 								type="button"
-								onClick={() => setShowTypoMenu((v) => !v)}
-								aria-label="排版设置"
-								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+								onClick={() => setActiveMenu((m) => (m === "typo" ? null : "typo"))}
+								aria-label="排版与主题设置"
+								className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+									activeMenu === "typo"
+										? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
+										: "text-stone-600 active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+								}`}
 							>
 								<Type className="h-4 w-4" />
 							</button>
@@ -625,99 +1553,119 @@ export function ArticleReader({
 								target="_blank"
 								rel="noopener noreferrer"
 								aria-label="打开原文"
-								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 transition active:scale-[0.97] active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 							>
 								<ExternalLink className="h-4 w-4" />
 							</a>
 						)}
 					</div>
 				</div>
+				<div className="reader-progress-track">
+					<div ref={progressFillMobileRef} className="reader-progress-fill" style={{ transform: "scaleX(0)" }} />
+				</div>
 			</header>
 
-			{/* Desktop Unified Single-Row Action Bar (fixed 56px datum height) */}
-			<header className="hidden shrink-0 border-b border-stone-200/80 bg-white/90 backdrop-blur-sm md:block dark:border-stone-800/80 dark:bg-stone-950/90">
-				<div className="flex h-14 items-center justify-between gap-3 px-5">
+			{/* Desktop Unified Single-Row Action Bar (fixed 56px datum height + sticky title + progress track) */}
+			<header
+				className={`relative z-20 hidden shrink-0 border-b backdrop-blur-md transition-shadow duration-200 md:block ${HEADER_CHROME_CLASS} ${headerElevationClass}`}
+			>
+				<div className="flex h-14 items-center justify-between gap-3 px-4 lg:px-5">
+					{/* Left Actions */}
 					<div className="flex shrink-0 items-center gap-1">
+						{onToggleSidebar && (
+							<>
+								<button
+									type="button"
+									onClick={onToggleSidebar}
+									title={sidebarCollapsed ? "展开侧边栏 ([)" : "收起侧边栏 ([)"}
+									aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+									className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.97] dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+								>
+									{sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+								</button>
+								<span className="mx-0.5 h-4 w-px bg-stone-200 dark:bg-stone-800" />
+							</>
+						)}
 						<button
 							type="button"
 							onClick={() => onToggleRead(article)}
 							title={article.is_read ? "标为未读 (m)" : "标为已读 (m)"}
-							className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+							className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.97] dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 						>
-							{article.is_read ? <CircleCheck className="h-4 w-4 text-emerald-500" /> : <Circle className="h-4 w-4" />}
-							<span className="hidden lg:inline">{article.is_read ? "已读" : "未读"}</span>
+							<span key={readPopKey} className={readPopKey > 0 ? "inline-flex anim-icon-pop" : "inline-flex"}>
+								{article.is_read ? <CircleCheck className="h-4 w-4 text-emerald-500" /> : <Circle className="h-4 w-4" />}
+							</span>
+							<span className="hidden xl:inline">{article.is_read ? "已读" : "未读"}</span>
 						</button>
 						<button
 							type="button"
 							onClick={() => onToggleStar(article)}
 							title="星标收藏 (s)"
-							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition ${
+							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition active:scale-[0.97] ${
 								article.is_starred
 									? "bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:bg-amber-500/15 dark:text-amber-300"
 									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 							}`}
 						>
-							<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
-							<span className="hidden lg:inline">{article.is_starred ? "已收藏" : "收藏"}</span>
+							<span key={starPopKey} className={starPopKey > 0 ? "inline-flex anim-icon-pop" : "inline-flex"}>
+								<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
+							</span>
+							<span className="hidden xl:inline">{article.is_starred ? "已收藏" : "收藏"}</span>
 						</button>
 						<button
 							type="button"
 							onClick={() => onToggleDislike(article)}
 							title={article.is_disliked ? "取消不感兴趣 (x)" : "不感兴趣，用于优化个人画像 (x)"}
-							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition ${
+							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition active:scale-[0.97] ${
 								article.is_disliked
 									? "bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:bg-rose-500/15 dark:text-rose-300"
 									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 							}`}
 						>
-							<ThumbsDown className={`h-4 w-4 ${article.is_disliked ? "fill-rose-500 text-rose-500" : ""}`} />
-							<span className="hidden lg:inline">{article.is_disliked ? "已踩" : "不感兴趣"}</span>
+							<span key={dislikePopKey} className={dislikePopKey > 0 ? "inline-flex anim-icon-pop" : "inline-flex"}>
+								<ThumbsDown className={`h-4 w-4 ${article.is_disliked ? "fill-rose-500 text-rose-500" : ""}`} />
+							</span>
+							<span className="hidden xl:inline">{article.is_disliked ? "已踩" : "无感"}</span>
 						</button>
 					</div>
 
+					{/* Center Sticky Context Title (fades in after scrolling past <h1>) */}
+					<div
+						className={`min-w-0 flex-1 px-2 text-center transition-all duration-200 ${
+							showStickyTitle ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-1 opacity-0"
+						}`}
+					>
+						<div className="truncate text-xs font-semibold text-stone-800 dark:text-stone-100">{displayTitle}</div>
+						<div className="truncate text-[10px] text-stone-400 tabular-nums dark:text-stone-500">
+							{article.feed_title} · 约 {readingStats.minutes} 分钟阅读
+						</div>
+					</div>
+
+					{/* Right Actions (streamlined with grouped fetch menu) */}
 					<div className="flex shrink-0 items-center gap-1">
-						{(article.feed_type === "rss" || article.url) && (
-							<>
+						{canRefreshOrFetch && (
+							<div className="relative" ref={desktopFetchMenuRef}>
 								<button
 									type="button"
-									onClick={handleRefreshArticle}
-									disabled={isRefreshingArticle || isFetchingFulltext}
-									title="刷新当前文章（仅重新拉取本篇 RSS / 按订阅策略刷新正文）"
-									className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+									onClick={() => setActiveMenu((m) => (m === "fetch" ? null : "fetch"))}
+									disabled={isBusyFetching}
+									title="刷新文章 / 抓取全文 / Browser 渲染"
+									className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition active:scale-[0.97] disabled:opacity-50 ${
+										activeMenu === "fetch"
+											? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
+											: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+									}`}
 								>
-									<RefreshCw className={`h-3.5 w-3.5 ${isRefreshingArticle ? "animate-spin text-orange-500" : ""}`} />
-									<span className="hidden lg:inline">刷新</span>
+									{isBusyFetching ? (
+										<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
+									) : (
+										<FileText className="h-3.5 w-3.5" />
+									)}
+									<span className="hidden lg:inline">全文</span>
+									<ChevronDown className="h-3 w-3 opacity-60" />
 								</button>
-								{article.url && (
-									<>
-										<button
-											type="button"
-											onClick={() => handleFulltext(false)}
-											disabled={isFetchingFulltext || isRefreshingArticle}
-											title="轻量抓取原文正文"
-											className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
-										>
-											{isFetchingFulltext ? (
-												<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
-											) : (
-												<FileText className="h-3.5 w-3.5" />
-											)}
-											<span className="hidden lg:inline">抓全文</span>
-										</button>
-										<button
-											type="button"
-											onClick={() => handleFulltext(true)}
-											disabled={isFetchingFulltext || isRefreshingArticle}
-											title="使用 Cloudflare Browser Run 渲染抓取（适合 SPA / 动态网页）"
-											className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
-										>
-											<Globe className="h-3.5 w-3.5" />
-											<span className="hidden xl:inline">Browser</span>
-										</button>
-									</>
-								)}
-								<span className="mx-1 h-4 w-px bg-stone-200 dark:bg-stone-800" />
-							</>
+								{fetchPopover}
+							</div>
 						)}
 
 						<button
@@ -725,7 +1673,7 @@ export function ArticleReader({
 							onClick={handleSummarize}
 							disabled={isSummarizing}
 							title="生成 / 刷新 AI 摘要与推荐评分"
-							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition disabled:opacity-50 ${
+							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition active:scale-[0.97] disabled:opacity-50 ${
 								isSummarizing
 									? "bg-orange-500/12 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
 									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
@@ -743,8 +1691,12 @@ export function ArticleReader({
 							type="button"
 							onClick={() => handleTranslate(false)}
 							disabled={isTranslating}
-							title="原位保留排版流式双语翻译并缓存至 R2"
-							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition disabled:opacity-50 ${
+							title={
+								hasCachedTranslation && mode === "original"
+									? "已缓存双语译文，点击立即切换"
+									: "原位保留排版流式双语翻译并缓存至 R2"
+							}
+							className={`relative flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition active:scale-[0.97] disabled:opacity-50 ${
 								mode !== "original"
 									? "bg-sky-500/12 text-sky-700 ring-1 ring-sky-500/25 ring-inset dark:bg-sky-500/20 dark:text-sky-300 dark:ring-sky-400/30"
 									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
@@ -755,18 +1707,45 @@ export function ArticleReader({
 							) : (
 								<Languages className={`h-3.5 w-3.5 ${mode !== "original" ? "" : "text-sky-500"}`} />
 							)}
-							<span className="hidden lg:inline">{mode !== "original" ? "显示原文" : "双语翻译"}</span>
+							<span className="hidden lg:inline">{mode !== "original" ? "译文中" : "双语翻译"}</span>
+							{hasCachedTranslation && mode === "original" && !isTranslating && (
+								<span
+									aria-hidden="true"
+									className="h-1.5 w-1.5 rounded-full bg-sky-500"
+									title="已有缓存译文"
+								/>
+							)}
 						</button>
 
-						<span className="mx-1 h-4 w-px bg-stone-200 dark:bg-stone-800" />
+						<span className="mx-0.5 h-4 w-px bg-stone-200 dark:bg-stone-800" />
+
+						{tocItems.length >= 3 && (
+							<div className="relative" ref={desktopTocMenuRef}>
+								<button
+									type="button"
+									onClick={() => setActiveMenu((m) => (m === "toc" ? null : "toc"))}
+									title="文章目录导航"
+									aria-label="文章目录导航"
+									className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+										activeMenu === "toc"
+											? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
+											: "text-stone-500 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+									}`}
+								>
+									<List className="h-4 w-4" />
+								</button>
+								{tocPopover}
+							</div>
+						)}
 
 						<div className="relative" ref={desktopTypoMenuRef}>
 							<button
 								type="button"
-								onClick={() => setShowTypoMenu((v) => !v)}
-								title="阅读排版设置（字号 / 字体 / 宽度）"
-								className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-									showTypoMenu
+								onClick={() => setActiveMenu((m) => (m === "typo" ? null : "typo"))}
+								title="阅读排版与主题设置"
+								aria-label="阅读排版与主题设置"
+								className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+									activeMenu === "typo"
 										? "bg-stone-100 text-stone-900 dark:bg-stone-800 dark:text-stone-100"
 										: "text-stone-500 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 								}`}
@@ -782,167 +1761,261 @@ export function ArticleReader({
 								target="_blank"
 								rel="noopener noreferrer"
 								title="在新标签页打开原文 (o)"
-								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+								aria-label="在新标签页打开原文"
+								className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.97] dark:text-stone-400 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
 							>
 								<ExternalLink className="h-4 w-4" />
 							</a>
 						)}
 					</div>
 				</div>
+				<div className="reader-progress-track">
+					<div ref={progressFillDesktopRef} className="reader-progress-fill" style={{ transform: "scaleX(0)" }} />
+				</div>
 			</header>
 
 			{/* Scrollable Editorial Article Content */}
-			<div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10">
-				<article className={`mx-auto w-full ${articleMaxWidthClass} pb-24 transition-[max-width] duration-200`}>
+			<div ref={scrollContainerRef} className={`flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 ${surfaceClass}`}>
+				<article
+					key={article.id}
+					data-instant-switch={instantSwitch ? "true" : undefined}
+					className={`anim-fade-enter mx-auto w-full ${articleMaxWidthClass} pb-16 transition-[max-width] duration-200`}
+				>
 					{/* Title & Meta */}
 					<div className="mb-8">
-						<div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-stone-500 dark:text-stone-400">
+						<div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-[var(--reader-muted)]">
 							{article.feed_type === "newsletter" && (
-								<span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+								<span
+									className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${paperPalette.newsletterBadge}`}
+								>
 									<Mail className="h-3 w-3" /> Newsletter
 								</span>
 							)}
-							<span className="font-semibold text-stone-700 dark:text-stone-300">{article.feed_title}</span>
+							<span className="font-semibold text-[var(--reader-fg)]">{article.feed_title}</span>
 							{article.author && <span>· {article.author}</span>}
-							<span className="tabular-nums">· {new Date(article.published_at * 1000).toLocaleString("zh-CN")}</span>
-							{article.fulltext_status !== "rss" && (
-								<span className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium uppercase text-stone-500 dark:bg-stone-800 dark:text-stone-400">
-									{article.fulltext_status}
+							<span
+								className="tabular-nums"
+								title={new Date(article.published_at * 1000).toLocaleString("zh-CN")}
+							>
+								· {formatPublishedDate(article.published_at)}
+							</span>
+							{readingStats.wordCount > 0 && (
+								<span className="tabular-nums">
+									· 约 {readingStats.wordCount.toLocaleString()} 字（{readingStats.minutes} 分钟）
 								</span>
 							)}
+							{fulltextBadge &&
+								(article.fulltext_status === "failed" && article.url ? (
+									<button
+										type="button"
+										onClick={() => handleFulltext(true)}
+										disabled={isBusyFetching}
+										title="点击尝试使用 Browser Run 重新抓取全文"
+										className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${fulltextBadge.tone}`}
+									>
+										{fulltextBadge.label} · 点此重试
+									</button>
+								) : (
+									<span className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${fulltextBadge.tone}`}>
+										{fulltextBadge.label}
+									</span>
+								))}
 						</div>
 
-						<h1 className="text-2xl leading-[1.32] font-bold tracking-tight text-stone-900 sm:text-[30px] dark:text-stone-50">
+						<h1
+							ref={titleRef}
+							style={headingFontStyle}
+							className={`${titleSizeClass} leading-[1.3] font-bold tracking-tight text-balance text-[var(--reader-heading)]`}
+						>
 							{article.url ? (
 								<a
 									href={article.url}
 									target="_blank"
 									rel="noopener noreferrer"
-									className="transition hover:text-orange-600 dark:hover:text-orange-400"
+									className="transition hover:text-[var(--reader-accent)]"
 								>
-									{article.title_zh || article.title}
+									{displayTitle}
 								</a>
 							) : (
-								article.title_zh || article.title
+								displayTitle
 							)}
 						</h1>
 
 						{article.title_zh && article.title_zh !== article.title && (
-							<p className="mt-2 text-[15px] leading-relaxed text-stone-500 dark:text-stone-400">{article.title}</p>
+							<p
+								style={headingFontStyle}
+								className={`mt-2 ${subtitleSizeClass} leading-relaxed text-[var(--reader-muted)]`}
+							>
+								{article.title}
+							</p>
 						)}
 					</div>
 
-					{/* AI Insight Card */}
-					{(article.ai_tldr || article.ai_status === "processing" || article.ai_status === "failed") && (
-						<div className="mb-8 rounded-2xl border border-orange-200/70 bg-orange-50/55 p-5 dark:border-orange-500/20 dark:bg-orange-950/20">
-							<div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-								<div className="flex items-center gap-2 text-xs font-semibold text-orange-700 dark:text-orange-300">
-									<Sparkles className="h-4 w-4 shrink-0" />
-									<span>AI 核心解读</span>
+					{/* AI Insight Card (collapsible + skeleton loading + inline retry + clickable tags) */}
+					{showAiCard && (
+						<section className={`mb-8 rounded-2xl border p-4 sm:p-5 ${paperPalette.aiCard}`}>
+							<div className="flex flex-wrap items-center justify-between gap-2">
+								<button
+									type="button"
+									onClick={toggleAiCollapsed}
+									aria-expanded={!aiCollapsed}
+									className={`flex items-center gap-2 text-xs font-semibold transition ${paperPalette.aiHeaderBtn}`}
+								>
+									{isSummarizing ? (
+										<Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+									) : (
+										<Sparkles className="h-4 w-4 shrink-0" />
+									)}
+									<span>{isSummarizing ? "正在生成 AI 核心解读…" : "AI 核心解读"}</span>
 									{article.ai_score !== null && (
 										<span className="rounded-full bg-orange-500 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white">
 											推荐度 {article.ai_score}/5
 										</span>
 									)}
-								</div>
+									<ChevronDown
+										className={`h-3.5 w-3.5 opacity-70 transition-transform duration-200 ${
+											aiCollapsed ? "-rotate-90" : "rotate-0"
+										}`}
+									/>
+								</button>
+
 								{article.ai_tags.length > 0 && (
 									<div className="flex flex-wrap gap-1.5">
-										{article.ai_tags.map((tag) => (
-											<span
-												key={tag}
-												className="rounded-md bg-white/85 px-2 py-0.5 text-[11px] text-stone-600 dark:bg-stone-800/90 dark:text-stone-300"
-											>
-												#{tag}
-											</span>
-										))}
+										{article.ai_tags.map((tag) =>
+											onSearchTag ? (
+												<button
+													key={tag}
+													type="button"
+													onClick={() => onSearchTag(tag)}
+													title={`搜索包含「${tag}」的文章`}
+													className={`rounded-md px-2 py-0.5 text-[11px] transition active:scale-[0.97] ${paperPalette.aiTagBtn}`}
+												>
+													#{tag}
+												</button>
+											) : (
+												<span key={tag} className={`rounded-md px-2 py-0.5 text-[11px] ${paperPalette.aiTagStatic}`}>
+													#{tag}
+												</span>
+											),
+										)}
 									</div>
 								)}
 							</div>
 
-							{article.ai_tldr ? (
-								<>
-									<p className="text-[15px] leading-[1.7] font-medium text-stone-800 dark:text-stone-100">
-										{article.ai_tldr}
-									</p>
-									{article.ai_points.length > 0 && (
-										<ul className="mt-3.5 space-y-2 border-t border-orange-200/60 pt-3.5 text-[13.5px] leading-[1.65] text-stone-700 dark:border-orange-500/20 dark:text-stone-300">
-											{article.ai_points.map((pt, i) => (
-												<li key={i} className="flex gap-2.5">
-													<span className="mt-0.5 shrink-0 font-bold text-orange-500">•</span>
-													<span>{pt}</span>
-												</li>
-											))}
-										</ul>
+							{!aiCollapsed && (
+								<div className="mt-3">
+									{isSummarizing && !article.ai_tldr ? (
+										<div className="animate-pulse space-y-2.5 pt-1">
+											<div className={`h-4 w-full rounded ${paperPalette.aiSkeletonBar}`} />
+											<div className={`h-4 w-4/5 rounded ${paperPalette.aiSkeletonBar}`} />
+											<div className={`mt-3 space-y-2 border-t pt-3 ${paperPalette.aiPointsBorder}`}>
+												<div className={`h-3.5 w-11/12 rounded ${paperPalette.aiSkeletonBar}`} />
+												<div className={`h-3.5 w-3/4 rounded ${paperPalette.aiSkeletonBar}`} />
+											</div>
+										</div>
+									) : article.ai_tldr ? (
+										<div className={isSummarizing ? "opacity-60 transition-opacity" : ""}>
+											<p className="text-[15px] leading-[1.7] font-medium text-[var(--reader-heading)]">
+												{article.ai_tldr}
+											</p>
+											{article.ai_points.length > 0 && (
+												<ul
+													className={`mt-3.5 space-y-2 border-t pt-3.5 text-[13.5px] leading-[1.65] text-[var(--reader-fg)] ${paperPalette.aiPointsBorder}`}
+												>
+													{article.ai_points.map((pt, i) => (
+														<li key={i} className="flex gap-2.5">
+															<span className="mt-0.5 shrink-0 font-bold text-orange-500">•</span>
+															<span>{pt}</span>
+														</li>
+													))}
+												</ul>
+											)}
+										</div>
+									) : article.ai_status === "failed" ? (
+										<div className={`flex flex-wrap items-center justify-between gap-2 text-xs ${paperPalette.aiErrorText}`}>
+											<span>AI 摘要失败：{article.ai_error || "请检查模型配置后重试"}</span>
+											<button
+												type="button"
+												onClick={handleSummarize}
+												disabled={isSummarizing}
+												className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.aiRetryBtn}`}
+											>
+												<RotateCw className="h-3 w-3" />
+												<span>重试</span>
+											</button>
+										</div>
+									) : (
+										<div className="animate-pulse space-y-2 pt-1">
+											<div className={`h-3.5 w-5/6 rounded ${paperPalette.aiSkeletonBar}`} />
+											<div className={`h-3.5 w-2/3 rounded ${paperPalette.aiSkeletonBar}`} />
+										</div>
 									)}
-								</>
-							) : article.ai_status === "failed" ? (
-								<p className="text-xs text-red-600 dark:text-red-400">AI 摘要失败：{article.ai_error}</p>
-							) : (
-								<p className="text-xs text-stone-500">正在生成 AI 摘要…</p>
+								</div>
 							)}
-						</div>
+						</section>
 					)}
 
-					{/* Translation Control Bar (shown while translating or when translation view is active) */}
+					{/* Sticky Translation Control Bar (stays reachable while reading mid-article) */}
 					{(mode !== "original" || isTranslating) && (
-						<div className="mb-6 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-sky-200/80 bg-sky-50/60 px-3.5 py-2.5 text-xs text-sky-800 dark:border-sky-500/25 dark:bg-sky-950/25 dark:text-sky-200">
-							<div className="flex items-center gap-2 tabular-nums">
-								{isTranslating && <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />}
-								<span>
-									{isTranslating && translateProgress
-										? `正在原位流式翻译 (${translateProgress.current} / ${translateProgress.total})…`
-										: isLegacyBilingualView
-											? `旧版纯文本缓存（共 ${legacySegments.length} 段）`
-											: `原位保留排版（已翻译 ${translatedBlockCount} 块${article.translation?.model ? ` · ${article.translation.model}` : ""}）`}
-								</span>
+						<div className={`sticky top-2 z-10 mb-6 overflow-hidden rounded-xl border shadow-xs backdrop-blur-md ${paperPalette.trBar}`}>
+							<div className={`flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2 text-xs ${paperPalette.trBarText}`}>
+								<div className="flex min-w-0 items-center gap-2 tabular-nums">
+									{isTranslating && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-500" />}
+									<span className="truncate">
+										{isTranslating && translateProgress
+											? `正在原位流式翻译 (${translateProgress.current} / ${translateProgress.total})…`
+											: isLegacyBilingualView
+												? `旧版纯文本缓存（共 ${legacySegments.length} 段）`
+												: `原位双语（${translatedBlockCount} 块${article.translation?.model ? ` · ${article.translation.model}` : ""}）`}
+									</span>
+								</div>
+
+								<div className="flex shrink-0 items-center gap-2">
+									{!isLegacyBilingualView && (
+										<SegmentedControl<ReadingMode>
+											ariaLabel="译文显示模式"
+											size="xs"
+											className="w-44"
+											value={mode}
+											onChange={updateReadingMode}
+											options={[
+												{ value: "original", label: "原文" },
+												{ value: "bilingual", label: "双语" },
+												{ value: "translated", label: "仅译文" },
+											]}
+										/>
+									)}
+
+									{!isTranslating && (
+										<button
+											type="button"
+											onClick={() => handleTranslate(true)}
+											className={`shrink-0 font-medium underline underline-offset-2 transition ${paperPalette.trRetranslateBtn}`}
+										>
+											{isLegacyBilingualView ? "升级原位翻译" : "重译"}
+										</button>
+									)}
+								</div>
 							</div>
 
-							<div className="flex items-center gap-2">
-								{!isLegacyBilingualView && (
-									<div className="inline-flex rounded-lg bg-white/85 p-0.5 ring-1 ring-sky-200/70 dark:bg-stone-900/80 dark:ring-sky-500/25">
-										{(
-											[
-												["original", "原文"],
-												["bilingual", "双语"],
-												["translated", "仅译文"],
-											] as const
-										).map(([val, label]) => (
-											<button
-												key={val}
-												type="button"
-												onClick={() => setMode(val)}
-												className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-													mode === val
-														? "bg-sky-500 text-white shadow-xs"
-														: "text-stone-600 hover:text-stone-900 dark:text-stone-300 dark:hover:text-stone-100"
-												}`}
-											>
-												{label}
-											</button>
-										))}
-									</div>
-								)}
-
-								{!isTranslating && (
-									<button
-										type="button"
-										onClick={() => handleTranslate(true)}
-										className="shrink-0 font-medium underline underline-offset-2 transition hover:text-sky-600 dark:hover:text-sky-100"
-									>
-										{isLegacyBilingualView ? "升级为原位排版翻译" : "重新翻译"}
-									</button>
-								)}
-							</div>
+							{isTranslating && (
+								<div className={`h-0.5 w-full ${paperPalette.trProgressTrack}`}>
+									<div
+										className="h-full origin-left bg-sky-500 transition-transform duration-200"
+										style={{ transform: `scaleX(${translatePercent})` }}
+									/>
+								</div>
+							)}
 						</div>
 					)}
 
 					{/* Reading Body: In-Place Preserved DOM (Original / Bilingual / Translated) or Legacy V1 Fallback */}
 					{isLegacyBilingualView ? (
-						<div className="divide-y divide-stone-100 dark:divide-stone-800/80">
+						<div className="divide-y divide-[var(--reader-border)]">
 							{legacySegments.map((seg, idx) => (
 								<div key={idx} className="py-5 first:pt-1">
-									<p className="text-[14.5px] leading-[1.75] text-stone-500 dark:text-stone-400">{seg.original}</p>
-									<p className="mt-3 border-l-2 border-orange-300/80 pl-3.5 text-[16px] leading-[1.85] text-stone-900 dark:border-orange-500/50 dark:text-stone-100">
+									<p className="text-[14.5px] leading-[1.75] text-[var(--reader-muted)]">{seg.original}</p>
+									<p className="mt-3 border-l-2 border-[var(--reader-tr-border)] pl-3.5 text-[16px] leading-[1.85] text-[var(--reader-tr-fg)]">
 										{seg.translated}
 									</p>
 								</div>
@@ -956,81 +2029,276 @@ export function ArticleReader({
 							dangerouslySetInnerHTML={{ __html: baseNormalizedHtml }}
 						/>
 					)}
+
+					{/* End-of-Article Continuation Footer */}
+					<div className="mt-14 border-t border-[var(--reader-border)] pt-7">
+						<div className="flex flex-wrap items-center justify-between gap-3">
+							<div className="flex items-center gap-1.5">
+								<button
+									type="button"
+									onClick={() => onToggleRead(article)}
+									className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--reader-border)] px-3 text-xs font-medium text-[var(--reader-fg)] transition hover:bg-[var(--reader-surface)] active:scale-[0.97]"
+								>
+									{article.is_read ? (
+										<CircleCheck className="h-3.5 w-3.5 text-emerald-500" />
+									) : (
+										<Circle className="h-3.5 w-3.5" />
+									)}
+									<span>{article.is_read ? "已读" : "标为已读"}</span>
+								</button>
+								<button
+									type="button"
+									onClick={() => onToggleStar(article)}
+									className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition active:scale-[0.97] ${
+										article.is_starred
+											? paperPalette.starredEndBtn
+											: "border-[var(--reader-border)] text-[var(--reader-fg)] hover:bg-[var(--reader-surface)]"
+									}`}
+								>
+									<Star className={`h-3.5 w-3.5 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
+									<span>{article.is_starred ? "已收藏" : "收藏"}</span>
+								</button>
+								{article.url && (
+									<a
+										href={article.url}
+										target="_blank"
+										rel="noopener noreferrer"
+										className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--reader-border)] px-3 text-xs font-medium text-[var(--reader-fg)] transition hover:bg-[var(--reader-surface)] active:scale-[0.97]"
+									>
+										<ExternalLink className="h-3.5 w-3.5" />
+										<span>查看原文</span>
+									</a>
+								)}
+							</div>
+
+							{canGoNext && (
+								<button
+									type="button"
+									onClick={handleNextAction}
+									className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-500 px-4 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 active:scale-[0.97]"
+								>
+									<Check className="h-3.5 w-3.5" />
+									<span>{article.is_read ? "继续读下一篇" : "标为已读并读下一篇"}</span>
+									<ArrowRight className="h-3.5 w-3.5" />
+								</button>
+							)}
+						</div>
+
+						{(canGoPrev || canGoNext) && (
+							<div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+								{canGoPrev ? (
+									<button
+										type="button"
+										onClick={handlePrevAction}
+										className="group flex flex-col items-start rounded-xl border border-[var(--reader-border)] px-3.5 py-3 text-left transition hover:bg-[var(--reader-surface)] active:scale-[0.99]"
+									>
+										<span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--reader-muted)]">
+											<ChevronLeft className="h-3.5 w-3.5" />
+											上一篇
+										</span>
+										<span className="mt-1 line-clamp-1 text-xs font-semibold text-[var(--reader-heading)]">
+											{prevArticle?.title || "阅读上一篇文章"}
+										</span>
+									</button>
+								) : (
+									<div className="hidden sm:block" />
+								)}
+
+								{canGoNext && (
+									<button
+										type="button"
+										onClick={handleNextAction}
+										className="group flex flex-col items-end rounded-xl border border-[var(--reader-border)] px-3.5 py-3 text-right transition hover:border-orange-400/60 hover:bg-[var(--reader-surface)] active:scale-[0.99]"
+									>
+										<span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--reader-accent)]">
+											下一篇
+											<ChevronRight className="h-3.5 w-3.5" />
+										</span>
+										<span className="mt-1 line-clamp-1 text-xs font-semibold text-[var(--reader-heading)] group-hover:text-[var(--reader-accent)]">
+											{nextArticle?.title || "阅读下一篇文章"}
+										</span>
+										{nextArticle?.feed_title && (
+											<span className="mt-0.5 truncate text-[10px] text-[var(--reader-muted)]">
+												{nextArticle.feed_title}
+											</span>
+										)}
+									</button>
+								)}
+							</div>
+						)}
+					</div>
 				</article>
 			</div>
 
-			{/* Fullscreen Image Lightbox */}
-			{lightboxImage && (
+			{/* Fullscreen Multi-Image Gallery Lightbox */}
+			{lightboxPresence.mounted && currentLightboxImg && (
 				<div
 					role="dialog"
 					aria-modal="true"
 					aria-label="放大查看图片"
-					onClick={() => setLightboxImage(null)}
-					className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 backdrop-blur-xs"
+					onClick={() => {
+						setLightboxIndex(null);
+						setLightboxZoomed(false);
+					}}
+					className={`fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/88 p-4 backdrop-blur-xs ${
+						lightboxPresence.state === "exiting" ? "anim-backdrop-exit" : "anim-backdrop-enter"
+					}`}
 				>
-					<button
-						type="button"
-						onClick={() => setLightboxImage(null)}
-						aria-label="关闭大图预览"
-						className="absolute top-4 right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
-					>
-						<X className="h-5 w-5" />
-					</button>
-					<img
-						src={lightboxImage.src}
-						alt={lightboxImage.alt}
+					{/* Lightbox Top Bar */}
+					<div
 						onClick={(e) => e.stopPropagation()}
-						className="max-h-[86vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
-					/>
-					{lightboxImage.alt && (
-						<p className="mt-3 max-w-xl text-center text-xs text-stone-300">{lightboxImage.alt}</p>
+						className="safe-top absolute top-0 right-0 left-0 flex items-center justify-between px-4 py-3 text-white"
+					>
+						<div className="rounded-full bg-white/12 px-3 py-1 text-xs font-medium tabular-nums">
+							{galleryImages.length > 1 ? `${activeLightboxIdx + 1} / ${galleryImages.length}` : "图片预览"}
+						</div>
+						<div className="flex items-center gap-1.5">
+							<button
+								type="button"
+								onClick={() => setLightboxZoomed((z) => !z)}
+								aria-label={lightboxZoomed ? "还原图片大小" : "放大图片"}
+								className="flex h-9 w-9 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/25 active:scale-[0.95]"
+							>
+								{lightboxZoomed ? <ZoomOut className="h-4.5 w-4.5" /> : <ZoomIn className="h-4.5 w-4.5" />}
+							</button>
+							{currentLightboxImg.originalSrc && (
+								<a
+									href={currentLightboxImg.originalSrc}
+									target="_blank"
+									rel="noopener noreferrer"
+									aria-label="在新标签页打开原图"
+									title="打开原图"
+									className="flex h-9 w-9 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/25 active:scale-[0.95]"
+								>
+									<ExternalLink className="h-4.5 w-4.5" />
+								</a>
+							)}
+							<button
+								type="button"
+								onClick={() => {
+									setLightboxIndex(null);
+									setLightboxZoomed(false);
+								}}
+								aria-label="关闭大图预览"
+								className="flex h-9 w-9 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/25 active:scale-[0.95]"
+							>
+								<X className="h-5 w-5" />
+							</button>
+						</div>
+					</div>
+
+					{/* Prev / Next Gallery Arrows */}
+					{galleryImages.length > 1 && (
+						<>
+							<button
+								type="button"
+								onClick={(e) => {
+									e.stopPropagation();
+									setLightboxZoomed(false);
+									setLightboxIndex((prev) =>
+										prev === null ? null : (prev - 1 + galleryImages.length) % galleryImages.length,
+									);
+								}}
+								aria-label="上一张图片"
+								className="absolute left-3 z-10 flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/25 active:scale-[0.95] sm:left-5"
+							>
+								<ChevronLeft className="h-5 w-5" />
+							</button>
+							<button
+								type="button"
+								onClick={(e) => {
+									e.stopPropagation();
+									setLightboxZoomed(false);
+									setLightboxIndex((prev) => (prev === null ? null : (prev + 1) % galleryImages.length));
+								}}
+								aria-label="下一张图片"
+								className="absolute right-3 z-10 flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/25 active:scale-[0.95] sm:right-5"
+							>
+								<ChevronRight className="h-5 w-5" />
+							</button>
+						</>
+					)}
+
+					<div
+						onClick={(e) => e.stopPropagation()}
+						className={`flex max-h-[82vh] max-w-[92vw] items-center justify-center overflow-auto ${
+							lightboxPresence.state === "exiting" ? "anim-modal-exit" : "anim-modal-enter"
+						}`}
+					>
+						<img
+							src={currentLightboxImg.src}
+							alt={currentLightboxImg.alt}
+							onDoubleClick={() => setLightboxZoomed((z) => !z)}
+							className={`rounded-xl object-contain shadow-2xl transition-transform duration-200 ${
+								lightboxZoomed ? "max-h-none max-w-none scale-150 cursor-zoom-out" : "max-h-[80vh] max-w-[90vw] cursor-zoom-in"
+							}`}
+						/>
+					</div>
+
+					{currentLightboxImg.caption && (
+						<p
+							onClick={(e) => e.stopPropagation()}
+							className="mt-3 max-w-2xl text-center text-xs leading-relaxed text-stone-300"
+						>
+							{currentLightboxImg.caption}
+						</p>
 					)}
 				</div>
 			)}
 
 			{/* Mobile Thumb-Friendly Bottom Action Bar */}
-			<footer className="safe-bottom shrink-0 border-t border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
+			<footer className={`safe-bottom shrink-0 border-t backdrop-blur-md md:hidden ${HEADER_CHROME_CLASS}`}>
 				<div className="grid grid-cols-6 gap-0.5 px-1.5 py-1.5">
 					<button
 						type="button"
 						onClick={() => onToggleRead(article)}
-						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 transition active:scale-[0.95] active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 					>
-						{article.is_read ? <CircleCheck className="h-4 w-4 text-emerald-500" /> : <Circle className="h-4 w-4" />}
+						<span key={readPopKey} className={readPopKey > 0 ? "inline-flex anim-icon-pop" : "inline-flex"}>
+							{article.is_read ? <CircleCheck className="h-4 w-4 text-emerald-500" /> : <Circle className="h-4 w-4" />}
+						</span>
 						<span>{article.is_read ? "已读" : "未读"}</span>
 					</button>
 					<button
 						type="button"
 						onClick={() => onToggleStar(article)}
-						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 transition active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
+						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 transition active:scale-[0.95] active:bg-stone-100 dark:text-stone-300 dark:active:bg-stone-800"
 					>
-						<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
+						<span key={starPopKey} className={starPopKey > 0 ? "inline-flex anim-icon-pop" : "inline-flex"}>
+							<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
+						</span>
 						<span>收藏</span>
 					</button>
 					<button
 						type="button"
 						onClick={() => onToggleDislike(article)}
-						className={`flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition active:bg-stone-100 dark:active:bg-stone-800 ${
+						className={`flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition active:scale-[0.95] active:bg-stone-100 dark:active:bg-stone-800 ${
 							article.is_disliked ? "text-rose-600 dark:text-rose-400" : "text-stone-600 dark:text-stone-300"
 						}`}
 					>
-						<ThumbsDown className={`h-4 w-4 ${article.is_disliked ? "fill-rose-500 text-rose-500" : ""}`} />
+						<span key={dislikePopKey} className={dislikePopKey > 0 ? "inline-flex anim-icon-pop" : "inline-flex"}>
+							<ThumbsDown className={`h-4 w-4 ${article.is_disliked ? "fill-rose-500 text-rose-500" : ""}`} />
+						</span>
 						<span>无感</span>
 					</button>
 					<button
 						type="button"
 						onClick={() => handleFulltext(false)}
-						disabled={!article.url || isFetchingFulltext}
-						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 transition active:bg-stone-100 disabled:opacity-40 dark:text-stone-300 dark:active:bg-stone-800"
+						disabled={!article.url || isBusyFetching}
+						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-stone-600 transition active:scale-[0.95] active:bg-stone-100 disabled:opacity-40 dark:text-stone-300 dark:active:bg-stone-800"
 					>
-						{isFetchingFulltext ? <Loader2 className="h-4 w-4 animate-spin text-orange-500" /> : <FileText className="h-4 w-4" />}
+						{isFetchingFulltext ? (
+							<Loader2 className="h-4 w-4 animate-spin text-orange-500" />
+						) : (
+							<FileText className="h-4 w-4" />
+						)}
 						<span>抓全文</span>
 					</button>
 					<button
 						type="button"
 						onClick={handleSummarize}
 						disabled={isSummarizing}
-						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-orange-600 transition active:bg-orange-50 disabled:opacity-40 dark:text-orange-400 dark:active:bg-stone-800"
+						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-orange-600 transition active:scale-[0.95] active:bg-orange-50 disabled:opacity-40 dark:text-orange-400 dark:active:bg-stone-800"
 					>
 						{isSummarizing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
 						<span>AI 摘要</span>
@@ -1039,12 +2307,12 @@ export function ArticleReader({
 						type="button"
 						onClick={() => handleTranslate(false)}
 						disabled={isTranslating}
-						className={`flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition active:bg-sky-50 disabled:opacity-40 dark:active:bg-stone-800 ${
+						className={`flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition active:scale-[0.95] active:bg-sky-50 disabled:opacity-40 dark:active:bg-stone-800 ${
 							mode !== "original" ? "text-sky-600 dark:text-sky-400" : "text-stone-600 dark:text-stone-300"
 						}`}
 					>
 						{isTranslating ? <Loader2 className="h-4 w-4 animate-spin text-sky-500" /> : <Languages className="h-4 w-4" />}
-						<span>{mode !== "original" ? "原文" : "翻译"}</span>
+						<span>{mode !== "original" ? "译文" : "翻译"}</span>
 					</button>
 				</div>
 			</footer>

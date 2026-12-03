@@ -1,11 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+	AlertCircle,
 	BookOpen,
 	Check,
 	Clock,
 	Copy,
 	Download,
 	Filter,
+	FolderPlus,
 	Loader2,
 	Mail,
 	Plus,
@@ -17,7 +19,17 @@ import {
 	X,
 	Zap,
 } from "lucide-react";
-import { useState } from "react";
+import {
+	createContext,
+	useCallback,
+	useContext,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import type {
 	AppSettings,
 	DailyAiUsage,
@@ -33,6 +45,13 @@ import type {
 	ProfileEvolutionSuggestion,
 } from "../../shared/types";
 import { api, type Capabilities, formatRelativeTime } from "../lib/api";
+import { prefersReducedMotion, usePresence } from "../lib/motion";
+import { ConfirmDialog, SegmentedControl } from "./ui";
+
+const MODAL_EXIT_MS = 160;
+
+const FOCUSABLE_SELECTOR =
+	'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const FEED_TIER_OPTIONS: Array<{ value: FeedTier; label: string }> = [
 	{ value: "core", label: "核心必读（全部文章优先进入主未读流）" },
@@ -60,50 +79,382 @@ function formatNextFetchEta(nextFetchAt: number | null | undefined): string {
 	return remMin > 0 ? `约 ${hours} 小时 ${remMin} 分钟后` : `约 ${hours} 小时后`;
 }
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+	return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+		if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+		return el.getClientRects().length > 0;
+	});
+}
+
+/**
+ * Allows conditionally-mounted modals (without an external `open` prop)
+ * to play their full exit animation before notifying parent to unmount.
+ */
+function useSelfAnimatedModal(onClose: () => void) {
+	const [open, setOpen] = useState(true);
+	const closingRef = useRef(false);
+	const timerRef = useRef<number | null>(null);
+
+	useEffect(() => {
+		return () => {
+			if (timerRef.current !== null) {
+				window.clearTimeout(timerRef.current);
+			}
+		};
+	}, []);
+
+	const closeAnimated = useCallback(() => {
+		if (closingRef.current) return;
+		closingRef.current = true;
+		setOpen(false);
+
+		if (prefersReducedMotion()) {
+			onClose();
+			return;
+		}
+
+		timerRef.current = window.setTimeout(() => {
+			onClose();
+		}, MODAL_EXIT_MS);
+	}, [onClose]);
+
+	return { open, closeAnimated };
+}
+
+const ModalCloseContext = createContext<(() => void) | null>(null);
+
 const labelClass = "mb-1.5 block text-xs font-medium text-stone-600 dark:text-stone-300";
 const inputClass =
-	"h-10 w-full rounded-xl border border-stone-200/90 bg-stone-50/80 px-3.5 text-sm text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20";
+	"h-10 w-full rounded-xl border border-stone-200/90 bg-stone-50/80 px-3.5 text-sm text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 disabled:opacity-60 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20";
 const checkboxBoxClass =
 	"space-y-2.5 rounded-xl border border-stone-200/70 bg-stone-50/70 p-3.5 text-[13px] leading-snug text-stone-700 dark:border-stone-800/80 dark:bg-stone-800/50 dark:text-stone-300";
 const primaryBtnClass =
-	"flex h-9 items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-4 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:opacity-50";
+	"flex h-9 items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-4 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50";
 const secondaryBtnClass =
-	"flex h-9 items-center justify-center rounded-xl px-4 text-xs font-semibold text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-stone-100";
+	"flex h-9 items-center justify-center rounded-xl px-4 text-xs font-semibold text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-stone-100";
+
+function ModalCancelButton({
+	children = "取消",
+	disabled = false,
+}: {
+	children?: React.ReactNode;
+	disabled?: boolean;
+}) {
+	const requestClose = useContext(ModalCloseContext);
+	return (
+		<button
+			type="button"
+			disabled={disabled}
+			onClick={() => requestClose?.()}
+			className={secondaryBtnClass}
+		>
+			{children}
+		</button>
+	);
+}
 
 function ModalShell({
+	open = true,
 	title,
+	headerBadge,
 	onClose,
 	maxWidthClass = "max-w-lg",
+	dirty = false,
+	busy = false,
+	disableEscape = false,
 	children,
 }: {
+	open?: boolean;
 	title: string;
+	headerBadge?: React.ReactNode;
 	onClose: () => void;
 	maxWidthClass?: string;
+	dirty?: boolean;
+	busy?: boolean;
+	disableEscape?: boolean;
 	children: React.ReactNode;
 }) {
+	const titleId = useId();
+	const { mounted, state } = usePresence(open, MODAL_EXIT_MS);
+	const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+
+	const panelRef = useRef<HTMLDivElement | null>(null);
+	const previousFocusRef = useRef<HTMLElement | null>(
+		open && typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+			? document.activeElement
+			: null,
+	);
+	const wasOpenRef = useRef(false);
+
+	const requestClose = useCallback(() => {
+		if (busy) return;
+		if (dirty) {
+			setConfirmDiscardOpen(true);
+			return;
+		}
+		onClose();
+	}, [busy, dirty, onClose]);
+
+	// Reset discard confirmation if modal closes externally
+	useEffect(() => {
+		if (!open) {
+			setConfirmDiscardOpen(false);
+		}
+	}, [open]);
+
+	// Capture trigger focus on open and restore on close
+	useLayoutEffect(() => {
+		if (open && !wasOpenRef.current) {
+			wasOpenRef.current = true;
+			if (!previousFocusRef.current && typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+				previousFocusRef.current = document.activeElement;
+			}
+		} else if (!open && wasOpenRef.current) {
+			wasOpenRef.current = false;
+			const prev = previousFocusRef.current;
+			previousFocusRef.current = null;
+			if (prev && prev.isConnected) {
+				prev.focus({ preventScroll: true });
+			}
+		}
+	}, [open]);
+
+	// Restore focus on unmount if closed abruptly
+	useEffect(() => {
+		return () => {
+			const prev = previousFocusRef.current;
+			previousFocusRef.current = null;
+			if (prev && prev.isConnected) {
+				prev.focus({ preventScroll: true });
+			}
+		};
+	}, []);
+
+	// Move focus inside dialog when mounted and open
+	useEffect(() => {
+		if (!open || !mounted) return;
+		const frame = window.requestAnimationFrame(() => {
+			const panel = panelRef.current;
+			if (!panel) return;
+			const autoFocusEl = panel.querySelector<HTMLElement>("[data-autofocus]:not([disabled])");
+			if (autoFocusEl) {
+				autoFocusEl.focus({ preventScroll: true });
+				return;
+			}
+			if (panel.contains(document.activeElement)) return;
+			const focusables = getFocusableElements(panel);
+			if (focusables.length > 0) {
+				focusables[0].focus({ preventScroll: true });
+			} else {
+				panel.focus({ preventScroll: true });
+			}
+		});
+		return () => window.cancelAnimationFrame(frame);
+	}, [open, mounted]);
+
+	// Escape to close & Tab focus trap (capture phase so dirty guard takes precedence over global shortcuts)
+	useEffect(() => {
+		if (!open || !mounted || confirmDiscardOpen || disableEscape) return;
+
+		const handleKeyDown = (e: KeyboardEvent) => {
+			if (e.isComposing) return;
+
+			if (e.key === "Escape") {
+				e.preventDefault();
+				e.stopPropagation();
+				requestClose();
+				return;
+			}
+
+			if (e.key === "Tab") {
+				const panel = panelRef.current;
+				if (!panel) return;
+				const focusables = getFocusableElements(panel);
+				if (focusables.length === 0) {
+					e.preventDefault();
+					panel.focus({ preventScroll: true });
+					return;
+				}
+				const first = focusables[0];
+				const last = focusables[focusables.length - 1];
+				const active = document.activeElement as HTMLElement | null;
+
+				if (e.shiftKey) {
+					if (!active || active === first || !panel.contains(active)) {
+						e.preventDefault();
+						last.focus();
+					}
+				} else {
+					if (!active || active === last || !panel.contains(active)) {
+						e.preventDefault();
+						first.focus();
+					}
+				}
+			}
+		};
+
+		window.addEventListener("keydown", handleKeyDown, true);
+		return () => window.removeEventListener("keydown", handleKeyDown, true);
+	}, [open, mounted, confirmDiscardOpen, disableEscape, requestClose]);
+
+	if (!mounted && !confirmDiscardOpen) return null;
+
+	const isExiting = state === "exiting";
+	const backdropAnimClass = isExiting ? "anim-backdrop-exit" : "anim-backdrop-enter";
+	const panelAnimClass = isExiting
+		? "anim-sheet-exit sm:anim-modal-exit"
+		: "anim-sheet-enter sm:anim-modal-enter";
+
 	return (
-		<div
-			className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs sm:items-center sm:p-4"
-			onClick={onClose}
-		>
-			<div
-				className={`safe-bottom max-h-[90dvh] w-full ${maxWidthClass} overflow-y-auto rounded-t-2xl border border-stone-200/80 bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6 dark:border-stone-800 dark:bg-stone-900`}
-				onClick={(e) => e.stopPropagation()}
-			>
-				<div className="mb-5 flex items-center justify-between gap-3 border-b border-stone-100 pb-4 dark:border-stone-800/80">
-					<h3 className="text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">{title}</h3>
-					<button
-						type="button"
-						onClick={onClose}
-						aria-label="关闭弹窗"
-						className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-400 transition hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+		<>
+			{mounted && (
+				<div
+					className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs sm:items-center sm:p-4 ${backdropAnimClass}`}
+					onClick={requestClose}
+				>
+					<div
+						ref={panelRef}
+						role="dialog"
+						aria-modal="true"
+						aria-labelledby={titleId}
+						tabIndex={-1}
+						className={`safe-bottom max-h-[90dvh] w-full ${maxWidthClass} overflow-y-auto overscroll-contain rounded-t-2xl border border-stone-200/80 bg-white p-5 shadow-2xl outline-none sm:rounded-2xl sm:p-6 dark:border-stone-800 dark:bg-stone-900 ${panelAnimClass}`}
+						onClick={(e) => e.stopPropagation()}
 					>
-						<X className="h-4 w-4" />
+						<div className="mb-5 flex items-center justify-between gap-3 border-b border-stone-100 pb-4 dark:border-stone-800/80">
+							<div className="flex min-w-0 flex-wrap items-center gap-2">
+								<h3 id={titleId} className="truncate text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">
+									{title}
+								</h3>
+								{headerBadge}
+							</div>
+							<button
+								type="button"
+								onClick={requestClose}
+								disabled={busy}
+								aria-label="关闭弹窗"
+								className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-400 transition hover:bg-stone-100 hover:text-stone-700 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+							>
+								<X className="h-4 w-4" />
+							</button>
+						</div>
+						<ModalCloseContext.Provider value={requestClose}>{children}</ModalCloseContext.Provider>
+					</div>
+				</div>
+			)}
+
+			<ConfirmDialog
+				open={confirmDiscardOpen}
+				title="放弃未保存的修改？"
+				description="当前表单包含尚未保存的变更，关闭后这些修改将会丢失。"
+				confirmLabel="放弃修改"
+				cancelLabel="继续编辑"
+				destructive
+				onConfirm={() => {
+					setConfirmDiscardOpen(false);
+					onClose();
+				}}
+				onCancel={() => setConfirmDiscardOpen(false)}
+			/>
+		</>
+	);
+}
+
+export function CreateFolderModal({
+	open,
+	onClose,
+	onCreated,
+}: {
+	open: boolean;
+	onClose: () => void;
+	onCreated: (name: string) => Promise<void> | void;
+}) {
+	const [name, setName] = useState("");
+	const [submitting, setSubmitting] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const inputRef = useRef<HTMLInputElement | null>(null);
+
+	useEffect(() => {
+		if (open) {
+			setName("");
+			setError(null);
+			setSubmitting(false);
+		}
+	}, [open]);
+
+	const handleSubmit = async (e: React.FormEvent) => {
+		e.preventDefault();
+		const trimmed = name.trim();
+		if (!trimmed) {
+			setError("请输入文件夹名称");
+			inputRef.current?.focus();
+			return;
+		}
+
+		setError(null);
+		setSubmitting(true);
+		try {
+			await onCreated(trimmed);
+			onClose();
+		} catch (err) {
+			setError(err instanceof Error ? err.message : "创建文件夹失败，请重试");
+		} finally {
+			setSubmitting(false);
+		}
+	};
+
+	return (
+		<ModalShell
+			open={open}
+			title="新建文件夹"
+			onClose={onClose}
+			busy={submitting}
+			maxWidthClass="max-w-sm"
+		>
+			<form onSubmit={handleSubmit} className="space-y-4">
+				<div>
+					<label htmlFor="create-folder-name" className={labelClass}>
+						文件夹名称 *
+					</label>
+					<input
+						ref={inputRef}
+						id="create-folder-name"
+						type="text"
+						data-autofocus
+						maxLength={40}
+						disabled={submitting}
+						placeholder="例如：技术深度、AI 前沿、每日快讯"
+						value={name}
+						onChange={(e) => {
+							setName(e.target.value);
+							if (error) setError(null);
+						}}
+						className={inputClass}
+					/>
+					<p className="mt-1.5 text-[11px] text-stone-400 dark:text-stone-500">
+						可按主题或阅读优先级整理订阅源，后续支持一键配置分组批量策略。
+					</p>
+				</div>
+
+				{error && (
+					<div
+						role="alert"
+						className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300"
+					>
+						<AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+						<span>{error}</span>
+					</div>
+				)}
+
+				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+					<ModalCancelButton disabled={submitting}>取消</ModalCancelButton>
+					<button type="submit" disabled={submitting} className={primaryBtnClass}>
+						{submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderPlus className="h-3.5 w-3.5" />}
+						<span>创建文件夹</span>
 					</button>
 				</div>
-				{children}
-			</div>
-		</div>
+			</form>
+		</ModalShell>
 	);
 }
 
@@ -118,6 +469,7 @@ export function AddFeedModal({
 	onCreated: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
+	const { open, closeAnimated } = useSelfAnimatedModal(onClose);
 	const [feedUrl, setFeedUrl] = useState("");
 	const [title, setTitle] = useState("");
 	const [folderId, setFolderId] = useState<string>("");
@@ -128,9 +480,14 @@ export function AddFeedModal({
 	const [autoTranslate, setAutoTranslate] = useState(false);
 	const [submitting, setSubmitting] = useState(false);
 
+	const isDirty = Boolean(feedUrl.trim() || title.trim());
+
 	const handleSubmit = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!feedUrl.trim()) return;
+		if (!feedUrl.trim()) {
+			onNotify("请填写 Feed URL", "error");
+			return;
+		}
 		setSubmitting(true);
 		try {
 			const res = await api.createFeed({
@@ -150,7 +507,7 @@ export function AddFeedModal({
 				res.refresh.status === "error" ? "error" : "info",
 			);
 			onCreated();
-			onClose();
+			closeAnimated();
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "添加订阅失败", "error");
 		} finally {
@@ -159,14 +516,21 @@ export function AddFeedModal({
 	};
 
 	return (
-		<ModalShell title="添加 RSS / Atom / JSON Feed" onClose={onClose}>
+		<ModalShell
+			open={open}
+			title="添加 RSS / Atom / JSON Feed"
+			onClose={closeAnimated}
+			dirty={isDirty}
+			busy={submitting}
+		>
 			<form onSubmit={handleSubmit} className="space-y-4">
 				<div>
 					<label className={labelClass}>Feed URL *</label>
 					<input
 						type="url"
 						required
-						autoFocus
+						data-autofocus
+						disabled={submitting}
 						placeholder="https://blog.cloudflare.com/rss/"
 						value={feedUrl}
 						onChange={(e) => setFeedUrl(e.target.value)}
@@ -179,6 +543,7 @@ export function AddFeedModal({
 						<label className={labelClass}>自定义名称（可选）</label>
 						<input
 							type="text"
+							disabled={submitting}
 							placeholder="留空自动识别"
 							value={title}
 							onChange={(e) => setTitle(e.target.value)}
@@ -187,7 +552,12 @@ export function AddFeedModal({
 					</div>
 					<div>
 						<label className={labelClass}>分组</label>
-						<select value={folderId} onChange={(e) => setFolderId(e.target.value)} className={inputClass}>
+						<select
+							value={folderId}
+							disabled={submitting}
+							onChange={(e) => setFolderId(e.target.value)}
+							className={inputClass}
+						>
 							<option value="">未分组</option>
 							{folders.map((f) => (
 								<option key={f.id} value={f.id}>
@@ -200,7 +570,12 @@ export function AddFeedModal({
 
 				<div>
 					<label className={labelClass}>阅读分层（降噪策略）</label>
-					<select value={tier} onChange={(e) => setTier(e.target.value as FeedTier)} className={inputClass}>
+					<select
+						value={tier}
+						disabled={submitting}
+						onChange={(e) => setTier(e.target.value as FeedTier)}
+						className={inputClass}
+					>
 						{FEED_TIER_OPTIONS.map((opt) => (
 							<option key={opt.value} value={opt.value}>
 								{opt.label}
@@ -214,6 +589,7 @@ export function AddFeedModal({
 						<label className={labelClass}>全文抓取策略</label>
 						<select
 							value={fulltextMode}
+							disabled={submitting}
 							onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
 							className={inputClass}
 						>
@@ -227,6 +603,7 @@ export function AddFeedModal({
 						<label className={labelClass}>基准抓取频率</label>
 						<select
 							value={fetchIntervalMin}
+							disabled={submitting}
 							onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
 							className={inputClass}
 						>
@@ -244,6 +621,7 @@ export function AddFeedModal({
 						<input
 							type="checkbox"
 							checked={aiEnabled}
+							disabled={submitting}
 							onChange={(e) => setAiEnabled(e.target.checked)}
 							className="mt-0.5 accent-orange-500"
 						/>
@@ -253,6 +631,7 @@ export function AddFeedModal({
 						<input
 							type="checkbox"
 							checked={autoTranslate}
+							disabled={submitting}
 							onChange={(e) => setAutoTranslate(e.target.checked)}
 							className="mt-0.5 accent-orange-500"
 						/>
@@ -261,9 +640,7 @@ export function AddFeedModal({
 				</div>
 
 				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<button type="button" onClick={onClose} className={secondaryBtnClass}>
-						取消
-					</button>
+					<ModalCancelButton disabled={submitting}>取消</ModalCancelButton>
 					<button type="submit" disabled={submitting} className={primaryBtnClass}>
 						{submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
 						<span>订阅并拉取</span>
@@ -287,6 +664,7 @@ export function EditFeedModal({
 	onUpdated: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
+	const { open, closeAnimated } = useSelfAnimatedModal(onClose);
 	const [title, setTitle] = useState(feed.title);
 	const [folderId, setFolderId] = useState(feed.folder_id || "");
 	const [tier, setTier] = useState<FeedTier>(feed.tier || "normal");
@@ -297,13 +675,31 @@ export function EditFeedModal({
 	const [isPaused, setIsPaused] = useState(feed.is_paused === 1);
 	const [saving, setSaving] = useState(false);
 	const [resyncing, setResyncing] = useState(false);
+	const [deleting, setDeleting] = useState(false);
+	const [confirmAction, setConfirmAction] = useState<"resync" | "delete" | null>(null);
+
+	const isBusy = saving || resyncing || deleting;
+	const isDirty =
+		title !== feed.title ||
+		folderId !== (feed.folder_id || "") ||
+		tier !== (feed.tier || "normal") ||
+		fulltextMode !== feed.fulltext_mode ||
+		(feed.type === "rss" && fetchIntervalMin !== (feed.fetch_interval_min || 30)) ||
+		aiEnabled !== (feed.ai_summary_enabled === 1) ||
+		autoTranslate !== (feed.auto_translate === 1) ||
+		isPaused !== (feed.is_paused === 1);
 
 	const handleSave = async (e: React.FormEvent) => {
 		e.preventDefault();
+		const trimmedTitle = title.trim();
+		if (!trimmedTitle) {
+			onNotify("请填写订阅源名称", "error");
+			return;
+		}
 		setSaving(true);
 		try {
 			await api.updateFeed(feed.id, {
-				title,
+				title: trimmedTitle,
 				folder_id: folderId || null,
 				tier,
 				fulltext_mode: fulltextMode,
@@ -314,7 +710,7 @@ export function EditFeedModal({
 			});
 			onNotify("订阅源设置已保存");
 			onUpdated();
-			onClose();
+			closeAnimated();
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "保存失败", "error");
 		} finally {
@@ -322,14 +718,11 @@ export function EditFeedModal({
 		}
 	};
 
-	const handleResyncRss = async () => {
-		if (!confirm("将跳过缓存重新拉取 RSS，并用 RSS 原生正文覆盖该源当前在列文章（保留已读与收藏状态），确认继续？")) {
-			return;
-		}
+	const executeResyncRss = async () => {
 		setResyncing(true);
 		try {
 			await api.updateFeed(feed.id, {
-				title,
+				title: title.trim() || feed.title,
 				folder_id: folderId || null,
 				tier,
 				fulltext_mode: fulltextMode,
@@ -343,13 +736,14 @@ export function EditFeedModal({
 				overwriteExisting: true,
 				skipFulltext: true,
 			});
+			setConfirmAction(null);
 			if (result.status === "error") {
 				onNotify(`重拉 RSS 失败：${result.error}`, "error");
 			} else {
 				const updated = result.updatedCount ?? 0;
 				onNotify(`已恢复更新 ${updated} 篇、新增 ${result.insertedCount} 篇文章（已同步保存设置）`);
 				onUpdated();
-				onClose();
+				closeAnimated();
 			}
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "重拉 RSS 失败", "error");
@@ -358,168 +752,243 @@ export function EditFeedModal({
 		}
 	};
 
-	const handleDelete = async () => {
-		if (!confirm(`确定删除订阅源「${feed.title}」及其全部文章？`)) return;
-		await api.deleteFeed(feed.id);
-		onNotify("已取消订阅");
-		onUpdated();
-		onClose();
+	const executeDelete = async () => {
+		setDeleting(true);
+		try {
+			await api.deleteFeed(feed.id);
+			setConfirmAction(null);
+			onNotify("已取消订阅");
+			onUpdated();
+			closeAnimated();
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : "取消订阅失败", "error");
+		} finally {
+			setDeleting(false);
+		}
 	};
 
 	return (
-		<ModalShell title={`编辑订阅源 · ${feed.type === "newsletter" ? "Newsletter" : "RSS"}`} onClose={onClose}>
-			<form onSubmit={handleSave} className="space-y-4">
-				<div className="rounded-xl border border-stone-200/70 bg-stone-50 px-3.5 py-2.5 font-mono text-xs break-all text-stone-500 dark:border-stone-800 dark:bg-stone-800/70 dark:text-stone-400">
-					{feed.feed_url}
-				</div>
-
-				{feed.last_error && (
-					<div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs leading-relaxed text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
-						最近错误（连续 {feed.error_count} 次）：{feed.last_error}
+		<>
+			<ModalShell
+				open={open}
+				title={`编辑订阅源 · ${feed.type === "newsletter" ? "Newsletter" : "RSS"}`}
+				headerBadge={
+					isDirty ? (
+						<span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:border-amber-500/35 dark:bg-amber-950/50 dark:text-amber-300">
+							<span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+							未保存变更
+						</span>
+					) : null
+				}
+				onClose={closeAnimated}
+				dirty={isDirty}
+				busy={isBusy}
+				disableEscape={confirmAction !== null}
+			>
+				<form onSubmit={handleSave} className="space-y-4">
+					<div className="rounded-xl border border-stone-200/70 bg-stone-50 px-3.5 py-2.5 font-mono text-xs break-all text-stone-500 dark:border-stone-800 dark:bg-stone-800/70 dark:text-stone-400">
+						{feed.feed_url}
 					</div>
-				)}
 
-				<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-					<div>
-						<label className={labelClass}>名称</label>
-						<input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className={inputClass} />
+					{feed.last_error && (
+						<div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs leading-relaxed text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+							最近错误（连续 {feed.error_count} 次）：{feed.last_error}
+						</div>
+					)}
+
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+						<div>
+							<label className={labelClass}>名称</label>
+							<input
+								type="text"
+								disabled={isBusy}
+								value={title}
+								onChange={(e) => setTitle(e.target.value)}
+								className={inputClass}
+							/>
+						</div>
+						<div>
+							<label className={labelClass}>分组</label>
+							<select
+								value={folderId}
+								disabled={isBusy}
+								onChange={(e) => setFolderId(e.target.value)}
+								className={inputClass}
+							>
+								<option value="">未分组</option>
+								{folders.map((f) => (
+									<option key={f.id} value={f.id}>
+										{f.name}
+									</option>
+								))}
+							</select>
+						</div>
 					</div>
+
 					<div>
-						<label className={labelClass}>分组</label>
-						<select value={folderId} onChange={(e) => setFolderId(e.target.value)} className={inputClass}>
-							<option value="">未分组</option>
-							{folders.map((f) => (
-								<option key={f.id} value={f.id}>
-									{f.name}
+						<label className={labelClass}>阅读分层（降噪策略）</label>
+						<select
+							value={tier}
+							disabled={isBusy}
+							onChange={(e) => setTier(e.target.value as FeedTier)}
+							className={inputClass}
+						>
+							{FEED_TIER_OPTIONS.map((opt) => (
+								<option key={opt.value} value={opt.value}>
+									{opt.label}
 								</option>
 							))}
 						</select>
 					</div>
-				</div>
 
-				<div>
-					<label className={labelClass}>阅读分层（降噪策略）</label>
-					<select value={tier} onChange={(e) => setTier(e.target.value as FeedTier)} className={inputClass}>
-						{FEED_TIER_OPTIONS.map((opt) => (
-							<option key={opt.value} value={opt.value}>
-								{opt.label}
-							</option>
-						))}
-					</select>
-				</div>
-
-				{feed.type === "rss" && (
-					<>
-						<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-							<div>
-								<label className={labelClass}>全文抓取策略</label>
-								<select
-									value={fulltextMode}
-									onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
-									className={inputClass}
-								>
-									<option value="auto">智能判断</option>
-									<option value="always">总是抓取原文全文</option>
-									<option value="browser">优先 Browser Run 渲染</option>
-									<option value="off">关闭</option>
-								</select>
+					{feed.type === "rss" && (
+						<>
+							<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+								<div>
+									<label className={labelClass}>全文抓取策略</label>
+									<select
+										value={fulltextMode}
+										disabled={isBusy}
+										onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
+										className={inputClass}
+									>
+										<option value="auto">智能判断</option>
+										<option value="always">总是抓取原文全文</option>
+										<option value="browser">优先 Browser Run 渲染</option>
+										<option value="off">关闭</option>
+									</select>
+								</div>
+								<div>
+									<label className={labelClass}>基准抓取频率</label>
+									<select
+										value={fetchIntervalMin}
+										disabled={isBusy}
+										onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
+										className={inputClass}
+									>
+										{!FETCH_INTERVAL_OPTIONS.some((opt) => opt.value === fetchIntervalMin) && (
+											<option value={fetchIntervalMin}>每 {fetchIntervalMin} 分钟</option>
+										)}
+										{FETCH_INTERVAL_OPTIONS.map((opt) => (
+											<option key={opt.value} value={opt.value}>
+												{opt.label}
+											</option>
+										))}
+									</select>
+								</div>
 							</div>
-							<div>
-								<label className={labelClass}>基准抓取频率</label>
-								<select
-									value={fetchIntervalMin}
-									onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
-									className={inputClass}
-								>
-									{!FETCH_INTERVAL_OPTIONS.some((opt) => opt.value === fetchIntervalMin) && (
-										<option value={fetchIntervalMin}>每 {fetchIntervalMin} 分钟</option>
-									)}
-									{FETCH_INTERVAL_OPTIONS.map((opt) => (
-										<option key={opt.value} value={opt.value}>
-											{opt.label}
-										</option>
-									))}
-								</select>
-							</div>
-						</div>
-						<p className="-mt-1.5 text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
-							上次抓取：{feed.last_fetched_at ? formatRelativeTime(feed.last_fetched_at) : "尚未抓取"} · 下次计划：
-							{isPaused ? "已暂停" : formatNextFetchEta(feed.next_fetch_at)}（连续无更新将自动退避以节省额度）
-						</p>
-					</>
-				)}
-
-				<div className={checkboxBoxClass}>
-					<label className="flex cursor-pointer items-center gap-2.5">
-						<input
-							type="checkbox"
-							checked={aiEnabled}
-							onChange={(e) => setAiEnabled(e.target.checked)}
-							className="accent-orange-500"
-						/>
-						<span>开启入库自动 AI 摘要</span>
-					</label>
-					<label className="flex cursor-pointer items-center gap-2.5">
-						<input
-							type="checkbox"
-							checked={autoTranslate}
-							onChange={(e) => setAutoTranslate(e.target.checked)}
-							className="accent-orange-500"
-						/>
-						<span>开启入库自动全文翻译</span>
-					</label>
-					<label className="flex cursor-pointer items-center gap-2.5">
-						<input
-							type="checkbox"
-							checked={isPaused}
-							onChange={(e) => setIsPaused(e.target.checked)}
-							className="accent-orange-500"
-						/>
-						<span>暂停定时抓取</span>
-					</label>
-				</div>
-
-				{feed.type === "rss" && (
-					<div className="flex items-center justify-between gap-3 rounded-xl border border-stone-200/70 bg-stone-50/70 p-3.5 dark:border-stone-800/80 dark:bg-stone-800/40">
-						<div className="min-w-0">
-							<div className="text-xs font-semibold text-stone-800 dark:text-stone-200">修复异常正文</div>
-							<p className="mt-0.5 text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
-								跳过缓存重拉 RSS，用 RSS 原生正文覆盖已有文章（保留已读和收藏状态）。
+							<p className="-mt-1.5 text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
+								上次抓取：{feed.last_fetched_at ? formatRelativeTime(feed.last_fetched_at) : "尚未抓取"} · 下次计划：
+								{isPaused ? "已暂停" : formatNextFetchEta(feed.next_fetch_at)}（连续无更新将自动退避以节省额度）
 							</p>
+						</>
+					)}
+
+					<div className={checkboxBoxClass}>
+						<label className="flex cursor-pointer items-center gap-2.5">
+							<input
+								type="checkbox"
+								checked={aiEnabled}
+								disabled={isBusy}
+								onChange={(e) => setAiEnabled(e.target.checked)}
+								className="accent-orange-500"
+							/>
+							<span>开启入库自动 AI 摘要</span>
+						</label>
+						<label className="flex cursor-pointer items-center gap-2.5">
+							<input
+								type="checkbox"
+								checked={autoTranslate}
+								disabled={isBusy}
+								onChange={(e) => setAutoTranslate(e.target.checked)}
+								className="accent-orange-500"
+							/>
+							<span>开启入库自动全文翻译</span>
+						</label>
+						<label className="flex cursor-pointer items-center gap-2.5">
+							<input
+								type="checkbox"
+								checked={isPaused}
+								disabled={isBusy}
+								onChange={(e) => setIsPaused(e.target.checked)}
+								className="accent-orange-500"
+							/>
+							<span>暂停定时抓取</span>
+						</label>
+					</div>
+
+					{feed.type === "rss" && (
+						<div className="flex items-center justify-between gap-3 rounded-xl border border-stone-200/70 bg-stone-50/70 p-3.5 dark:border-stone-800/80 dark:bg-stone-800/40">
+							<div className="min-w-0">
+								<div className="text-xs font-semibold text-stone-800 dark:text-stone-200">修复异常正文</div>
+								<p className="mt-0.5 text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">
+									跳过缓存重拉 RSS，用 RSS 原生正文覆盖已有文章（保留已读和收藏状态）。
+								</p>
+							</div>
+							<button
+								type="button"
+								onClick={() => setConfirmAction("resync")}
+								disabled={isBusy}
+								className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-700 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:border-orange-500/50 dark:hover:text-orange-400"
+							>
+								{resyncing ? (
+									<Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
+								) : (
+									<RotateCcw className="h-3.5 w-3.5" />
+								)}
+								<span>重拉 RSS 原文</span>
+							</button>
 						</div>
+					)}
+
+					<div className="flex items-center justify-between border-t border-stone-100 pt-4 dark:border-stone-800/80">
 						<button
 							type="button"
-							onClick={handleResyncRss}
-							disabled={resyncing || saving}
-							className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-700 shadow-2xs transition hover:border-orange-300 hover:text-orange-600 disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:border-orange-500/50 dark:hover:text-orange-400"
+							disabled={isBusy}
+							onClick={() => setConfirmAction("delete")}
+							className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-red-600 transition hover:bg-red-50 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
 						>
-							{resyncing ? <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" /> : <RotateCcw className="h-3.5 w-3.5" />}
-							<span>重拉 RSS 原文</span>
+							{deleting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+							<span>取消订阅</span>
 						</button>
+						<div className="flex items-center gap-2.5">
+							<ModalCancelButton disabled={isBusy}>取消</ModalCancelButton>
+							<button type="submit" disabled={isBusy} className={primaryBtnClass}>
+								{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+								<span>保存</span>
+							</button>
+						</div>
 					</div>
-				)}
+				</form>
+			</ModalShell>
 
-				<div className="flex items-center justify-between border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<button
-						type="button"
-						onClick={handleDelete}
-						className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
-					>
-						<Trash2 className="h-3.5 w-3.5" />
-						<span>取消订阅</span>
-					</button>
-					<div className="flex items-center gap-2.5">
-						<button type="button" onClick={onClose} className={secondaryBtnClass}>
-							取消
-						</button>
-						<button type="submit" disabled={saving} className={primaryBtnClass}>
-							{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-							<span>保存</span>
-						</button>
-					</div>
-				</div>
-			</form>
-		</ModalShell>
+			<ConfirmDialog
+				open={confirmAction === "resync"}
+				title="确认重拉 RSS 原文？"
+				description="将跳过缓存重新拉取 RSS，并用 RSS 原生正文覆盖该源当前在列文章（保留已读与收藏状态），同时保存当前表单修改。"
+				confirmLabel="开始重拉"
+				cancelLabel="取消"
+				busy={resyncing}
+				onConfirm={executeResyncRss}
+				onCancel={() => {
+					if (!resyncing) setConfirmAction(null);
+				}}
+			/>
+
+			<ConfirmDialog
+				open={confirmAction === "delete"}
+				title={`删除订阅源「${feed.title}」？`}
+				description="删除后该订阅源及其全部历史文章将被永久移除，此操作无法撤销。"
+				confirmLabel="确认删除"
+				cancelLabel="取消"
+				destructive
+				busy={deleting}
+				onConfirm={executeDelete}
+				onCancel={() => {
+					if (!deleting) setConfirmAction(null);
+				}}
+			/>
+		</>
 	);
 }
 
@@ -536,6 +1005,7 @@ export function FolderPolicyModal({
 	onUpdated: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
+	const { open, closeAnimated } = useSelfAnimatedModal(onClose);
 	const aiCount = feeds.filter((f) => f.ai_summary_enabled === 1).length;
 	const fulltextCount = feeds.filter((f) => f.fulltext_mode !== "off").length;
 	const filterTierCount = feeds.filter((f) => f.tier === "filter").length;
@@ -570,7 +1040,7 @@ export function FolderPolicyModal({
 			const res = await api.updateFolderPolicy(folder.id, payload);
 			onNotify(`已对「${folder.name}」的 ${res.updatedFeeds} 个源应用${label}`);
 			onUpdated();
-			onClose();
+			closeAnimated();
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "批量更新失败", "error");
 		} finally {
@@ -593,7 +1063,13 @@ export function FolderPolicyModal({
 	};
 
 	return (
-		<ModalShell title={`分组批量策略 · ${folder.name}`} onClose={onClose} maxWidthClass="max-w-xl">
+		<ModalShell
+			open={open}
+			title={`分组批量策略 · ${folder.name}`}
+			onClose={closeAnimated}
+			busy={saving}
+			maxWidthClass="max-w-xl"
+		>
 			<div className="space-y-4">
 				<div className="rounded-xl border border-stone-200/70 bg-stone-50/80 px-3.5 py-2.5 text-xs text-stone-600 dark:border-stone-800 dark:bg-stone-800/50 dark:text-stone-400">
 					当前共 <strong className="text-stone-900 dark:text-stone-100">{feeds.length}</strong> 个订阅源 ·{" "}
@@ -617,7 +1093,7 @@ export function FolderPolicyModal({
 								"精选池模式（仅 4★+ 进主未读流）",
 							)
 						}
-						className="flex flex-col items-start gap-1 rounded-xl border border-emerald-200/90 bg-emerald-50/60 p-3.5 text-left transition hover:border-emerald-400 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-950/20 dark:hover:border-emerald-400/60"
+						className="flex flex-col items-start gap-1 rounded-xl border border-emerald-200/90 bg-emerald-50/60 p-3.5 text-left transition hover:border-emerald-400 hover:bg-emerald-50 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-950/20 dark:hover:border-emerald-400/60"
 					>
 						<span className="flex items-center gap-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300">
 							<Filter className="h-3.5 w-3.5" />
@@ -643,7 +1119,7 @@ export function FolderPolicyModal({
 								"快讯模式（10 分钟高频 + 省额度）",
 							)
 						}
-						className="flex flex-col items-start gap-1 rounded-xl border border-amber-200/90 bg-amber-50/60 p-3.5 text-left transition hover:border-amber-400 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-950/20 dark:hover:border-amber-400/60"
+						className="flex flex-col items-start gap-1 rounded-xl border border-amber-200/90 bg-amber-50/60 p-3.5 text-left transition hover:border-amber-400 hover:bg-amber-50 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-950/20 dark:hover:border-amber-400/60"
 					>
 						<span className="flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
 							<Zap className="h-3.5 w-3.5" />
@@ -669,7 +1145,7 @@ export function FolderPolicyModal({
 								"核心精读模式",
 							)
 						}
-						className="flex flex-col items-start gap-1 rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 text-left transition hover:border-orange-400 hover:bg-orange-50/40 disabled:opacity-50 dark:border-stone-700/80 dark:bg-stone-800/60 dark:hover:border-orange-500/60"
+						className="flex flex-col items-start gap-1 rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 text-left transition hover:border-orange-400 hover:bg-orange-50/40 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-stone-700/80 dark:bg-stone-800/60 dark:hover:border-orange-500/60"
 					>
 						<span className="flex items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
 							<BookOpen className="h-3.5 w-3.5 text-orange-500" />
@@ -685,7 +1161,12 @@ export function FolderPolicyModal({
 				<form onSubmit={handleSubmit} className="space-y-4 border-t border-stone-100 pt-4 dark:border-stone-800/80">
 					<div>
 						<label className={labelClass}>阅读分层（全组应用）</label>
-						<select value={tier} onChange={(e) => setTier(e.target.value as FeedTier)} className={inputClass}>
+						<select
+							value={tier}
+							disabled={saving}
+							onChange={(e) => setTier(e.target.value as FeedTier)}
+							className={inputClass}
+						>
 							{FEED_TIER_OPTIONS.map((opt) => (
 								<option key={opt.value} value={opt.value}>
 									{opt.label}
@@ -699,6 +1180,7 @@ export function FolderPolicyModal({
 							<label className={labelClass}>全文抓取策略（全组应用）</label>
 							<select
 								value={fulltextMode}
+								disabled={saving}
 								onChange={(e) => setFulltextMode(e.target.value as FulltextMode)}
 								className={inputClass}
 							>
@@ -712,6 +1194,7 @@ export function FolderPolicyModal({
 							<label className={labelClass}>基准抓取频率（全组应用）</label>
 							<select
 								value={fetchIntervalMin}
+								disabled={saving}
 								onChange={(e) => setFetchIntervalMin(Number(e.target.value))}
 								className={inputClass}
 							>
@@ -732,6 +1215,7 @@ export function FolderPolicyModal({
 							<input
 								type="checkbox"
 								checked={aiEnabled}
+								disabled={saving}
 								onChange={(e) => setAiEnabled(e.target.checked)}
 								className="accent-orange-500"
 							/>
@@ -741,6 +1225,7 @@ export function FolderPolicyModal({
 							<input
 								type="checkbox"
 								checked={autoTranslate}
+								disabled={saving}
 								onChange={(e) => setAutoTranslate(e.target.checked)}
 								className="accent-orange-500"
 							/>
@@ -749,9 +1234,7 @@ export function FolderPolicyModal({
 					</div>
 
 					<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-						<button type="button" onClick={onClose} className={secondaryBtnClass}>
-							取消
-						</button>
+						<ModalCancelButton disabled={saving}>取消</ModalCancelButton>
 						<button type="submit" disabled={saving || feeds.length === 0} className={primaryBtnClass}>
 							{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
 							<span>批量保存</span>
@@ -772,14 +1255,21 @@ export function OpmlModal({
 	onImported: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
+	const { open, closeAnimated } = useSelfAnimatedModal(onClose);
 	const [xmlText, setXmlText] = useState("");
 	const [importing, setImporting] = useState(false);
 
 	const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
 		const file = e.target.files?.[0];
 		if (!file) return;
-		const content = await file.text();
-		setXmlText(content);
+		try {
+			const content = await file.text();
+			setXmlText(content);
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : "读取 OPML 文件失败", "error");
+		} finally {
+			e.target.value = "";
+		}
 	};
 
 	const handleImport = async () => {
@@ -789,7 +1279,7 @@ export function OpmlModal({
 			const res = await api.importOpml(xmlText);
 			onNotify(`导入完成：新增 ${res.imported} 个订阅源，跳过 ${res.skipped} 个，后台已开始拉取`);
 			onImported();
-			onClose();
+			closeAnimated();
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "OPML 导入失败", "error");
 		} finally {
@@ -798,7 +1288,13 @@ export function OpmlModal({
 	};
 
 	return (
-		<ModalShell title="OPML 导入与导出" onClose={onClose}>
+		<ModalShell
+			open={open}
+			title="OPML 导入与导出"
+			onClose={closeAnimated}
+			dirty={Boolean(xmlText.trim())}
+			busy={importing}
+		>
 			<div className="space-y-5">
 				<div className="flex items-center justify-between gap-4 rounded-xl border border-stone-200/80 bg-stone-50/80 p-4 dark:border-stone-800 dark:bg-stone-800/50">
 					<div className="min-w-0">
@@ -808,7 +1304,7 @@ export function OpmlModal({
 					<a
 						href="/api/opml/export"
 						download="cf-rss-subscriptions.opml"
-						className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 text-xs font-semibold text-stone-700 shadow-2xs transition hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+						className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 text-xs font-semibold text-stone-700 shadow-2xs transition hover:bg-stone-100 active:scale-[0.97] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
 					>
 						<Download className="h-3.5 w-3.5" />
 						<span>导出 OPML</span>
@@ -818,25 +1314,30 @@ export function OpmlModal({
 				<div>
 					<div className="mb-1.5 flex items-center justify-between">
 						<span className="text-xs font-medium text-stone-600 dark:text-stone-300">导入 OPML 文件或粘贴 XML</span>
-						<label className="flex cursor-pointer items-center gap-1 text-xs font-medium text-orange-600 transition hover:text-orange-700 hover:underline dark:text-orange-400">
+						<label className="flex cursor-pointer items-center gap-1 text-xs font-medium text-orange-600 transition hover:text-orange-700 hover:underline active:scale-[0.97] dark:text-orange-400">
 							<Upload className="h-3.5 w-3.5" />
 							<span>选择文件</span>
-							<input type="file" accept=".opml,.xml,text/xml" onChange={handleFile} className="hidden" />
+							<input
+								type="file"
+								accept=".opml,.xml,text/xml"
+								disabled={importing}
+								onChange={handleFile}
+								className="hidden"
+							/>
 						</label>
 					</div>
 					<textarea
 						rows={7}
+						disabled={importing}
 						value={xmlText}
 						onChange={(e) => setXmlText(e.target.value)}
 						placeholder='<opml version="2.0"><body>...</body></opml>'
-						className="w-full rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 font-mono text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20"
+						className="w-full rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 font-mono text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 disabled:opacity-60 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20"
 					/>
 				</div>
 
 				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<button type="button" onClick={onClose} className={secondaryBtnClass}>
-						关闭
-					</button>
+					<ModalCancelButton disabled={importing}>关闭</ModalCancelButton>
 					<button
 						type="button"
 						onClick={handleImport}
@@ -854,6 +1355,12 @@ export function OpmlModal({
 
 type SettingsTab = "noise" | "ai" | "newsletter";
 
+const SETTINGS_TABS: Array<{ value: SettingsTab; label: string }> = [
+	{ value: "noise", label: "兴趣与降噪" },
+	{ value: "ai", label: "AI 与翻译" },
+	{ value: "newsletter", label: "邮件接入" },
+];
+
 const RULE_FIELD_LABELS: Record<FilterRuleField, string> = {
 	title: "标题",
 	content: "正文摘要",
@@ -861,6 +1368,11 @@ const RULE_FIELD_LABELS: Record<FilterRuleField, string> = {
 	url: "链接",
 	any: "全部字段",
 };
+
+const instantBadgeClass =
+	"inline-flex items-center rounded-full border border-emerald-200/90 bg-emerald-50/90 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/40 dark:text-emerald-300";
+const saveRequiredBadgeClass =
+	"inline-flex items-center rounded-full border border-amber-200/90 bg-amber-50/90 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-300";
 
 export function SettingsModal({
 	settings,
@@ -883,12 +1395,14 @@ export function SettingsModal({
 	onNewsletterSimulated: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
+	const { open, closeAnimated } = useSelfAnimatedModal(onClose);
 	const queryClient = useQueryClient();
 	const [activeTab, setActiveTab] = useState<SettingsTab>("noise");
 	const [form, setForm] = useState<AppSettings>(settings);
 	const [saving, setSaving] = useState(false);
 	const [simulating, setSimulating] = useState(false);
 	const [copied, setCopied] = useState(false);
+	const copyTimerRef = useRef<number | null>(null);
 
 	// Profile evolution state
 	const [evolving, setEvolving] = useState(false);
@@ -911,6 +1425,27 @@ export function SettingsModal({
 	const [rulePattern, setRulePattern] = useState("");
 	const [addingRule, setAddingRule] = useState(false);
 	const [applyingRules, setApplyingRules] = useState(false);
+	const [togglingRuleId, setTogglingRuleId] = useState<string | null>(null);
+	const [deletingRule, setDeletingRule] = useState<FilterRule | null>(null);
+	const [deletingRuleBusy, setDeletingRuleBusy] = useState(false);
+
+	useEffect(() => {
+		return () => {
+			if (copyTimerRef.current !== null) {
+				window.clearTimeout(copyTimerRef.current);
+			}
+		};
+	}, []);
+
+	const isDirty = useMemo(
+		() => (Object.keys(settings) as Array<keyof AppSettings>).some((key) => form[key] !== settings[key]),
+		[form, settings],
+	);
+
+	const handleResetForm = () => {
+		setForm(settings);
+		onNotify("已还原未保存的配置变更");
+	};
 
 	const handleSave = async (e: React.FormEvent) => {
 		e.preventDefault();
@@ -919,7 +1454,7 @@ export function SettingsModal({
 			await api.updateSettings(form);
 			onNotify("全局设置已保存");
 			onSaved();
-			onClose();
+			closeAnimated();
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "保存失败", "error");
 		} finally {
@@ -991,7 +1526,7 @@ export function SettingsModal({
 			setRuleName("");
 			setRulePattern("");
 			queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
-			onNotify("过滤规则已添加");
+			onNotify("过滤规则已添加并即时生效");
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "添加规则失败", "error");
 		} finally {
@@ -1011,7 +1546,7 @@ export function SettingsModal({
 				pattern: "促销|抽奖|赞助|广告|推广|招聘|早报|晚报|午报|优惠券|限时特惠",
 			});
 			queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
-			onNotify("已添加常见噪音屏蔽规则");
+			onNotify("已添加常见噪音屏蔽规则并即时生效");
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "添加预设失败", "error");
 		} finally {
@@ -1020,21 +1555,30 @@ export function SettingsModal({
 	};
 
 	const handleToggleRule = async (rule: FilterRule) => {
+		if (togglingRuleId === rule.id) return;
+		setTogglingRuleId(rule.id);
 		try {
 			await api.updateRule(rule.id, { is_enabled: rule.is_enabled !== 1 });
 			queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "切换规则状态失败", "error");
+		} finally {
+			setTogglingRuleId(null);
 		}
 	};
 
-	const handleDeleteRule = async (rule: FilterRule) => {
+	const executeDeleteRule = async () => {
+		if (!deletingRule) return;
+		setDeletingRuleBusy(true);
 		try {
-			await api.deleteRule(rule.id);
+			await api.deleteRule(deletingRule.id);
 			queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
-			onNotify(`已删除规则「${rule.name}」`);
+			onNotify(`已删除规则「${deletingRule.name}」`);
+			setDeletingRule(null);
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "删除规则失败", "error");
+		} finally {
+			setDeletingRuleBusy(false);
 		}
 	};
 
@@ -1066,9 +1610,42 @@ export function SettingsModal({
 	};
 
 	const copyAddress = async () => {
-		await navigator.clipboard.writeText(form.newsletter_address);
-		setCopied(true);
-		setTimeout(() => setCopied(false), 1800);
+		const text = form.newsletter_address.trim();
+		if (!text) {
+			onNotify("请先填写收件地址", "error");
+			return;
+		}
+		const markCopied = () => {
+			setCopied(true);
+			onNotify("已复制 Newsletter 收件地址");
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+			copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+		};
+
+		try {
+			if (navigator.clipboard?.writeText) {
+				await navigator.clipboard.writeText(text);
+				markCopied();
+				return;
+			}
+			throw new Error("Clipboard API unavailable");
+		} catch {
+			try {
+				const textarea = document.createElement("textarea");
+				textarea.value = text;
+				textarea.setAttribute("readonly", "");
+				textarea.style.position = "fixed";
+				textarea.style.opacity = "0";
+				document.body.appendChild(textarea);
+				textarea.select();
+				const ok = document.execCommand("copy");
+				document.body.removeChild(textarea);
+				if (!ok) throw new Error("execCommand copy failed");
+				markCopied();
+			} catch {
+				onNotify("复制失败，请手动选中地址复制", "error");
+			}
+		}
 	};
 
 	const formatRuleScope = (rule: FilterRule) => {
@@ -1084,633 +1661,703 @@ export function SettingsModal({
 	const rules = rulesQuery.data?.rules ?? [];
 
 	return (
-		<ModalShell title="阅读器设置 · 兴趣降噪、AI 与邮件" onClose={onClose} maxWidthClass="max-w-2xl">
-			{/* Tab Switcher */}
-			<div className="mb-5 grid grid-cols-3 gap-1 rounded-xl bg-stone-100 p-1 text-xs dark:bg-stone-800/80">
-				{(
-					[
-						["noise", "兴趣与降噪"],
-						["ai", "AI 与翻译"],
-						["newsletter", "邮件接入"],
-					] as Array<[SettingsTab, string]>
-				).map(([id, label]) => (
-					<button
-						key={id}
-						type="button"
-						onClick={() => setActiveTab(id)}
-						className={`h-8 rounded-lg font-semibold transition ${
-							activeTab === id
-								? "bg-white text-stone-900 shadow-2xs dark:bg-stone-700 dark:text-stone-100"
-								: "text-stone-500 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200"
-						}`}
-					>
-						{label}
-					</button>
-				))}
-			</div>
+		<>
+			<ModalShell
+				open={open}
+				title="阅读器设置 · 兴趣降噪、AI 与邮件"
+				headerBadge={
+					isDirty ? (
+						<span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/80 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:border-amber-500/35 dark:bg-amber-950/50 dark:text-amber-300">
+							<span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+							未保存变更
+						</span>
+					) : null
+				}
+				onClose={closeAnimated}
+				dirty={isDirty}
+				busy={saving}
+				disableEscape={Boolean(deletingRule)}
+				maxWidthClass="max-w-2xl"
+			>
+				{/* Tab Switcher */}
+				<div className="mb-5">
+					<SegmentedControl<SettingsTab>
+						options={SETTINGS_TABS}
+						value={activeTab}
+						onChange={setActiveTab}
+						size="md"
+						ariaLabel="设置分组"
+						className="w-full"
+					/>
+				</div>
 
-			<form onSubmit={handleSave} className="space-y-5">
-				{activeTab === "noise" && (
-					<div className="space-y-5">
-						{/* 1. Personal Interest Profile */}
-						<div className="space-y-3 rounded-xl border border-orange-200/80 bg-orange-50/40 p-4 dark:border-orange-500/25 dark:bg-orange-950/15">
-							<div className="flex flex-wrap items-center justify-between gap-2">
-								<div>
-									<div className="flex items-center gap-1.5 text-xs font-bold text-orange-800 dark:text-orange-300">
-										<Sparkles className="h-3.5 w-3.5" />
-										<span>个人兴趣画像（直接影响 AI 推荐度评分）</span>
-									</div>
-									<p className="mt-0.5 text-[11px] text-orange-900/70 dark:text-orange-200/70">
-										同样一次 AI 摘要调用，会按你的关注/屏蔽偏好打分，让 4★+ 精选真正符合你的口味。
-									</p>
-								</div>
-								<button
-									type="button"
-									onClick={handleEvolveProfile}
-									disabled={evolving}
-									className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-white transition hover:bg-orange-600 disabled:opacity-50"
-								>
-									{evolving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-									<span>从 ⭐ / 👎 反馈 AI 提炼</span>
-								</button>
-							</div>
-
-							{evolution && (
-								<div className="space-y-2 rounded-xl border border-orange-200 bg-white p-3 text-xs dark:border-orange-500/30 dark:bg-stone-900">
-									<div className="flex items-center justify-between gap-2">
-										<span className="font-semibold text-stone-800 dark:text-stone-100">
-											AI 画像建议（{evolution.positive_count} 正向 / {evolution.negative_count} 负向）
-										</span>
-										<button
-											type="button"
-											onClick={() => setEvolution(null)}
-											className="text-stone-400 hover:text-stone-700"
-										>
-											取消
-										</button>
-									</div>
-									<p className="text-[11px] leading-relaxed text-stone-600 dark:text-stone-300">
-										{evolution.reasoning}
-									</p>
-									<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-										<div className="rounded-lg bg-emerald-50/70 p-2 dark:bg-emerald-950/30">
-											<div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">建议关注</div>
-											<div className="mt-0.5 text-[11px] text-stone-700 dark:text-stone-200">
-												{evolution.suggested_interest_topics}
-											</div>
+				<form onSubmit={handleSave} className="space-y-5">
+					{activeTab === "noise" && (
+						<div className="space-y-5">
+							{/* 1. Personal Interest Profile */}
+							<div className="space-y-3 rounded-xl border border-orange-200/80 bg-orange-50/40 p-4 dark:border-orange-500/25 dark:bg-orange-950/15">
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div>
+										<div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-orange-800 dark:text-orange-300">
+											<Sparkles className="h-3.5 w-3.5" />
+											<span>个人兴趣画像（直接影响 AI 推荐度评分）</span>
+											<span className={saveRequiredBadgeClass}>需点击保存</span>
 										</div>
-										<div className="rounded-lg bg-rose-50/70 p-2 dark:bg-rose-950/30">
-											<div className="text-[11px] font-semibold text-rose-800 dark:text-rose-300">建议屏蔽</div>
-											<div className="mt-0.5 text-[11px] text-stone-700 dark:text-stone-200">
-												{evolution.suggested_avoid_topics}
-											</div>
-										</div>
+										<p className="mt-0.5 text-[11px] text-orange-900/70 dark:text-orange-200/70">
+											同样一次 AI 摘要调用，会按你的关注/屏蔽偏好打分，让 4★+ 精选真正符合你的口味。
+										</p>
 									</div>
-									<div className="flex justify-end">
-										<button
-											type="button"
-											onClick={handleAdoptEvolution}
-											className="flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-3 text-[11px] font-semibold text-white hover:bg-emerald-700"
-										>
-											<Check className="h-3 w-3" />
-											<span>采纳填入下方</span>
-										</button>
-									</div>
-								</div>
-							)}
-
-							<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-								<div>
-									<label className={labelClass}>我想看什么（高分加权）</label>
-									<textarea
-										rows={3}
-										value={form.interest_topics}
-										onChange={(e) => setForm({ ...form, interest_topics: e.target.value })}
-										placeholder="例如：AI Agent、分布式系统、前端工程化、独立开发、深度商业与投资思考"
-										className="w-full rounded-xl border border-stone-200/90 bg-white p-3 text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
-									/>
-								</div>
-								<div>
-									<label className={labelClass}>我明确不想看什么（压至 1~2★）</label>
-									<textarea
-										rows={3}
-										value={form.avoid_topics}
-										onChange={(e) => setForm({ ...form, avoid_topics: e.target.value })}
-										placeholder="例如：明星娱乐、电商促销、招聘广告、纯发布会通稿、标题党情绪文"
-										className="w-full rounded-xl border border-stone-200/90 bg-white p-3 text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
-									/>
-								</div>
-							</div>
-						</div>
-
-						{/* 2. Pre-ingest Filter Rules */}
-						<div className="space-y-3 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
-							<div className="flex flex-wrap items-center justify-between gap-2">
-								<div>
-									<div className="flex items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
-										<Filter className="h-3.5 w-3.5 text-orange-500" />
-										<span>入库前规则过滤器（零 AI 成本降噪）</span>
-									</div>
-									<p className="mt-0.5 text-[11px] text-stone-500 dark:text-stone-400">
-										屏蔽规则命中后直接静默并跳过 AI；必看规则优先级高于屏蔽，且无视「仅看精选」限制直达未读流。
-									</p>
-								</div>
-								<div className="flex items-center gap-1.5">
-									{rules.length === 0 && (
-										<button
-											type="button"
-											onClick={handleAddStarterNoisePreset}
-											disabled={addingRule}
-											className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-700 hover:border-orange-300 hover:text-orange-600 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
-										>
-											<Plus className="h-3 w-3" />
-											<span>常见噪音词预设</span>
-										</button>
-									)}
 									<button
 										type="button"
-										onClick={handleApplyRules}
-										disabled={applyingRules || rules.length === 0}
-										className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-700 hover:border-orange-300 hover:text-orange-600 disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+										onClick={handleEvolveProfile}
+										disabled={evolving}
+										className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-orange-500 px-3 text-xs font-semibold text-white transition hover:bg-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
 									>
-										{applyingRules && <Loader2 className="h-3 w-3 animate-spin" />}
-										<span>应用到近 7 天文章</span>
+										{evolving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+										<span>从 ⭐ / 👎 反馈 AI 提炼</span>
 									</button>
+								</div>
+
+								{evolution && (
+									<div className="space-y-2 rounded-xl border border-orange-200 bg-white p-3 text-xs dark:border-orange-500/30 dark:bg-stone-900">
+										<div className="flex items-center justify-between gap-2">
+											<span className="font-semibold text-stone-800 dark:text-stone-100">
+												AI 画像建议（{evolution.positive_count} 正向 / {evolution.negative_count} 负向）
+											</span>
+											<button
+												type="button"
+												onClick={() => setEvolution(null)}
+												className="rounded px-1.5 py-0.5 text-stone-400 transition hover:text-stone-700 active:scale-[0.97] dark:hover:text-stone-200"
+											>
+												取消
+											</button>
+										</div>
+										<p className="text-[11px] leading-relaxed text-stone-600 dark:text-stone-300">
+											{evolution.reasoning}
+										</p>
+										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+											<div className="rounded-lg bg-emerald-50/70 p-2 dark:bg-emerald-950/30">
+												<div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">建议关注</div>
+												<div className="mt-0.5 text-[11px] text-stone-700 dark:text-stone-200">
+													{evolution.suggested_interest_topics}
+												</div>
+											</div>
+											<div className="rounded-lg bg-rose-50/70 p-2 dark:bg-rose-950/30">
+												<div className="text-[11px] font-semibold text-rose-800 dark:text-rose-300">建议屏蔽</div>
+												<div className="mt-0.5 text-[11px] text-stone-700 dark:text-stone-200">
+													{evolution.suggested_avoid_topics}
+												</div>
+											</div>
+										</div>
+										<div className="flex justify-end">
+											<button
+												type="button"
+												onClick={handleAdoptEvolution}
+												className="flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-3 text-[11px] font-semibold text-white transition hover:bg-emerald-700 active:scale-[0.97]"
+											>
+												<Check className="h-3 w-3" />
+												<span>采纳填入下方</span>
+											</button>
+										</div>
+									</div>
+								)}
+
+								<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+									<div>
+										<label className={labelClass}>我想看什么（高分加权）</label>
+										<textarea
+											rows={3}
+											value={form.interest_topics}
+											onChange={(e) => setForm({ ...form, interest_topics: e.target.value })}
+											placeholder="例如：AI Agent、分布式系统、前端工程化、独立开发、深度商业与投资思考"
+											className="w-full rounded-xl border border-stone-200/90 bg-white p-3 text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
+										/>
+									</div>
+									<div>
+										<label className={labelClass}>我明确不想看什么（压至 1~2★）</label>
+										<textarea
+											rows={3}
+											value={form.avoid_topics}
+											onChange={(e) => setForm({ ...form, avoid_topics: e.target.value })}
+											placeholder="例如：明星娱乐、电商促销、招聘广告、纯发布会通稿、标题党情绪文"
+											className="w-full rounded-xl border border-stone-200/90 bg-white p-3 text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:ring-2 focus:ring-orange-500/15 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
+										/>
+									</div>
 								</div>
 							</div>
 
-							{/* Existing Rules List */}
-							{rules.length > 0 && (
-								<div className="space-y-1.5">
-									{rules.map((rule) => (
-										<div
-											key={rule.id}
-											className={`flex items-center justify-between gap-2 rounded-lg border bg-white px-3 py-2 text-xs dark:bg-stone-900/90 ${
-												rule.is_enabled === 1
-													? "border-stone-200/80 dark:border-stone-700/80"
-													: "border-stone-200/50 opacity-55 dark:border-stone-800"
-											}`}
+							{/* 2. Pre-ingest Filter Rules */}
+							<div className="space-y-3 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div>
+										<div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
+											<Filter className="h-3.5 w-3.5 text-orange-500" />
+											<span>入库前规则过滤器（零 AI 成本降噪）</span>
+											<span className={instantBadgeClass}>即时生效</span>
+										</div>
+										<p className="mt-0.5 text-[11px] text-stone-500 dark:text-stone-400">
+											规则的添加、启停与删除会立即保存生效，无需点击底部保存按钮。屏蔽命中直接跳过 AI；必看优先直达未读流。
+										</p>
+									</div>
+									<div className="flex items-center gap-1.5">
+										{rules.length === 0 && !rulesQuery.isError && (
+											<button
+												type="button"
+												onClick={handleAddStarterNoisePreset}
+												disabled={addingRule}
+												className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-700 transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+											>
+												<Plus className="h-3 w-3" />
+												<span>常见噪音词预设</span>
+											</button>
+										)}
+										<button
+											type="button"
+											onClick={handleApplyRules}
+											disabled={applyingRules || rules.length === 0}
+											className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-700 transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
 										>
-											<div className="min-w-0 flex-1">
-												<div className="flex flex-wrap items-center gap-1.5">
-													<span
-														className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-															rule.action === "boost"
-																? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
-																: "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300"
-														}`}
+											{applyingRules && <Loader2 className="h-3 w-3 animate-spin" />}
+											<span>应用到近 7 天文章</span>
+										</button>
+									</div>
+								</div>
+
+								{rulesQuery.isError && (
+									<div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300">
+										<span>加载过滤规则失败，请重试。</span>
+										<button
+											type="button"
+											onClick={() => rulesQuery.refetch()}
+											className="rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-red-700 shadow-2xs transition hover:bg-red-50 active:scale-[0.97] dark:bg-stone-900 dark:text-red-300"
+										>
+											重试
+										</button>
+									</div>
+								)}
+
+								{/* Existing Rules List */}
+								{rules.length > 0 && (
+									<div className="space-y-1.5">
+										{rules.map((rule) => (
+											<div
+												key={rule.id}
+												className={`flex items-center justify-between gap-2 rounded-lg border bg-white px-3 py-2 text-xs dark:bg-stone-900/90 ${
+													rule.is_enabled === 1
+														? "border-stone-200/80 dark:border-stone-700/80"
+														: "border-stone-200/50 opacity-55 dark:border-stone-800"
+												}`}
+											>
+												<div className="min-w-0 flex-1">
+													<div className="flex flex-wrap items-center gap-1.5">
+														<span
+															className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+																rule.action === "boost"
+																	? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+																	: "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300"
+															}`}
+														>
+															{rule.action === "boost" ? "必看" : "屏蔽"}
+														</span>
+														<span className="font-semibold text-stone-800 dark:text-stone-100">{rule.name}</span>
+														<span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-500 dark:bg-stone-800 dark:text-stone-400">
+															{formatRuleScope(rule)} · {RULE_FIELD_LABELS[rule.field]} ·{" "}
+															{rule.match_type === "regex" ? "正则" : "关键词"}
+														</span>
+														<span className="text-[10px] text-stone-400 tabular-nums">命中 {rule.match_count}</span>
+													</div>
+													<div className="mt-0.5 truncate font-mono text-[11px] text-stone-500 dark:text-stone-400">
+														{rule.pattern}
+													</div>
+												</div>
+												<div className="flex shrink-0 items-center gap-1.5">
+													<input
+														type="checkbox"
+														checked={rule.is_enabled === 1}
+														disabled={togglingRuleId === rule.id}
+														onChange={() => handleToggleRule(rule)}
+														aria-label={`启用或停用规则 ${rule.name}`}
+														title="启用/停用规则（即时生效）"
+														className="accent-orange-500"
+													/>
+													<button
+														type="button"
+														onClick={() => setDeletingRule(rule)}
+														aria-label={`删除规则 ${rule.name}`}
+														title="删除规则"
+														className="flex h-6 w-6 items-center justify-center rounded text-stone-400 transition hover:bg-red-50 hover:text-red-600 active:scale-[0.97] dark:hover:bg-red-950/40"
 													>
-														{rule.action === "boost" ? "必看" : "屏蔽"}
-													</span>
-													<span className="font-semibold text-stone-800 dark:text-stone-100">{rule.name}</span>
-													<span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-500 dark:bg-stone-800 dark:text-stone-400">
-														{formatRuleScope(rule)} · {RULE_FIELD_LABELS[rule.field]} ·{" "}
-														{rule.match_type === "regex" ? "正则" : "关键词"}
-													</span>
-													<span className="text-[10px] text-stone-400 tabular-nums">命中 {rule.match_count}</span>
-												</div>
-												<div className="mt-0.5 truncate font-mono text-[11px] text-stone-500 dark:text-stone-400">
-													{rule.pattern}
+														<Trash2 className="h-3.5 w-3.5" />
+													</button>
 												</div>
 											</div>
-											<div className="flex shrink-0 items-center gap-1.5">
-												<input
-													type="checkbox"
-													checked={rule.is_enabled === 1}
-													onChange={() => handleToggleRule(rule)}
-													title="启用/停用规则"
-													className="accent-orange-500"
-												/>
-												<button
-													type="button"
-													onClick={() => handleDeleteRule(rule)}
-													title="删除规则"
-													className="flex h-6 w-6 items-center justify-center rounded text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
-												>
-													<Trash2 className="h-3.5 w-3.5" />
-												</button>
-											</div>
-										</div>
-									))}
+										))}
+									</div>
+								)}
+
+								{/* Add New Rule Inline Box */}
+								<div className="space-y-2.5 rounded-xl border border-dashed border-stone-300/90 bg-white/80 p-3 dark:border-stone-700 dark:bg-stone-900/60">
+									<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+										<input
+											type="text"
+											placeholder="规则名称（如：屏蔽软文）"
+											value={ruleName}
+											onChange={(e) => setRuleName(e.target.value)}
+											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2.5 text-xs text-stone-900 outline-none focus:border-orange-400 focus:bg-white dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+										/>
+										<select
+											value={ruleAction}
+											onChange={(e) => setRuleAction(e.target.value as FilterRuleAction)}
+											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+										>
+											<option value="mute">屏蔽（跳过 AI 并静默）</option>
+											<option value="boost">必看（高亮直达未读流）</option>
+										</select>
+										<select
+											value={ruleField}
+											onChange={(e) => setRuleField(e.target.value as FilterRuleField)}
+											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+										>
+											<option value="title">匹配：标题</option>
+											<option value="any">匹配：全部字段</option>
+											<option value="content">匹配：正文摘要</option>
+											<option value="author">匹配：作者</option>
+											<option value="url">匹配：链接</option>
+										</select>
+									</div>
+
+									<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+										<select
+											value={ruleScope}
+											onChange={(e) => {
+												setRuleScope(e.target.value as FilterRuleScope);
+												setRuleTargetId("");
+											}}
+											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+										>
+											<option value="global">作用域：全局</option>
+											<option value="folder">作用域：指定分组</option>
+											<option value="feed">作用域：指定订阅源</option>
+										</select>
+
+										{ruleScope === "folder" ? (
+											<select
+												value={ruleTargetId}
+												onChange={(e) => setRuleTargetId(e.target.value)}
+												className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+											>
+												<option value="">选择分组…</option>
+												{folders.map((f) => (
+													<option key={f.id} value={f.id}>
+														{f.name}
+													</option>
+												))}
+											</select>
+										) : ruleScope === "feed" ? (
+											<select
+												value={ruleTargetId}
+												onChange={(e) => setRuleTargetId(e.target.value)}
+												className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+											>
+												<option value="">选择订阅源…</option>
+												{feeds.map((fd) => (
+													<option key={fd.id} value={fd.id}>
+														{fd.title}
+													</option>
+												))}
+											</select>
+										) : (
+											<select
+												value={ruleMatchType}
+												onChange={(e) => setRuleMatchType(e.target.value as FilterRuleMatchType)}
+												className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+											>
+												<option value="keyword">关键词（用 | 分隔多个）</option>
+												<option value="regex">正则表达式（忽略大小写）</option>
+											</select>
+										)}
+
+										{ruleScope !== "global" ? (
+											<select
+												value={ruleMatchType}
+												onChange={(e) => setRuleMatchType(e.target.value as FilterRuleMatchType)}
+												className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+											>
+												<option value="keyword">关键词（| 分隔）</option>
+												<option value="regex">正则表达式</option>
+											</select>
+										) : (
+											<div />
+										)}
+									</div>
+
+									<div className="flex items-center gap-2">
+										<input
+											type="text"
+											placeholder={
+												ruleMatchType === "regex"
+													? "正则，如 ^(早报|晚报)\\b"
+													: "关键词，用 | 分隔，如 促销|抽奖|赞助|招聘"
+											}
+											value={rulePattern}
+											onChange={(e) => setRulePattern(e.target.value)}
+											className="h-8 flex-1 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2.5 font-mono text-xs text-stone-900 outline-none focus:border-orange-400 focus:bg-white dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
+										/>
+										<button
+											type="button"
+											onClick={handleCreateRule}
+											disabled={addingRule}
+											className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-stone-900 px-3 text-xs font-semibold text-white transition hover:bg-stone-800 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:bg-orange-500 dark:hover:bg-orange-600"
+										>
+											{addingRule ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+											<span>添加规则</span>
+										</button>
+									</div>
 								</div>
-							)}
+							</div>
 
-							{/* Add New Rule Inline Box */}
-							<div className="space-y-2.5 rounded-xl border border-dashed border-stone-300/90 bg-white/80 p-3 dark:border-stone-700 dark:bg-stone-900/60">
-								<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-									<input
-										type="text"
-										placeholder="规则名称（如：屏蔽软文）"
-										value={ruleName}
-										onChange={(e) => setRuleName(e.target.value)}
-										className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2.5 text-xs text-stone-900 outline-none focus:border-orange-400 focus:bg-white dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-									/>
-									<select
-										value={ruleAction}
-										onChange={(e) => setRuleAction(e.target.value as FilterRuleAction)}
-										className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-									>
-										<option value="mute">屏蔽（跳过 AI 并静默）</option>
-										<option value="boost">必看（高亮直达未读流）</option>
-									</select>
-									<select
-										value={ruleField}
-										onChange={(e) => setRuleField(e.target.value as FilterRuleField)}
-										className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-									>
-										<option value="title">匹配：标题</option>
-										<option value="any">匹配：全部字段</option>
-										<option value="content">匹配：正文摘要</option>
-										<option value="author">匹配：作者</option>
-										<option value="url">匹配：链接</option>
-									</select>
-								</div>
-
-								<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-									<select
-										value={ruleScope}
-										onChange={(e) => {
-											setRuleScope(e.target.value as FilterRuleScope);
-											setRuleTargetId("");
-										}}
-										className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-									>
-										<option value="global">作用域：全局</option>
-										<option value="folder">作用域：指定分组</option>
-										<option value="feed">作用域：指定订阅源</option>
-									</select>
-
-									{ruleScope === "folder" ? (
-										<select
-											value={ruleTargetId}
-											onChange={(e) => setRuleTargetId(e.target.value)}
-											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-										>
-											<option value="">选择分组…</option>
-											{folders.map((f) => (
-												<option key={f.id} value={f.id}>
-													{f.name}
-												</option>
-											))}
-										</select>
-									) : ruleScope === "feed" ? (
-										<select
-											value={ruleTargetId}
-											onChange={(e) => setRuleTargetId(e.target.value)}
-											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-										>
-											<option value="">选择订阅源…</option>
-											{feeds.map((fd) => (
-												<option key={fd.id} value={fd.id}>
-													{fd.title}
-												</option>
-											))}
-										</select>
-									) : (
-										<select
-											value={ruleMatchType}
-											onChange={(e) => setRuleMatchType(e.target.value as FilterRuleMatchType)}
-											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-										>
-											<option value="keyword">关键词（用 | 分隔多个）</option>
-											<option value="regex">正则表达式（忽略大小写）</option>
-										</select>
-									)}
-
-									{ruleScope !== "global" ? (
-										<select
-											value={ruleMatchType}
-											onChange={(e) => setRuleMatchType(e.target.value as FilterRuleMatchType)}
-											className="h-8 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2 text-xs text-stone-900 outline-none dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-										>
-											<option value="keyword">关键词（| 分隔）</option>
-											<option value="regex">正则表达式</option>
-										</select>
-									) : (
-										<div />
-									)}
-								</div>
-
-								<div className="flex items-center gap-2">
-									<input
-										type="text"
-										placeholder={
-											ruleMatchType === "regex"
-												? "正则，如 ^(早报|晚报)\\b"
-												: "关键词，用 | 分隔，如 促销|抽奖|赞助|招聘"
-										}
-										value={rulePattern}
-										onChange={(e) => setRulePattern(e.target.value)}
-										className="h-8 flex-1 rounded-lg border border-stone-200/90 bg-stone-50/70 px-2.5 font-mono text-xs text-stone-900 outline-none focus:border-orange-400 focus:bg-white dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-									/>
+							{/* 3. Low-Score Time Decay */}
+							<div className="space-y-3 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
+										<Clock className="h-3.5 w-3.5 text-orange-500" />
+										<span>低分文章时间衰减自动已读</span>
+										<span className={saveRequiredBadgeClass}>配置需保存</span>
+									</div>
 									<button
 										type="button"
-										onClick={handleCreateRule}
-										disabled={addingRule}
-										className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-stone-900 px-3 text-xs font-semibold text-white transition hover:bg-stone-800 disabled:opacity-50 dark:bg-orange-500 dark:hover:bg-orange-600"
+										onClick={handleRunDecayNow}
+										disabled={runningDecay}
+										className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-700 transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
 									>
-										{addingRule ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-										<span>添加规则</span>
+										{runningDecay && <Loader2 className="h-3 w-3 animate-spin" />}
+										<span>立即清理一次</span>
 									</button>
 								</div>
-							</div>
-						</div>
 
-						{/* 3. Low-Score Time Decay */}
-						<div className="space-y-3 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
-							<div className="flex flex-wrap items-center justify-between gap-2">
-								<div className="flex items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
-									<Clock className="h-3.5 w-3.5 text-orange-500" />
-									<span>低分文章时间衰减自动已读</span>
-								</div>
-								<button
-									type="button"
-									onClick={handleRunDecayNow}
-									disabled={runningDecay}
-									className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-700 hover:border-orange-300 hover:text-orange-600 disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
-								>
-									{runningDecay && <Loader2 className="h-3 w-3 animate-spin" />}
-									<span>立即清理一次</span>
-								</button>
-							</div>
-
-							<label className="flex cursor-pointer items-start gap-2.5 text-xs text-stone-700 dark:text-stone-300">
-								<input
-									type="checkbox"
-									checked={form.auto_decay_enabled === "true"}
-									onChange={(e) =>
-										setForm({ ...form, auto_decay_enabled: e.target.checked ? "true" : "false" })
-									}
-									className="mt-0.5 accent-orange-500"
-								/>
-								<span>
-									启用自动过期归档（绝不触碰 4~5★ 高分、星标收藏、必看规则命中及核心源未评分文章）
-								</span>
-							</label>
-
-							<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-								<div>
-									<label className={labelClass}>超时时长（小时）</label>
-									<select
-										value={form.auto_decay_hours}
-										onChange={(e) => setForm({ ...form, auto_decay_hours: e.target.value })}
-										className={inputClass}
-									>
-										<option value="24">24 小时（1 天）</option>
-										<option value="48">48 小时（2 天）</option>
-										<option value="72">72 小时（3 天，推荐）</option>
-										<option value="168">168 小时（7 天）</option>
-										<option value="336">336 小时（14 天）</option>
-									</select>
-								</div>
-								<div>
-									<label className={labelClass}>自动已读最高评分</label>
-									<select
-										value={form.auto_decay_max_score}
-										onChange={(e) => setForm({ ...form, auto_decay_max_score: e.target.value })}
-										className={inputClass}
-									>
-										<option value="2">仅 1~2★ 低质文章</option>
-										<option value="3">3★ 及以下（推荐，保留 4~5★）</option>
-									</select>
-								</div>
-							</div>
-						</div>
-					</div>
-				)}
-
-				{activeTab === "ai" && (
-					<div className="space-y-4">
-						<div className="flex items-center justify-between gap-2">
-							<h4 className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
-								AI 摘要、额度护栏与翻译配置
-							</h4>
-							{dailyAiUsage && (
-								<span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-stone-600 dark:bg-stone-800 dark:text-stone-300">
-									今日自动 AI：{dailyAiUsage.used} / {dailyAiUsage.limit > 0 ? dailyAiUsage.limit : "∞"} 次
-								</span>
-							)}
-						</div>
-
-						<div className={checkboxBoxClass}>
-							<label className="flex cursor-pointer items-start gap-2.5">
-								<input
-									type="checkbox"
-									checked={form.ai_enabled === "true"}
-									onChange={(e) => setForm({ ...form, ai_enabled: e.target.checked ? "true" : "false" })}
-									className="mt-0.5 accent-orange-500"
-								/>
-								<span>启用新文章自动 AI 摘要 / 标题翻译 / 推荐度评分</span>
-							</label>
-							<label className="flex cursor-pointer items-start gap-2.5">
-								<input
-									type="checkbox"
-									checked={form.batch_title_translate === "true"}
-									onChange={(e) =>
-										setForm({ ...form, batch_title_translate: e.target.checked ? "true" : "false" })
-									}
-									className="mt-0.5 accent-orange-500"
-								/>
-								<span>
-									短讯 / 快讯源启用批量标题翻译
-									<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
-										将快讯源或因字数不足跳过摘要的外文标题合并为 1 次 AI 调用批量翻成中文（成本约为逐篇摘要的 1/15）
+								<label className="flex cursor-pointer items-start gap-2.5 text-xs text-stone-700 dark:text-stone-300">
+									<input
+										type="checkbox"
+										checked={form.auto_decay_enabled === "true"}
+										onChange={(e) =>
+											setForm({ ...form, auto_decay_enabled: e.target.checked ? "true" : "false" })
+										}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>
+										启用自动过期归档（绝不触碰 4~5★ 高分、星标收藏、必看规则命中及核心源未评分文章）
 									</span>
-								</span>
-							</label>
-						</div>
+								</label>
 
-						<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-							<div>
-								<label className={labelClass}>自动摘要最小字数（等效词）</label>
-								<input
-									type="number"
-									min={0}
-									max={20000}
-									step={50}
-									value={form.ai_min_words}
-									onChange={(e) => setForm({ ...form, ai_min_words: e.target.value })}
-									className={inputClass}
-								/>
-								<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
-									汉字按字、英文按词计；低于阈值跳过自动摘要（0 = 不限），阅读时仍可手动触发
-								</p>
-							</div>
-							<div>
-								<label className={labelClass}>每日自动 AI 上限（次 / UTC 日）</label>
-								<input
-									type="number"
-									min={0}
-									max={10000}
-									step={10}
-									value={form.ai_daily_limit}
-									onChange={(e) => setForm({ ...form, ai_daily_limit: e.target.value })}
-									className={inputClass}
-								/>
-								<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
-									达上限后暂停后台自动摘要，保留免费 Neurons 给手动翻译与简报（0 = 不限）
-								</p>
-							</div>
-						</div>
-
-						<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-							<div>
-								<label className={labelClass}>AI 引擎</label>
-								<select
-									value={form.ai_provider}
-									onChange={(e) => setForm({ ...form, ai_provider: e.target.value as AppSettings["ai_provider"] })}
-									className={inputClass}
-								>
-									<option value="workers-ai">Workers AI（免费额度优先）</option>
-									<option value="openai-compatible">外部 OpenAI 兼容 / AI Gateway</option>
-								</select>
-							</div>
-							<div>
-								<label className={labelClass}>目标语言</label>
-								<select
-									value={form.target_language}
-									onChange={(e) => setForm({ ...form, target_language: e.target.value })}
-									className={inputClass}
-								>
-									<option value="zh-CN">简体中文 (zh-CN)</option>
-									<option value="zh-TW">繁體中文 (zh-TW)</option>
-									<option value="en">English (en)</option>
-								</select>
-							</div>
-						</div>
-
-						{form.ai_provider === "workers-ai" ? (
-							<div>
-								<label className={labelClass}>Workers AI 模型</label>
-								<input
-									type="text"
-									value={form.ai_model}
-									onChange={(e) => setForm({ ...form, ai_model: e.target.value })}
-									className={`${inputClass} font-mono text-[13px]`}
-								/>
-								<p className="mt-1.5 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
-									性价比首选：<code>@cf/zai-org/glm-4.7-flash</code>（$0.06/M 输入，Free 套餐可用）；进阶可选{" "}
-									<code>@cf/deepseek-ai/deepseek-v4.1-flash-1017</code>（需 Paid）或 <code>@cf/qwen/qwen3.8-27b</code>
-								</p>
-							</div>
-						) : (
-							<div className="space-y-3.5">
-								<div>
-									<label className={labelClass}>OpenAI 兼容 Base URL（推荐填 AI Gateway 地址）</label>
-									<input
-										type="url"
-										placeholder="https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/deepseek"
-										value={form.external_ai_base_url}
-										onChange={(e) => setForm({ ...form, external_ai_base_url: e.target.value })}
-										className={`${inputClass} font-mono text-[13px]`}
-									/>
+								<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+									<div>
+										<label className={labelClass}>超时时长（小时）</label>
+										<select
+											value={form.auto_decay_hours}
+											onChange={(e) => setForm({ ...form, auto_decay_hours: e.target.value })}
+											className={inputClass}
+										>
+											<option value="24">24 小时（1 天）</option>
+											<option value="48">48 小时（2 天）</option>
+											<option value="72">72 小时（3 天，推荐）</option>
+											<option value="168">168 小时（7 天）</option>
+											<option value="336">336 小时（14 天）</option>
+										</select>
+									</div>
+									<div>
+										<label className={labelClass}>自动已读最高评分</label>
+										<select
+											value={form.auto_decay_max_score}
+											onChange={(e) => setForm({ ...form, auto_decay_max_score: e.target.value })}
+											className={inputClass}
+										>
+											<option value="2">仅 1~2★ 低质文章</option>
+											<option value="3">3★ 及以下（推荐，保留 4~5★）</option>
+										</select>
+									</div>
 								</div>
-								<div>
-									<label className={labelClass}>模型 ID</label>
-									<input
-										type="text"
-										placeholder="deepseek-chat / gemini-2.5-flash"
-										value={form.external_ai_model}
-										onChange={(e) => setForm({ ...form, external_ai_model: e.target.value })}
-										className={`${inputClass} font-mono text-[13px]`}
-									/>
+							</div>
+						</div>
+					)}
+
+					{activeTab === "ai" && (
+						<div className="space-y-4">
+							<div className="flex flex-wrap items-center justify-between gap-2">
+								<div className="flex items-center gap-2">
+									<h4 className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
+										AI 摘要、额度护栏与翻译配置
+									</h4>
+									<span className={saveRequiredBadgeClass}>需点击保存</span>
 								</div>
-								{!capabilities.hasExternalAiKey && (
-									<p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-400">
-										提示：尚未检测到 <code>EXTERNAL_AI_API_KEY</code> Secret，请通过{" "}
-										<code>pnpm wrangler secret put EXTERNAL_AI_API_KEY</code> 配置。
-									</p>
+								{dailyAiUsage && (
+									<span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+										今日自动 AI：{dailyAiUsage.used} / {dailyAiUsage.limit > 0 ? dailyAiUsage.limit : "∞"} 次
+									</span>
 								)}
 							</div>
-						)}
 
-						<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-							<div>
-								<label className={labelClass}>每日简报最低评分</label>
-								<select
-									value={form.digest_min_score}
-									onChange={(e) => setForm({ ...form, digest_min_score: e.target.value })}
-									className={inputClass}
-								>
-									<option value="3">3★ 及以上</option>
-									<option value="4">4★ 及以上（推荐）</option>
-									<option value="5">仅 5★ 必读</option>
-								</select>
+							<div className={checkboxBoxClass}>
+								<label className="flex cursor-pointer items-start gap-2.5">
+									<input
+										type="checkbox"
+										checked={form.ai_enabled === "true"}
+										onChange={(e) => setForm({ ...form, ai_enabled: e.target.checked ? "true" : "false" })}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>启用新文章自动 AI 摘要 / 标题翻译 / 推荐度评分</span>
+								</label>
+								<label className="flex cursor-pointer items-start gap-2.5">
+									<input
+										type="checkbox"
+										checked={form.batch_title_translate === "true"}
+										onChange={(e) =>
+											setForm({ ...form, batch_title_translate: e.target.checked ? "true" : "false" })
+										}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>
+										短讯 / 快讯源启用批量标题翻译
+										<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
+											将快讯源或因字数不足跳过摘要的外文标题合并为 1 次 AI 调用批量翻成中文（成本约为逐篇摘要的 1/15）
+										</span>
+									</span>
+								</label>
 							</div>
-							<div>
-								<label className={labelClass}>新订阅默认全文模式</label>
-								<select
-									value={form.default_fulltext_mode}
-									onChange={(e) => setForm({ ...form, default_fulltext_mode: e.target.value as FulltextMode })}
-									className={inputClass}
-								>
-									<option value="auto">智能判断</option>
-									<option value="always">总是抓全文</option>
-									<option value="browser">Browser Run</option>
-									<option value="off">关闭</option>
-								</select>
+
+							<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+								<div>
+									<label className={labelClass}>自动摘要最小字数（等效词）</label>
+									<input
+										type="number"
+										min={0}
+										max={20000}
+										step={50}
+										value={form.ai_min_words}
+										onChange={(e) => setForm({ ...form, ai_min_words: e.target.value })}
+										className={inputClass}
+									/>
+									<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
+										汉字按字、英文按词计；低于阈值跳过自动摘要（0 = 不限），阅读时仍可手动触发
+									</p>
+								</div>
+								<div>
+									<label className={labelClass}>每日自动 AI 上限（次 / UTC 日）</label>
+									<input
+										type="number"
+										min={0}
+										max={10000}
+										step={10}
+										value={form.ai_daily_limit}
+										onChange={(e) => setForm({ ...form, ai_daily_limit: e.target.value })}
+										className={inputClass}
+									/>
+									<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
+										达上限后暂停后台自动摘要，保留免费 Neurons 给手动翻译与简报（0 = 不限）
+									</p>
+								</div>
+							</div>
+
+							<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+								<div>
+									<label className={labelClass}>AI 引擎</label>
+									<select
+										value={form.ai_provider}
+										onChange={(e) => setForm({ ...form, ai_provider: e.target.value as AppSettings["ai_provider"] })}
+										className={inputClass}
+									>
+										<option value="workers-ai">Workers AI（免费额度优先）</option>
+										<option value="openai-compatible">外部 OpenAI 兼容 / AI Gateway</option>
+									</select>
+								</div>
+								<div>
+									<label className={labelClass}>目标语言</label>
+									<select
+										value={form.target_language}
+										onChange={(e) => setForm({ ...form, target_language: e.target.value })}
+										className={inputClass}
+									>
+										<option value="zh-CN">简体中文 (zh-CN)</option>
+										<option value="zh-TW">繁體中文 (zh-TW)</option>
+										<option value="en">English (en)</option>
+									</select>
+								</div>
+							</div>
+
+							{form.ai_provider === "workers-ai" ? (
+								<div>
+									<label className={labelClass}>Workers AI 模型</label>
+									<input
+										type="text"
+										value={form.ai_model}
+										onChange={(e) => setForm({ ...form, ai_model: e.target.value })}
+										className={`${inputClass} font-mono text-[13px]`}
+									/>
+									<p className="mt-1.5 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
+										性价比首选：<code>@cf/zai-org/glm-4.7-flash</code>（$0.06/M 输入，Free 套餐可用）；进阶可选{" "}
+										<code>@cf/deepseek-ai/deepseek-v4.1-flash-1017</code>（需 Paid）或 <code>@cf/qwen/qwen3.8-27b</code>
+									</p>
+								</div>
+							) : (
+								<div className="space-y-3.5">
+									<div>
+										<label className={labelClass}>OpenAI 兼容 Base URL（推荐填 AI Gateway 地址）</label>
+										<input
+											type="url"
+											placeholder="https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/deepseek"
+											value={form.external_ai_base_url}
+											onChange={(e) => setForm({ ...form, external_ai_base_url: e.target.value })}
+											className={`${inputClass} font-mono text-[13px]`}
+										/>
+									</div>
+									<div>
+										<label className={labelClass}>模型 ID</label>
+										<input
+											type="text"
+											placeholder="deepseek-chat / gemini-2.5-flash"
+											value={form.external_ai_model}
+											onChange={(e) => setForm({ ...form, external_ai_model: e.target.value })}
+											className={`${inputClass} font-mono text-[13px]`}
+										/>
+									</div>
+									{!capabilities.hasExternalAiKey && (
+										<p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-400">
+											提示：尚未检测到 <code>EXTERNAL_AI_API_KEY</code> Secret，请通过{" "}
+											<code>pnpm wrangler secret put EXTERNAL_AI_API_KEY</code> 配置。
+										</p>
+									)}
+								</div>
+							)}
+
+							<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+								<div>
+									<label className={labelClass}>每日简报最低评分</label>
+									<select
+										value={form.digest_min_score}
+										onChange={(e) => setForm({ ...form, digest_min_score: e.target.value })}
+										className={inputClass}
+									>
+										<option value="3">3★ 及以上</option>
+										<option value="4">4★ 及以上（推荐）</option>
+										<option value="5">仅 5★ 必读</option>
+									</select>
+								</div>
+								<div>
+									<label className={labelClass}>新订阅默认全文模式</label>
+									<select
+										value={form.default_fulltext_mode}
+										onChange={(e) => setForm({ ...form, default_fulltext_mode: e.target.value as FulltextMode })}
+										className={inputClass}
+									>
+										<option value="auto">智能判断</option>
+										<option value="always">总是抓全文</option>
+										<option value="browser">Browser Run</option>
+										<option value="off">关闭</option>
+									</select>
+								</div>
+							</div>
+
+							{/* Runtime Capabilities */}
+							<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-stone-50/80 px-3.5 py-2.5 text-[11px] text-stone-500 dark:bg-stone-800/50 dark:text-stone-400">
+								<span>Browser Run: {capabilities.hasBrowserBinding ? "✅ 已绑定" : "⚠️ 未绑定"}</span>
+								<span className="text-stone-300 dark:text-stone-700">·</span>
+								<span>图片代理签名: {capabilities.hasImageProxySecret ? "✅ 已启用" : "⚠️ 未设 Secret"}</span>
+								<span className="text-stone-300 dark:text-stone-700">·</span>
+								<span>AI Gateway: {capabilities.hasAiGateway ? "✅ 已配置" : "直连模式"}</span>
 							</div>
 						</div>
+					)}
 
-						{/* Runtime Capabilities */}
-						<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-stone-50/80 px-3.5 py-2.5 text-[11px] text-stone-500 dark:bg-stone-800/50 dark:text-stone-400">
-							<span>Browser Run: {capabilities.hasBrowserBinding ? "✅ 已绑定" : "⚠️ 未绑定"}</span>
-							<span className="text-stone-300 dark:text-stone-700">·</span>
-							<span>图片代理签名: {capabilities.hasImageProxySecret ? "✅ 已启用" : "⚠️ 未设 Secret"}</span>
-							<span className="text-stone-300 dark:text-stone-700">·</span>
-							<span>AI Gateway: {capabilities.hasAiGateway ? "✅ 已配置" : "直连模式"}</span>
-						</div>
-					</div>
-				)}
-
-				{activeTab === "newsletter" && (
-					<div className="rounded-xl border border-amber-200/80 bg-amber-50/60 p-4 dark:border-amber-500/25 dark:bg-amber-950/20">
-						<div className="mb-2 flex items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-300">
-							<Mail className="h-4 w-4 shrink-0" />
-							<span>Newsletter 邮件转 RSS（Cloudflare Email Routing）</span>
-						</div>
-						<p className="text-xs leading-relaxed text-amber-900/80 dark:text-amber-200/80">
-							在 Cloudflare Dashboard 开启域名的 <strong>Email Routing</strong>，将收件地址（或 Catch-all）路由到本 Worker（
-							<code>cf-rss</code>），发往该邮箱的所有 Newsletter 将自动剥离追踪像素并生成 AI 摘要。
-						</p>
-						<div className="mt-3 flex items-center gap-2">
-							<input
-								type="text"
-								value={form.newsletter_address}
-								onChange={(e) => setForm({ ...form, newsletter_address: e.target.value })}
-								className="h-9 flex-1 rounded-lg border border-amber-300/80 bg-white px-3 font-mono text-xs text-stone-800 outline-none transition focus:border-amber-500 focus:ring-2 focus:ring-amber-500/15 dark:border-amber-500/30 dark:bg-stone-900 dark:text-stone-100"
-							/>
+					{activeTab === "newsletter" && (
+						<div className="rounded-xl border border-amber-200/80 bg-amber-50/60 p-4 dark:border-amber-500/25 dark:bg-amber-950/20">
+							<div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-300">
+								<Mail className="h-4 w-4 shrink-0" />
+								<span>Newsletter 邮件转 RSS（Cloudflare Email Routing）</span>
+								<span className={instantBadgeClass}>复制 / 测试即时执行</span>
+								<span className={saveRequiredBadgeClass}>修改地址需保存</span>
+							</div>
+							<p className="text-xs leading-relaxed text-amber-900/80 dark:text-amber-200/80">
+								在 Cloudflare Dashboard 开启域名的 <strong>Email Routing</strong>，将收件地址（或 Catch-all）路由到本 Worker（
+								<code>cf-rss</code>），发往该邮箱的所有 Newsletter 将自动剥离追踪像素并生成 AI 摘要。
+							</p>
+							<div className="mt-3 flex items-center gap-2">
+								<input
+									type="text"
+									value={form.newsletter_address}
+									onChange={(e) => setForm({ ...form, newsletter_address: e.target.value })}
+									className="h-9 flex-1 rounded-lg border border-amber-300/80 bg-white px-3 font-mono text-xs text-stone-800 outline-none transition focus:border-amber-500 focus:ring-2 focus:ring-amber-500/15 dark:border-amber-500/30 dark:bg-stone-900 dark:text-stone-100"
+								/>
+								<button
+									type="button"
+									onClick={copyAddress}
+									className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition active:scale-[0.97] ${
+										copied
+											? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/50 dark:text-emerald-300"
+											: "border-amber-300/80 bg-white text-amber-800 hover:bg-amber-100/80 dark:border-amber-500/30 dark:bg-stone-900 dark:text-amber-200 dark:hover:bg-amber-950/50"
+									}`}
+								>
+									{copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+									<span>{copied ? "已复制" : "复制"}</span>
+								</button>
+							</div>
 							<button
 								type="button"
-								onClick={copyAddress}
-								className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-amber-300/80 bg-white px-3 text-xs font-medium text-amber-800 transition hover:bg-amber-100/80 dark:border-amber-500/30 dark:bg-stone-900 dark:text-amber-200 dark:hover:bg-amber-950/50"
+								onClick={handleSimulateNewsletter}
+								disabled={simulating}
+								className="mt-3 flex h-8 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white transition hover:bg-amber-700 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
 							>
-								{copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-								<span>{copied ? "已复制" : "复制"}</span>
+								{simulating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+								<span>发送一封测试 Newsletter（本地联调）</span>
 							</button>
 						</div>
-						<button
-							type="button"
-							onClick={handleSimulateNewsletter}
-							disabled={simulating}
-							className="mt-3 flex h-8 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
-						>
-							{simulating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-							<span>发送一封测试 Newsletter（本地联调）</span>
-						</button>
-					</div>
-				)}
+					)}
 
-				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<button type="button" onClick={onClose} className={secondaryBtnClass}>
-						取消
-					</button>
-					<button type="submit" disabled={saving} className={primaryBtnClass}>
-						{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-						<span>保存设置</span>
-					</button>
-				</div>
-			</form>
-		</ModalShell>
+					<div className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+						<div className="flex min-w-0 items-center gap-2 text-[11px]">
+							{isDirty ? (
+								<>
+									<span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
+										<span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+										<span>有未保存的配置改动</span>
+									</span>
+									<button
+										type="button"
+										disabled={saving}
+										onClick={handleResetForm}
+										className="rounded-md px-1.5 py-0.5 font-medium text-stone-500 underline-offset-2 transition hover:bg-stone-100 hover:text-stone-800 hover:underline active:scale-[0.97] disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+									>
+										还原
+									</button>
+								</>
+							) : (
+								<span className="text-stone-400 dark:text-stone-500">
+									过滤规则与测试操作即时生效；其余配置修改后点击保存
+								</span>
+							)}
+						</div>
+						<div className="flex items-center gap-2.5">
+							<ModalCancelButton disabled={saving}>{isDirty ? "取消" : "关闭"}</ModalCancelButton>
+							<button type="submit" disabled={saving} className={primaryBtnClass}>
+								{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+								<span>保存设置</span>
+							</button>
+						</div>
+					</div>
+				</form>
+			</ModalShell>
+
+			<ConfirmDialog
+				open={Boolean(deletingRule)}
+				title={deletingRule ? `删除过滤规则「${deletingRule.name}」？` : "删除过滤规则？"}
+				description="删除后该规则将立即停止对新入库文章生效（已处理的历史文章不受影响）。"
+				confirmLabel="确认删除"
+				cancelLabel="取消"
+				destructive
+				busy={deletingRuleBusy}
+				onConfirm={executeDeleteRule}
+				onCancel={() => {
+					if (!deletingRuleBusy) setDeletingRule(null);
+				}}
+			/>
+		</>
 	);
 }

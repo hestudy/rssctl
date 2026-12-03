@@ -1,9 +1,32 @@
 import type { ArticleDetail, ArticleSummary, Feed } from "../../shared/types";
 
+export const ARTICLES_PAGE_SIZE = 60;
+
 export interface RetainedArticleState {
 	scopeKey: string;
 	index: number;
 	article: ArticleSummary;
+}
+
+/**
+ * Flattens paginated article responses while deduplicating by article ID so
+ * newly ingested items or read-state shifts between pages never produce duplicate cards.
+ */
+export function flattenArticlePages(
+	pages: ReadonlyArray<{ articles: ArticleSummary[] }> | undefined,
+): ArticleSummary[] {
+	if (!pages || pages.length === 0) return [];
+	const seen = new Set<string>();
+	const result: ArticleSummary[] = [];
+	for (const page of pages) {
+		for (const article of page.articles) {
+			if (!seen.has(article.id)) {
+				seen.add(article.id);
+				result.push(article);
+			}
+		}
+	}
+	return result;
 }
 
 /**
@@ -85,6 +108,7 @@ export function resolveVisibleArticles(params: {
 						ai_error: activeDetail.ai_error,
 						is_read: activeDetail.is_read,
 						is_starred: activeDetail.is_starred,
+						is_disliked: activeDetail.is_disliked,
 						read_at: activeDetail.read_at,
 						has_translation: activeDetail.has_translation,
 					}
