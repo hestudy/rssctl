@@ -192,6 +192,24 @@ export function ArticleList({
 											<span className="truncate font-medium">{article.feed_title || "订阅源"}</span>
 										</div>
 										<div className="flex shrink-0 items-center gap-1.5 tabular-nums">
+											{article.is_boosted && (
+												<span
+													title="命中必看规则"
+													className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+												>
+													必看
+												</span>
+											)}
+											{article.feed_tier === "filter" &&
+												!article.is_boosted &&
+												(article.ai_score === null || article.ai_score < 4) && (
+													<span
+														title="来自「仅看精选」源，未达 4★ 已在主未读流静默"
+														className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-400 dark:bg-stone-800 dark:text-stone-500"
+													>
+														静默
+													</span>
+												)}
 											{article.ai_score !== null && (
 												<span
 													className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${

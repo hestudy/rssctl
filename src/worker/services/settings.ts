@@ -2,6 +2,15 @@ import type { AppSettings, DailyAiUsage, FulltextMode } from "../../shared/types
 
 export const DEFAULT_AI_MIN_WORDS = 300;
 export const DEFAULT_AI_DAILY_LIMIT = 150;
+export const DEFAULT_AUTO_DECAY_HOURS = 72;
+export const DEFAULT_AUTO_DECAY_MAX_SCORE = 3;
+
+export function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const n = Number.parseInt(raw.trim(), 10);
+	if (!Number.isFinite(n)) return fallback;
+	return Math.min(max, Math.max(min, n));
+}
 
 export function getTodayUtcDateKey(nowMs = Date.now()): string {
 	return new Date(nowMs).toISOString().slice(0, 10);
@@ -43,6 +52,13 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 		ai_min_words: String(parseNonNegativeInt(map.get("ai_min_words"), DEFAULT_AI_MIN_WORDS, 20_000)),
 		ai_daily_limit: String(parseNonNegativeInt(map.get("ai_daily_limit"), DEFAULT_AI_DAILY_LIMIT, 10_000)),
 		batch_title_translate: map.get("batch_title_translate") ?? "true",
+		interest_topics: (map.get("interest_topics") ?? "").slice(0, 2000),
+		avoid_topics: (map.get("avoid_topics") ?? "").slice(0, 2000),
+		auto_decay_enabled: map.get("auto_decay_enabled") === "false" ? "false" : "true",
+		auto_decay_hours: String(parseBoundedInt(map.get("auto_decay_hours"), DEFAULT_AUTO_DECAY_HOURS, 12, 720)),
+		auto_decay_max_score: String(
+			parseBoundedInt(map.get("auto_decay_max_score"), DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3),
+		),
 	};
 }
 
@@ -99,6 +115,11 @@ export async function updateAppSettings(
 		"ai_min_words",
 		"ai_daily_limit",
 		"batch_title_translate",
+		"interest_topics",
+		"avoid_topics",
+		"auto_decay_enabled",
+		"auto_decay_hours",
+		"auto_decay_max_score",
 	]);
 
 	const statements: D1PreparedStatement[] = [];
@@ -110,8 +131,14 @@ export async function updateAppSettings(
 			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_MIN_WORDS, 20_000));
 		} else if (key === "ai_daily_limit") {
 			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_DAILY_LIMIT, 10_000));
-		} else if (key === "batch_title_translate" || key === "ai_enabled") {
+		} else if (key === "batch_title_translate" || key === "ai_enabled" || key === "auto_decay_enabled") {
 			normalized = normalized === "false" ? "false" : "true";
+		} else if (key === "auto_decay_hours") {
+			normalized = String(parseBoundedInt(normalized, DEFAULT_AUTO_DECAY_HOURS, 12, 720));
+		} else if (key === "auto_decay_max_score") {
+			normalized = String(parseBoundedInt(normalized, DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3));
+		} else if (key === "interest_topics" || key === "avoid_topics") {
+			normalized = normalized.slice(0, 2000);
 		}
 		statements.push(
 			env.DB.prepare(

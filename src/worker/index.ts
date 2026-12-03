@@ -1,6 +1,7 @@
 import app from "./app";
 import { drainPendingBatchTitleTranslations, generateDailyDigest } from "./services/ai";
 import { ingestNewsletterEmail } from "./services/email-ingest";
+import { runLowScoreAutoDecay } from "./services/maintenance";
 import { refreshDueFeeds } from "./services/rss-fetcher";
 import { getAppSettings, getDailyAutoAiUsage } from "./services/settings";
 
@@ -22,12 +23,13 @@ export default {
 
 		// Daily digest cron (UTC 00:00 -> Beijing 08:00)
 		if (controller.cron === "0 0 * * *") {
-			const digest = await generateDailyDigest(env);
+			const [digest, decay] = await Promise.all([generateDailyDigest(env), runLowScoreAutoDecay(env)]);
 			console.log(
 				JSON.stringify({
 					message: "daily digest generated",
 					date: digest.digest_date,
 					articles: digest.article_count,
+					autoDecayed: decay.archivedCount,
 				}),
 			);
 			return;
@@ -49,8 +51,8 @@ export default {
 			const { results: pendingRows } = await env.DB.prepare(
 				`SELECT a.id, a.feed_id FROM articles a
 				 JOIN feeds f ON f.id = a.feed_id
-				 WHERE a.ai_status = 'pending' AND f.ai_summary_enabled = 1 AND a.published_at >= ?
-				 ORDER BY a.published_at DESC
+				 WHERE a.ai_status = 'pending' AND a.is_muted = 0 AND a.is_disliked = 0 AND f.ai_summary_enabled = 1 AND a.published_at >= ?
+				 ORDER BY a.is_boosted DESC, a.published_at DESC
 				 LIMIT ?`,
 			)
 				.bind(cutoff, requeueLimit)
@@ -84,6 +86,20 @@ export default {
 			);
 		}
 
+		// Auto-archive expired unread low-score articles
+		let autoDecayed = 0;
+		try {
+			const decay = await runLowScoreAutoDecay(env);
+			autoDecayed = decay.archivedCount;
+		} catch (decayErr) {
+			console.error(
+				JSON.stringify({
+					message: "cron auto decay failed",
+					error: decayErr instanceof Error ? decayErr.message : String(decayErr),
+				}),
+			);
+		}
+
 		console.log(
 			JSON.stringify({
 				message: "cron feed batch finished",
@@ -91,6 +107,7 @@ export default {
 				inserted,
 				requeued,
 				batchTranslated,
+				autoDecayed,
 				dailyAiUsed: usage.used,
 				dailyAiLimit: usage.limit,
 				errors: results.filter((r) => r.status === "error").length,

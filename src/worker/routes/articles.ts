@@ -1,15 +1,23 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import type { ArticleDetail, ArticleSummary, ArticleTranslation } from "../../shared/types";
+import type { ArticleDetail, ArticleSummary, ArticleTranslation, FeedTier } from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
 import { refreshSingleArticle } from "../services/rss-fetcher";
+
+/**
+ * Shared predicate for articles that belong in the main unread inbox & unread counters:
+ * excludes muted/disliked items, and for 'filter'-tier feeds surfaces only boosted or 4★+ articles.
+ */
+export const INBOX_VISIBLE_SQL =
+	"a.is_muted = 0 AND a.is_disliked = 0 AND (f.tier != 'filter' OR a.is_boosted = 1 OR a.ai_score >= 4)";
 
 interface ArticleRow {
 	id: string;
 	feed_id: string;
 	feed_title: string;
 	feed_type: "rss" | "newsletter";
+	feed_tier: FeedTier;
 	feed_icon_url: string | null;
 	guid: string;
 	url: string | null;
@@ -30,6 +38,11 @@ interface ArticleRow {
 	ai_error: string | null;
 	is_read: number;
 	is_starred: number;
+	is_muted: number;
+	is_boosted: number;
+	is_disliked: number;
+	matched_rule_id: string | null;
+	opened_at: number | null;
 	read_at: number | null;
 }
 
@@ -49,6 +62,7 @@ function mapArticleRow(row: ArticleRow): ArticleSummary {
 		feed_id: row.feed_id,
 		feed_title: row.feed_title,
 		feed_type: row.feed_type,
+		feed_tier: row.feed_tier || "normal",
 		feed_icon_url: row.feed_icon_url,
 		guid: row.guid,
 		url: row.url,
@@ -67,6 +81,11 @@ function mapArticleRow(row: ArticleRow): ArticleSummary {
 		ai_error: row.ai_error,
 		is_read: row.is_read === 1,
 		is_starred: row.is_starred === 1,
+		is_muted: row.is_muted === 1,
+		is_boosted: row.is_boosted === 1,
+		is_disliked: row.is_disliked === 1,
+		matched_rule_id: row.matched_rule_id ?? null,
+		opened_at: row.opened_at ?? null,
 		read_at: row.read_at,
 		has_translation: Boolean(row.translation_r2_key),
 	};
@@ -87,6 +106,7 @@ function buildArticleFilterSql(params: {
 	folderId?: string;
 	q: string;
 	unreadOnly: boolean;
+	includeMuted?: boolean;
 }): { joinFts: string; where: string[]; binds: unknown[] } {
 	const where: string[] = [];
 	const binds: unknown[] = [];
@@ -110,17 +130,29 @@ function buildArticleFilterSql(params: {
 		binds.push(params.folderId);
 	}
 
+	if (!params.includeMuted) {
+		where.push("a.is_muted = 0");
+	}
+
 	if (params.view === "unread" || params.unreadOnly) {
 		where.push("a.is_read = 0");
+		// Main unread inbox hides disliked items and non-promoted articles from 'filter'-tier feeds
+		if (!params.feedId) {
+			where.push(INBOX_VISIBLE_SQL);
+		} else {
+			where.push("a.is_disliked = 0");
+		}
 	}
 	if (params.view === "starred") {
 		where.push("a.is_starred = 1");
 	}
 	if (params.view === "newsletters") {
 		where.push("f.type = 'newsletter'");
+		where.push("a.is_disliked = 0");
 	}
 	if (params.view === "high-score") {
-		where.push("a.ai_score >= 4");
+		where.push("a.is_disliked = 0");
+		where.push("(a.ai_score >= 4 OR a.is_boosted = 1)");
 	}
 
 	return { joinFts, where, binds };
@@ -133,14 +165,15 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const folderId = c.req.query("folderId");
 		const q = c.req.query("q")?.trim() || "";
 		const unreadOnly = c.req.query("unreadOnly") === "true";
+		const includeMuted = c.req.query("includeMuted") === "true";
 		const limit = Math.min(100, Math.max(1, Number(c.req.query("limit")) || 40));
 		const offset = Math.max(0, Number(c.req.query("offset")) || 0);
 
-		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly });
+		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly, includeMuted });
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
 		const sql = `
-			SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.icon_url AS feed_icon_url
+			SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.tier AS feed_tier, f.icon_url AS feed_icon_url
 			FROM articles a
 			JOIN feeds f ON f.id = a.feed_id
 			${joinFts}
@@ -187,7 +220,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 	.get("/articles/:id", async (c) => {
 		const id = c.req.param("id");
 		const row = await c.env.DB.prepare(
-			`SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.icon_url AS feed_icon_url
+			`SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.tier AS feed_tier, f.icon_url AS feed_icon_url
 			 FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
 			 WHERE a.id = ?`,
@@ -196,6 +229,18 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			.first<ArticleRow>();
 
 		if (!row) return c.json({ error: "文章不存在" }, 404);
+
+		// Record first genuine open timestamp asynchronously (separate from bulk mark-all-read / auto-decay)
+		if (row.opened_at === null) {
+			const now = Math.floor(Date.now() / 1000);
+			row.opened_at = now;
+			c.executionCtx.waitUntil(
+				c.env.DB.prepare("UPDATE articles SET opened_at = COALESCE(opened_at, ?) WHERE id = ?")
+					.bind(now, id)
+					.run()
+					.catch(() => {}),
+			);
+		}
 
 		let contentHtml = `<p>${row.excerpt}</p>`;
 		if (row.content_r2_key) {
@@ -226,19 +271,34 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 	.patch("/articles/:id", async (c) => {
 		const id = c.req.param("id");
 		const body = await c.req
-			.json<{ is_read?: boolean; is_starred?: boolean }>()
+			.json<{ is_read?: boolean; is_starred?: boolean; is_disliked?: boolean }>()
 			.catch(() => ({} as Record<string, never>));
 
+		const now = Math.floor(Date.now() / 1000);
 		const sets: string[] = [];
 		const vals: unknown[] = [];
 
 		if (typeof body.is_read === "boolean") {
 			sets.push("is_read = ?", "read_at = ?");
-			vals.push(body.is_read ? 1 : 0, body.is_read ? Math.floor(Date.now() / 1000) : null);
+			vals.push(body.is_read ? 1 : 0, body.is_read ? now : null);
 		}
 		if (typeof body.is_starred === "boolean") {
 			sets.push("is_starred = ?");
 			vals.push(body.is_starred ? 1 : 0);
+			if (body.is_starred) {
+				sets.push("is_disliked = 0");
+			}
+		}
+		if (typeof body.is_disliked === "boolean") {
+			sets.push("is_disliked = ?");
+			vals.push(body.is_disliked ? 1 : 0);
+			if (body.is_disliked) {
+				sets.push("is_starred = 0");
+				if (typeof body.is_read !== "boolean") {
+					sets.push("is_read = 1", "read_at = COALESCE(read_at, ?)");
+					vals.push(now);
+				}
+			}
 		}
 
 		if (sets.length > 0) {
@@ -271,6 +331,13 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			await c.env.DB.prepare(
 				`UPDATE articles SET is_read = 1, read_at = ?
 				 WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE type = 'newsletter')`,
+			)
+				.bind(now)
+				.run();
+		} else if (body.view === "high-score") {
+			await c.env.DB.prepare(
+				`UPDATE articles SET is_read = 1, read_at = ?
+				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND (ai_score >= 4 OR is_boosted = 1)`,
 			)
 				.bind(now)
 				.run();

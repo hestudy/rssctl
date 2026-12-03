@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import type { AppSettings, DigestRecord } from "../../shared/types";
-import { generateDailyDigest } from "../services/ai";
+import { evolveInterestProfile, generateDailyDigest } from "../services/ai";
 import { isSafeHttpUrl, verifyUrlSignature } from "../services/crypto";
 import { ingestNewsletterEmail } from "../services/email-ingest";
+import { runLowScoreAutoDecay } from "../services/maintenance";
 import { getAppSettings, getDailyAutoAiUsage, updateAppSettings } from "../services/settings";
 
 export const extrasRoutes = new Hono<{ Bindings: Env }>()
@@ -63,6 +64,18 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 		const body = await c.req.json<Partial<Record<keyof AppSettings, string>>>().catch(() => ({}));
 		const settings = await updateAppSettings(c.env, body);
 		return c.json({ settings });
+	})
+	.post("/profile/evolve", async (c) => {
+		try {
+			const suggestion = await evolveInterestProfile(c.env);
+			return c.json({ suggestion });
+		} catch (err) {
+			return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+		}
+	})
+	.post("/maintenance/decay", async (c) => {
+		const result = await runLowScoreAutoDecay(c.env, { force: true });
+		return c.json({ result });
 	})
 	.post("/newsletter/simulate", async (c) => {
 		const body = await c.req

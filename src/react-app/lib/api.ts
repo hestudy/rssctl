@@ -6,8 +6,16 @@ import type {
 	DailyAiUsage,
 	DigestRecord,
 	Feed,
+	FeedHealthResponse,
+	FeedTier,
+	FilterRule,
+	FilterRuleAction,
+	FilterRuleField,
+	FilterRuleMatchType,
+	FilterRuleScope,
 	Folder,
 	FulltextMode,
+	ProfileEvolutionSuggestion,
 	TranslationSegment,
 } from "../../shared/types";
 
@@ -53,6 +61,7 @@ export const api = {
 	updateFolderPolicy: (
 		id: string,
 		payload: Partial<{
+			tier: FeedTier;
 			fulltext_mode: FulltextMode;
 			ai_summary_enabled: boolean;
 			auto_translate: boolean;
@@ -65,10 +74,12 @@ export const api = {
 		}),
 
 	getFeeds: () => requestJson<{ feeds: Feed[]; counts: FeedCounts }>("/api/feeds"),
+	getFeedHealth: (days = 30) => requestJson<FeedHealthResponse>(`/api/feeds/health?days=${days}`),
 	createFeed: (payload: {
 		feed_url: string;
 		title?: string;
 		folder_id?: string | null;
+		tier?: FeedTier;
 		fulltext_mode?: FulltextMode;
 		ai_summary_enabled?: boolean;
 		auto_translate?: boolean;
@@ -83,6 +94,7 @@ export const api = {
 		payload: Partial<{
 			title: string;
 			folder_id: string | null;
+			tier: FeedTier;
 			fulltext_mode: FulltextMode;
 			ai_summary_enabled: boolean;
 			auto_translate: boolean;
@@ -164,7 +176,7 @@ export const api = {
 	},
 
 	getArticle: (id: string) => requestJson<{ article: ArticleDetail }>(`/api/articles/${id}`),
-	updateArticle: (id: string, payload: { is_read?: boolean; is_starred?: boolean }) =>
+	updateArticle: (id: string, payload: { is_read?: boolean; is_starred?: boolean; is_disliked?: boolean }) =>
 		requestJson<{ ok: boolean }>(`/api/articles/${id}`, {
 			method: "PATCH",
 			body: JSON.stringify(payload),
@@ -261,6 +273,55 @@ export const api = {
 			method: "PATCH",
 			body: JSON.stringify(payload),
 		}),
+
+	getRules: () => requestJson<{ rules: FilterRule[] }>("/api/rules"),
+	createRule: (payload: {
+		name: string;
+		action: FilterRuleAction;
+		scope: FilterRuleScope;
+		target_id?: string | null;
+		field: FilterRuleField;
+		match_type: FilterRuleMatchType;
+		pattern: string;
+		is_enabled?: boolean;
+	}) =>
+		requestJson<{ rule: FilterRule }>("/api/rules", {
+			method: "POST",
+			body: JSON.stringify(payload),
+		}),
+	updateRule: (
+		id: string,
+		payload: Partial<{
+			name: string;
+			action: FilterRuleAction;
+			scope: FilterRuleScope;
+			target_id: string | null;
+			field: FilterRuleField;
+			match_type: FilterRuleMatchType;
+			pattern: string;
+			is_enabled: boolean;
+		}>,
+	) =>
+		requestJson<{ rule: FilterRule }>(`/api/rules/${id}`, {
+			method: "PATCH",
+			body: JSON.stringify(payload),
+		}),
+	deleteRule: (id: string) => requestJson<{ ok: boolean }>(`/api/rules/${id}`, { method: "DELETE" }),
+	applyRules: (days = 7) =>
+		requestJson<{ result: { scanned: number; muted: number; boosted: number } }>("/api/rules/apply", {
+			method: "POST",
+			body: JSON.stringify({ days }),
+		}),
+
+	evolveProfile: () =>
+		requestJson<{ suggestion: ProfileEvolutionSuggestion }>("/api/profile/evolve", {
+			method: "POST",
+		}),
+	runAutoDecay: () =>
+		requestJson<{ result: { enabled: boolean; archivedCount: number; cutoffHours: number; maxScore: number } }>(
+			"/api/maintenance/decay",
+			{ method: "POST" },
+		),
 
 	simulateNewsletter: (payload?: { from?: string; subject?: string; html?: string }) =>
 		requestJson<{ result: { feedId: string; articleId: string; title: string; sender: string } }>(

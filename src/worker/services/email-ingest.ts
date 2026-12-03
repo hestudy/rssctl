@@ -1,5 +1,6 @@
 import PostalMime from "postal-mime";
-import { createExcerpt, sanitizeHtml } from "./sanitizer";
+import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
+import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 
 export interface NewsletterIngestResult {
 	feedId: string;
@@ -56,9 +57,9 @@ export async function ingestNewsletterEmail(
 		id: string;
 	}>();
 
-	let feed = await env.DB.prepare("SELECT id, ai_summary_enabled FROM feeds WHERE feed_url = ?")
+	let feed = await env.DB.prepare("SELECT id, folder_id, ai_summary_enabled FROM feeds WHERE feed_url = ?")
 		.bind(feedKey)
-		.first<{ id: string; ai_summary_enabled: number }>();
+		.first<{ id: string; folder_id: string | null; ai_summary_enabled: number }>();
 
 	if (!feed) {
 		const feedId = crypto.randomUUID();
@@ -70,7 +71,7 @@ export async function ingestNewsletterEmail(
 		)
 			.bind(feedId, newsletterFolder?.id ?? null, feedTitle, feedKey, siteUrl, iconUrl, now, now)
 			.run();
-		feed = { id: feedId, ai_summary_enabled: 1 };
+		feed = { id: feedId, folder_id: newsletterFolder?.id ?? null, ai_summary_enabled: 1 };
 	} else {
 		await env.DB.prepare("UPDATE feeds SET last_fetched_at = ?, updated_at = ? WHERE id = ?")
 			.bind(now, now, feed.id)
@@ -118,12 +119,35 @@ export async function ingestNewsletterEmail(
 		httpMetadata: { contentType: "text/html; charset=utf-8" },
 	});
 
+	const activeRules = await loadActiveFilterRules(env);
+	const ruleEval =
+		activeRules.length > 0
+			? evaluateFilterRules(
+					activeRules,
+					{
+						title,
+						contentText: htmlToPlainText(rawHtml).slice(0, 2000),
+						author: fromName || fromAddress,
+						url: webUrl,
+					},
+					{ feedId: feed.id, folderId: feed.folder_id },
+				)
+			: { action: null, rule: null };
+
+	if (ruleEval.rule) {
+		await incrementRuleMatchCounts(env, new Map([[ruleEval.rule.id, 1]])).catch(() => {});
+	}
+
+	const isMuted = ruleEval.action === "mute" ? 1 : 0;
+	const isBoosted = ruleEval.action === "boost" ? 1 : 0;
+
 	const excerpt = createExcerpt(cleanedHtml);
 	await env.DB.prepare(
 		`INSERT OR IGNORE INTO articles (
 			id, feed_id, guid, url, title, author, published_at, fetched_at,
-			excerpt, content_r2_key, raw_email_r2_key, fulltext_status, ai_status
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'email', ?)`,
+			excerpt, content_r2_key, raw_email_r2_key, fulltext_status, ai_status,
+			is_read, is_muted, is_boosted, matched_rule_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'email', ?, ?, ?, ?, ?)`,
 	)
 		.bind(
 			articleId,
@@ -137,12 +161,16 @@ export async function ingestNewsletterEmail(
 			excerpt,
 			contentKey,
 			rawEmailKey,
-			feed.ai_summary_enabled ? "pending" : "skipped",
+			!isMuted && feed.ai_summary_enabled ? "pending" : "skipped",
+			isMuted,
+			isMuted,
+			isBoosted,
+			ruleEval.rule?.id ?? null,
 		)
 		.run();
 
 	// 3. Trigger the same Cloudflare Workflow for AI summary / scoring / translation
-	if (feed.ai_summary_enabled) {
+	if (!isMuted && feed.ai_summary_enabled) {
 		try {
 			await env.ARTICLE_PIPELINE.create({
 				id: `art-${articleId}`,

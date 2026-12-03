@@ -7,7 +7,13 @@ import {
 	normalizeArticleDocument,
 	type TranslatableBlock,
 } from "../../shared/article-dom";
-import type { AppSettings, ArticleTranslation, DigestRecord, TranslationSegment } from "../../shared/types";
+import type {
+	AppSettings,
+	ArticleTranslation,
+	DigestRecord,
+	ProfileEvolutionSuggestion,
+	TranslationSegment,
+} from "../../shared/types";
 import { countEffectiveWords, htmlToPlainText, needsTitleTranslation } from "./sanitizer";
 import {
 	DEFAULT_AI_MIN_WORDS,
@@ -122,15 +128,27 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
 	}
 }
 
-export async function summarizeArticleContent(
-	env: Env,
-	article: { id: string; title: string; contentHtml: string; url?: string | null },
-): Promise<ArticleSummaryOutput> {
-	const settings = await getAppSettings(env);
-	const plain = htmlToPlainText(article.contentHtml).slice(0, 8000);
-	const targetLang = settings.target_language || "zh-CN";
+export function buildSummarySystemPrompt(
+	targetLang: string,
+	interestTopics = "",
+	avoidTopics = "",
+): string {
+	const interest = interestTopics.trim();
+	const avoid = avoidTopics.trim();
 
-	const systemPrompt = `You are a concise, high-signal tech & news reading assistant.
+	let profileBlock = "";
+	if (interest || avoid) {
+		profileBlock = `\n\nPersonal Reader Profile (MUST heavily influence "score"):`;
+		if (interest) {
+			profileBlock += `\n- High-interest topics (boost to 4-5 if substantive): ${interest}`;
+		}
+		if (avoid) {
+			profileBlock += `\n- Avoid / low-interest topics (cap score at 1-2 even if well-written): ${avoid}`;
+		}
+		profileBlock += `\n- Topics outside the reader's high-interest list should only receive 4-5 if they are truly landmark or universally insightful; otherwise score 2-3.`;
+	}
+
+	return `You are a concise, high-signal tech & news reading assistant.
 Analyze the article and return ONLY a valid JSON object (no markdown fences, no extra prose) with this exact schema:
 {
   "title_zh": "Translate title into ${targetLang} if original is not already in ${targetLang}, otherwise null",
@@ -140,11 +158,22 @@ Analyze the article and return ONLY a valid JSON object (no markdown fences, no 
   "score": 4
 }
 Scoring rubric (integer 1-5):
-5 = Must-read deep insight, original research, or major release
-4 = High-value practical engineering / analysis
+5 = Must-read deep insight, original research, or major release strongly matching the reader's interests
+4 = High-value practical engineering, thoughtful analysis, or strong interest match
 3 = Standard news or useful update
-2 = Brief link post, routine announcement, or thin commentary
-1 = Promotional, clickbait, or subscription confirmation`;
+2 = Brief link post, routine announcement, off-topic piece, or thin commentary
+1 = Promotional, clickbait, avoided topic, or subscription confirmation${profileBlock}`;
+}
+
+export async function summarizeArticleContent(
+	env: Env,
+	article: { id: string; title: string; contentHtml: string; url?: string | null },
+): Promise<ArticleSummaryOutput> {
+	const settings = await getAppSettings(env);
+	const plain = htmlToPlainText(article.contentHtml).slice(0, 8000);
+	const targetLang = settings.target_language || "zh-CN";
+
+	const systemPrompt = buildSummarySystemPrompt(targetLang, settings.interest_topics, settings.avoid_topics);
 
 	const userPrompt = `Title: ${article.title}\nURL: ${article.url || "N/A"}\n\nContent:\n${plain || article.title}`;
 
@@ -401,6 +430,8 @@ export async function drainPendingBatchTitleTranslations(
 	const { results } = await env.DB.prepare(
 		`SELECT id, title FROM articles
 		 WHERE ai_status = 'skipped'
+		   AND is_muted = 0
+		   AND is_disliked = 0
 		   AND (title_zh IS NULL OR title_zh = '')
 		   AND fetched_at >= ?
 		 ORDER BY published_at DESC
@@ -619,8 +650,11 @@ export async function generateDailyDigest(env: Env, dateStr?: string): Promise<D
 		`SELECT a.id, a.title, a.title_zh, a.url, a.ai_tldr, a.ai_score, a.excerpt, f.title AS feed_title
 		 FROM articles a
 		 JOIN feeds f ON f.id = a.feed_id
-		 WHERE a.fetched_at >= ? AND COALESCE(a.ai_score, 3) >= ?
-		 ORDER BY COALESCE(a.ai_score, 3) DESC, a.published_at DESC
+		 WHERE a.fetched_at >= ?
+		   AND a.is_muted = 0
+		   AND a.is_disliked = 0
+		   AND (a.is_boosted = 1 OR COALESCE(a.ai_score, 3) >= ?)
+		 ORDER BY a.is_boosted DESC, COALESCE(a.ai_score, 3) DESC, a.published_at DESC
 		 LIMIT 25`,
 	)
 		.bind(since, minScore)
@@ -641,6 +675,7 @@ export async function generateDailyDigest(env: Env, dateStr?: string): Promise<D
 			`SELECT a.id, a.title, a.title_zh, a.url, a.ai_tldr, a.ai_score, a.excerpt, f.title AS feed_title
 			 FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_muted = 0 AND a.is_disliked = 0
 			 ORDER BY a.published_at DESC
 			 LIMIT 15`,
 		).all<{
@@ -739,5 +774,125 @@ export async function generateDailyDigest(env: Env, dateStr?: string): Promise<D
 		article_ids: articleIds,
 		article_count: articleIds.length,
 		created_at: now,
+	};
+}
+
+/**
+ * Analyzes recent starred/opened high-score articles (positive) and disliked articles (negative)
+ * to propose an updated personal interest profile for user review & one-click adoption.
+ */
+export async function evolveInterestProfile(env: Env): Promise<ProfileEvolutionSuggestion> {
+	const settings = await getAppSettings(env);
+	const targetLang = settings.target_language || "zh-CN";
+
+	const [starredRes, dislikedRes] = await Promise.all([
+		env.DB.prepare(
+			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_starred = 1
+			 ORDER BY a.published_at DESC
+			 LIMIT 25`,
+		).all<{ title: string; title_zh: string | null; ai_tags_json: string | null; feed_title: string }>(),
+		env.DB.prepare(
+			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_disliked = 1
+			 ORDER BY COALESCE(a.read_at, a.published_at) DESC
+			 LIMIT 25`,
+		).all<{ title: string; title_zh: string | null; ai_tags_json: string | null; feed_title: string }>(),
+	]);
+
+	let positives = starredRes.results;
+	// Supplement with genuinely opened high-score articles if user hasn't starred many yet
+	if (positives.length < 5) {
+		const extra = await env.DB.prepare(
+			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_starred = 0 AND a.is_disliked = 0 AND a.opened_at IS NOT NULL AND COALESCE(a.ai_score, 0) >= 4
+			 ORDER BY a.opened_at DESC
+			 LIMIT ?`,
+		)
+			.bind(15 - positives.length)
+			.all<{ title: string; title_zh: string | null; ai_tags_json: string | null; feed_title: string }>();
+		positives = [...positives, ...extra.results];
+	}
+
+	const negatives = dislikedRes.results;
+	if (positives.length === 0 && negatives.length === 0) {
+		throw new Error("暂时没有足够的反馈样本（请先对喜欢的文章点 ⭐ 或对不感兴趣的文章点 👎）");
+	}
+
+	const formatSample = (rows: typeof positives) =>
+		rows
+			.map((r, i) => {
+				let tags = "";
+				if (r.ai_tags_json) {
+					try {
+						const parsed = JSON.parse(r.ai_tags_json);
+						if (Array.isArray(parsed) && parsed.length > 0) {
+							tags = ` [标签: ${parsed.join(", ")}]`;
+						}
+					} catch {
+						// ignore
+					}
+				}
+				return `${i + 1}. [${r.feed_title}] ${r.title_zh || r.title}${tags}`;
+			})
+			.join("\n");
+
+	const systemPrompt = `You are a personal RSS reading curator.
+Based on the reader's existing profile and their recent positive (starred / engaged) and negative (disliked) articles, synthesize a clean, concise updated reading profile in ${targetLang}.
+Return ONLY a valid JSON object (no markdown fences):
+{
+  "suggested_interest_topics": "concise comma/顿号-separated list of topics, themes, and article styles the reader enjoys (<= 200 chars)",
+  "suggested_avoid_topics": "concise comma/顿号-separated list of topics, clickbait patterns, or domains to suppress (<= 200 chars)",
+  "reasoning": "2-3 concise sentences explaining what preferences and anti-preferences were inferred"
+}
+Preserve still-valid parts of the reader's existing profile while refining and deduplicating.`;
+
+	const userPrompt = [
+		`Existing interest_topics: ${settings.interest_topics || "(空)"}`,
+		`Existing avoid_topics: ${settings.avoid_topics || "(空)"}`,
+		"",
+		`Positive signals (${positives.length}):`,
+		positives.length > 0 ? formatSample(positives) : "(无)",
+		"",
+		`Negative signals (${negatives.length}):`,
+		negatives.length > 0 ? formatSample(negatives) : "(无)",
+	].join("\n");
+
+	const { text } = await runLlmCompletion(
+		env,
+		settings,
+		[
+			{ role: "system", content: systemPrompt },
+			{ role: "user", content: userPrompt },
+		],
+		{ maxTokens: 700, temperature: 0.25, jsonMode: true },
+	);
+
+	const parsed = extractJsonObject(text);
+	if (!parsed) {
+		throw new Error("AI 返回的画像建议格式异常，请稍后重试");
+	}
+
+	return {
+		suggested_interest_topics:
+			typeof parsed.suggested_interest_topics === "string"
+				? parsed.suggested_interest_topics.trim().slice(0, 2000)
+				: settings.interest_topics,
+		suggested_avoid_topics:
+			typeof parsed.suggested_avoid_topics === "string"
+				? parsed.suggested_avoid_topics.trim().slice(0, 2000)
+				: settings.avoid_topics,
+		reasoning:
+			typeof parsed.reasoning === "string" && parsed.reasoning.trim()
+				? parsed.reasoning.trim()
+				: "已结合近期星标与不感兴趣反馈提炼偏好建议。",
+		positive_count: positives.length,
+		negative_count: negatives.length,
 	};
 }

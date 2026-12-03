@@ -1,7 +1,13 @@
 export type FeedType = "rss" | "newsletter";
+export type FeedTier = "core" | "normal" | "filter";
 export type FulltextMode = "auto" | "always" | "browser" | "off";
 export type FulltextStatus = "rss" | "fetched" | "browser" | "failed" | "email";
 export type AiStatus = "pending" | "processing" | "done" | "failed" | "skipped";
+export type FilterRuleAction = "mute" | "boost";
+export type FilterRuleScope = "global" | "folder" | "feed";
+export type FilterRuleField = "title" | "content" | "author" | "url" | "any";
+export type FilterRuleMatchType = "keyword" | "regex";
+export type FeedHealthRecommendation = "healthy" | "suggest_filter" | "suggest_unsubscribe" | "quiet";
 
 export interface Folder {
 	id: string;
@@ -28,6 +34,7 @@ export interface Feed {
 	error_count: number;
 	last_error: string | null;
 	is_paused: number;
+	tier: FeedTier;
 	fulltext_mode: FulltextMode;
 	ai_summary_enabled: number;
 	auto_translate: number;
@@ -41,6 +48,7 @@ export interface ArticleSummary {
 	feed_id: string;
 	feed_title?: string;
 	feed_type?: FeedType;
+	feed_tier?: FeedTier;
 	feed_icon_url?: string | null;
 	guid: string;
 	url: string | null;
@@ -59,6 +67,11 @@ export interface ArticleSummary {
 	ai_error: string | null;
 	is_read: boolean;
 	is_starred: boolean;
+	is_muted: boolean;
+	is_boosted: boolean;
+	is_disliked: boolean;
+	matched_rule_id: string | null;
+	opened_at: number | null;
 	read_at: number | null;
 	has_translation: boolean;
 }
@@ -107,6 +120,78 @@ export interface AppSettings {
 	ai_min_words: string;
 	ai_daily_limit: string;
 	batch_title_translate: string;
+	interest_topics: string;
+	avoid_topics: string;
+	auto_decay_enabled: string;
+	auto_decay_hours: string;
+	auto_decay_max_score: string;
+}
+
+export interface FilterRule {
+	id: string;
+	name: string;
+	action: FilterRuleAction;
+	scope: FilterRuleScope;
+	target_id: string | null;
+	field: FilterRuleField;
+	match_type: FilterRuleMatchType;
+	pattern: string;
+	is_enabled: number;
+	match_count: number;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface FeedHealthItem {
+	feed_id: string;
+	title: string;
+	feed_url: string;
+	icon_url: string | null;
+	type: FeedType;
+	folder_id: string | null;
+	folder_name: string | null;
+	tier: FeedTier;
+	is_paused: number;
+	error_count: number;
+	last_error: string | null;
+	ai_summary_enabled: number;
+	article_count: number;
+	scored_count: number;
+	high_score_count: number;
+	avg_score: number | null;
+	opened_count: number;
+	starred_count: number;
+	disliked_count: number;
+	muted_count: number;
+	unread_count: number;
+	high_score_rate: number | null;
+	open_rate: number;
+	signal_score: number;
+	recommendation: FeedHealthRecommendation;
+	recommendation_reason: string;
+}
+
+export interface FeedHealthResponse {
+	days: number;
+	summary: {
+		total_feeds: number;
+		core_feeds: number;
+		normal_feeds: number;
+		filter_feeds: number;
+		suggest_filter_count: number;
+		suggest_unsubscribe_count: number;
+		starred_recent: number;
+		disliked_recent: number;
+	};
+	feeds: FeedHealthItem[];
+}
+
+export interface ProfileEvolutionSuggestion {
+	suggested_interest_topics: string;
+	suggested_avoid_topics: string;
+	reasoning: string;
+	positive_count: number;
+	negative_count: number;
 }
 
 export interface DailyAiUsage {

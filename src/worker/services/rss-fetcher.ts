@@ -3,8 +3,9 @@ import { escapeHtmlText } from "../../shared/article-dom";
 import type { Feed, FulltextMode, FulltextStatus } from "../../shared/types";
 import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
+import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
 import { extractFulltextForArticle } from "./fulltext";
-import { createExcerpt, sanitizeHtml } from "./sanitizer";
+import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 import { getAppSettings } from "./settings";
 
 export interface ParsedFeedItem {
@@ -380,7 +381,11 @@ export async function refreshFeed(
 		let updatedCount = 0;
 		const newArticles: Array<{ id: string; title: string }> = [];
 		const workflowArticles: Array<{ id: string; isResync: boolean }> = [];
-		const settings = parsed.items.length > 0 ? await getAppSettings(env) : null;
+		const [settings, activeRules] =
+			parsed.items.length > 0
+				? await Promise.all([getAppSettings(env), loadActiveFilterRules(env)])
+				: [null, []];
+		const ruleHitCounts = new Map<string, number>();
 		const willAutoSummarize = Boolean(feed.ai_summary_enabled === 1 && settings?.ai_enabled === "true");
 		const willRunFulltext = !skipFulltext && feed.fulltext_mode !== "off";
 		const needsWorkflow = Boolean(willRunFulltext || willAutoSummarize || feed.auto_translate === 1);
@@ -443,6 +448,53 @@ export async function refreshFeed(
 			}
 
 			const articleId = crypto.randomUUID();
+
+			// Zero-AI pre-ingest rule evaluation
+			const ruleEval =
+				activeRules.length > 0
+					? evaluateFilterRules(
+							activeRules,
+							{
+								title: item.title,
+								contentText: htmlToPlainText(item.contentHtml).slice(0, 2000),
+								author: item.author,
+								url: item.url,
+							},
+							{ feedId: feed.id, folderId: feed.folder_id },
+						)
+					: { action: null, rule: null };
+
+			if (ruleEval.rule) {
+				ruleHitCounts.set(ruleEval.rule.id, (ruleHitCounts.get(ruleEval.rule.id) ?? 0) + 1);
+			}
+
+			if (ruleEval.action === "mute") {
+				// Store lightweight muted stub in D1 to prevent repeated re-ingestion, skipping R2/Workflow/AI completely
+				const mutedExcerpt = htmlToPlainText(item.contentHtml).slice(0, 220);
+				await env.DB.prepare(
+					`INSERT OR IGNORE INTO articles (
+						id, feed_id, guid, url, title, author, published_at, fetched_at,
+						excerpt, content_r2_key, fulltext_status, ai_status,
+						is_read, is_muted, is_boosted, matched_rule_id
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'rss', 'skipped', 1, 1, 0, ?)`,
+				)
+					.bind(
+						articleId,
+						feed.id,
+						item.guid,
+						item.url,
+						item.title,
+						item.author,
+						item.publishedAt,
+						now,
+						mutedExcerpt,
+						ruleEval.rule?.id ?? null,
+					)
+					.run();
+				continue;
+			}
+
+			const isBoosted = ruleEval.action === "boost" ? 1 : 0;
 			const sanitized = await sanitizeHtml(item.contentHtml, {
 				baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
 				imageProxySecret: env.IMAGE_PROXY_SECRET,
@@ -458,8 +510,9 @@ export async function refreshFeed(
 			await env.DB.prepare(
 				`INSERT OR IGNORE INTO articles (
 					id, feed_id, guid, url, title, author, published_at, fetched_at,
-					excerpt, content_r2_key, fulltext_status, ai_status
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rss', ?)`,
+					excerpt, content_r2_key, fulltext_status, ai_status,
+					is_muted, is_boosted, matched_rule_id
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rss', ?, 0, ?, ?)`,
 			)
 				.bind(
 					articleId,
@@ -473,12 +526,18 @@ export async function refreshFeed(
 					excerpt,
 					contentKey,
 					willAutoSummarize ? "pending" : "skipped",
+					isBoosted,
+					ruleEval.rule?.id ?? null,
 				)
 				.run();
 
 			insertedCount++;
 			newArticles.push({ id: articleId, title: item.title });
 			workflowArticles.push({ id: articleId, isResync: false });
+		}
+
+		if (ruleHitCounts.size > 0) {
+			await incrementRuleMatchCounts(env, ruleHitCounts).catch(() => {});
 		}
 
 		// Adaptive polling interval: active feeds stay at base frequency; quiet feeds stretch up to 1h (fast) / 6h (standard)

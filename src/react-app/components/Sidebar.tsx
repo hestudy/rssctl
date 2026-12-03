@@ -1,8 +1,11 @@
 import {
+	Activity,
 	AlertCircle,
 	ChevronDown,
 	ChevronRight,
 	Download,
+	Filter,
+	Flame,
 	Folder as FolderIcon,
 	Inbox,
 	Mail,
@@ -123,7 +126,7 @@ export function Sidebar({
 	};
 
 	const smartViews: Array<{
-		id: "unread" | "all" | "high-score" | "starred" | "newsletters" | "digest";
+		id: "unread" | "all" | "high-score" | "starred" | "newsletters" | "digest" | "health";
 		label: string;
 		icon: typeof Inbox;
 		count?: number;
@@ -134,6 +137,7 @@ export function Sidebar({
 		{ id: "digest", label: "每日简报", icon: Newspaper },
 		{ id: "newsletters", label: "Newsletters", icon: Mail, count: counts.newsletter_unread },
 		{ id: "starred", label: "星标收藏", icon: Star, count: counts.starred },
+		{ id: "health", label: "信噪比体检", icon: Activity },
 		{ id: "all", label: "全部文章", icon: Rss, count: counts.total },
 	];
 
@@ -266,6 +270,7 @@ export function Sidebar({
 							const isFastNewsFolder =
 								folderFeeds.length > 0 &&
 								folderFeeds.every((f) => f.fulltext_mode === "off" && f.ai_summary_enabled === 0);
+							const isFilterFolder = folderFeeds.length > 0 && folderFeeds.every((f) => f.tier === "filter");
 
 							return (
 								<div key={folder.id}>
@@ -295,6 +300,11 @@ export function Sidebar({
 												{isFastNewsFolder && (
 													<span title="快讯模式（已省流跳过自动全文与单篇摘要）" className="shrink-0">
 														<Zap className="h-3 w-3 text-amber-500" />
+													</span>
+												)}
+												{isFilterFolder && (
+													<span title="仅看精选模式（仅 4★+ 或必看文章进主未读流）" className="shrink-0">
+														<Filter className="h-3 w-3 text-stone-400" />
 													</span>
 												)}
 											</button>
@@ -451,6 +461,16 @@ function FeedNavItem({
 					)}
 				</span>
 				<span className={`truncate ${feed.is_paused ? "line-through opacity-60" : ""}`}>{feed.title}</span>
+				{feed.tier === "core" && (
+					<span title="核心必读源" className="shrink-0">
+						<Flame className="h-3 w-3 text-orange-500" />
+					</span>
+				)}
+				{feed.tier === "filter" && (
+					<span title="仅看精选（仅 4★+ 或必看文章进入主未读流）" className="shrink-0">
+						<Filter className="h-3 w-3 text-stone-400" />
+					</span>
+				)}
 				{feed.error_count > 0 && (
 					<span title={feed.last_error || "抓取异常"} className="shrink-0">
 						<AlertCircle className="h-3.5 w-3.5 text-red-500" />

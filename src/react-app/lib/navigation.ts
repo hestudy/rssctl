@@ -1,4 +1,4 @@
-export type SmartView = "unread" | "all" | "high-score" | "starred" | "newsletters" | "digest";
+export type SmartView = "unread" | "all" | "high-score" | "starred" | "newsletters" | "digest" | "health";
 
 export type NavSelection =
 	| { kind: "view"; view: SmartView }
@@ -20,7 +20,7 @@ export interface AppHistoryState {
 	inApp?: true;
 }
 
-const VALID_SMART_VIEWS = new Set<string>(["unread", "all", "high-score", "starred", "newsletters", "digest"]);
+const VALID_SMART_VIEWS = new Set<string>(["unread", "all", "high-score", "starred", "newsletters", "digest", "health"]);
 const ARTICLE_SUPPORTED_VIEWS = new Set<string>(["unread", "all", "high-score", "starred", "newsletters"]);
 
 function safeDecodeSegment(segment: string): string {
@@ -97,6 +97,9 @@ export function buildRoutePath(selection: NavSelection, articleId: string | null
 	if (selection.kind === "view") {
 		if (selection.view === "digest") {
 			return "/digest";
+		}
+		if (selection.view === "health") {
+			return "/health";
 		}
 		if (selection.view === "unread") {
 			return encodedArticle ? `/articles/${encodedArticle}` : "/";

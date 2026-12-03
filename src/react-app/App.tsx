@@ -4,6 +4,7 @@ import type { ArticleDetail, ArticleSummary, Feed, Folder } from "../shared/type
 import { ArticleList } from "./components/ArticleList";
 import { ArticleReader } from "./components/ArticleReader";
 import { DigestView } from "./components/DigestView";
+import { FeedHealthView } from "./components/FeedHealthView";
 import { AddFeedModal, EditFeedModal, FolderPolicyModal, OpmlModal, SettingsModal } from "./components/Modals";
 import { type RefreshAllProgress, Sidebar } from "./components/Sidebar";
 import { api } from "./lib/api";
@@ -50,6 +51,7 @@ export function App() {
 	const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
 	const [showOpml, setShowOpml] = useState(false);
 	const [showSettings, setShowSettings] = useState(false);
+	const [healthDays, setHealthDays] = useState(30);
 
 	const [toast, setToast] = useState<{ msg: string; tone: "info" | "error" } | null>(null);
 	const [refreshProgress, setRefreshProgress] = useState<RefreshAllProgress | null>(null);
@@ -214,6 +216,8 @@ export function App() {
 	const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
 
 	const isDigestMode = selection.kind === "view" && selection.view === "digest";
+	const isHealthMode = selection.kind === "view" && selection.view === "health";
+	const isFullWidthView = isDigestMode || isHealthMode;
 	const isUnreadFiltered = (selection.kind === "view" && selection.view === "unread") || unreadOnly;
 	const listScopeKey = useMemo(
 		() => JSON.stringify({ selection, searchQuery: searchQuery.trim(), unreadOnly }),
@@ -226,7 +230,7 @@ export function App() {
 
 	const articlesQuery = useQuery({
 		queryKey: ["articles", selection, searchQuery, unreadOnly],
-		enabled: !isDigestMode,
+		enabled: !isFullWidthView,
 		queryFn: () =>
 			api.getArticles({
 				view: selection.kind === "view" ? selection.view : "all",
@@ -240,7 +244,7 @@ export function App() {
 
 	const articleDetailQuery = useQuery({
 		queryKey: ["article", selectedArticleId],
-		enabled: Boolean(selectedArticleId) && !isDigestMode,
+		enabled: Boolean(selectedArticleId) && !isFullWidthView,
 		queryFn: () => api.getArticle(selectedArticleId!),
 	});
 
@@ -259,12 +263,12 @@ export function App() {
 	);
 
 	const activeArticleFeedId = useMemo(() => {
-		if (!selectedArticleId || isDigestMode) return null;
+		if (!selectedArticleId || isFullWidthView) return null;
 		const detail = articleDetailQuery.data?.article;
 		if (detail && detail.id === selectedArticleId) return detail.feed_id;
 		const fromList = articles.find((a) => a.id === selectedArticleId);
 		return fromList?.feed_id ?? null;
-	}, [selectedArticleId, isDigestMode, articleDetailQuery.data?.article, articles]);
+	}, [selectedArticleId, isFullWidthView, articleDetailQuery.data?.article, articles]);
 
 	const digestsQuery = useQuery({
 		queryKey: ["digests"],
@@ -272,10 +276,16 @@ export function App() {
 		queryFn: api.getDigests,
 	});
 
+	const feedHealthQuery = useQuery({
+		queryKey: ["feed-health", healthDays],
+		enabled: isHealthMode,
+		queryFn: () => api.getFeedHealth(healthDays),
+	});
+
 	const articlesSyncedAt = articlesQuery.data?.synced_at ?? null;
 	const latestGlobalFetchedAt = feedsQuery.data?.counts.latest_fetched_at ?? 0;
 	const hasPotentialNewArticles =
-		!isDigestMode &&
+		!isFullWidthView &&
 		articlesSyncedAt !== null &&
 		latestGlobalFetchedAt > articlesSyncedAt;
 
@@ -312,6 +322,7 @@ export function App() {
 		queryClient.invalidateQueries({ queryKey: ["folders"] });
 		queryClient.invalidateQueries({ queryKey: ["feeds"] });
 		queryClient.invalidateQueries({ queryKey: ["articles"] });
+		queryClient.invalidateQueries({ queryKey: ["feed-health"] });
 		if (selectedArticleId) {
 			queryClient.invalidateQueries({ queryKey: ["article", selectedArticleId] });
 		}
@@ -540,6 +551,19 @@ export function App() {
 		[invalidateAll, notify],
 	);
 
+	const handleToggleDislike = useCallback(
+		async (article: ArticleDetail) => {
+			const nextDisliked = !article.is_disliked;
+			await api.updateArticle(article.id, { is_disliked: nextDisliked });
+			notify(nextDisliked ? "已标记不感兴趣，将用于优化你的兴趣画像" : "已取消不感兴趣标记");
+			if (nextDisliked && selectedArticleId === article.id) {
+				setRetainedArticle(null);
+			}
+			invalidateAll();
+		},
+		[invalidateAll, notify, selectedArticleId],
+	);
+
 	const handleMarkAllRead = useCallback(async () => {
 		setRetainedArticle(null);
 		await api.markAllRead({
@@ -565,7 +589,7 @@ export function App() {
 				searchInputRef.current?.focus();
 				return;
 			}
-			if (isDigestMode || articles.length === 0) return;
+			if (isFullWidthView || articles.length === 0) return;
 
 			const idx = articles.findIndex((a) => a.id === selectedArticleId);
 			if (e.key === "j") {
@@ -578,6 +602,8 @@ export function App() {
 				handleToggleRead(articleDetailQuery.data.article);
 			} else if (e.key === "s" && articleDetailQuery.data?.article) {
 				handleToggleStar(articleDetailQuery.data.article);
+			} else if (e.key === "x" && articleDetailQuery.data?.article) {
+				handleToggleDislike(articleDetailQuery.data.article);
 			} else if (e.key === "o" && articleDetailQuery.data?.article?.url) {
 				window.open(articleDetailQuery.data.article.url, "_blank", "noopener,noreferrer");
 			}
@@ -585,13 +611,14 @@ export function App() {
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
 	}, [
-		isDigestMode,
+		isFullWidthView,
 		articles,
 		selectedArticleId,
 		articleDetailQuery.data,
 		handleSelectArticle,
 		handleToggleRead,
 		handleToggleStar,
+		handleToggleDislike,
 		mobileDrawerOpen,
 		showAddFeed,
 		editingFeed,
@@ -616,6 +643,7 @@ export function App() {
 			starred: "星标收藏",
 			newsletters: "Newsletters",
 			digest: "每日简报",
+			health: "信噪比体检",
 		};
 		return map[selection.view] || "全部文章";
 	}, [selection, feedsQuery.data?.feeds, foldersQuery.data?.folders]);
@@ -679,6 +707,23 @@ export function App() {
 					isGenerating={generateDigestMutation.isPending}
 					onGenerate={() => generateDigestMutation.mutate()}
 					onOpenMobileMenu={() => openOverlay("drawer")}
+				/>
+			) : isHealthMode ? (
+				<FeedHealthView
+					report={feedHealthQuery.data}
+					days={healthDays}
+					onChangeDays={setHealthDays}
+					isLoading={feedHealthQuery.isLoading}
+					isFetching={feedHealthQuery.isFetching}
+					onRefresh={() => feedHealthQuery.refetch()}
+					onFeedMutated={() => {
+						invalidateAll();
+						queryClient.invalidateQueries({ queryKey: ["settings"] });
+					}}
+					onOpenFeed={(feedId, name) => navigateToSelection({ kind: "feed", feedId, name })}
+					onOpenSettings={() => settingsQuery.data && openOverlay("settings")}
+					onOpenMobileMenu={() => openOverlay("drawer")}
+					onNotify={notify}
 				/>
 			) : (
 				<div className="flex min-w-0 flex-1 overflow-hidden">
@@ -747,6 +792,7 @@ export function App() {
 									onNext={() => hasNext && handleSelectArticle(articles[currentIndex + 1])}
 									onToggleRead={handleToggleRead}
 									onToggleStar={handleToggleStar}
+									onToggleDislike={handleToggleDislike}
 									onArticleUpdated={invalidateAll}
 									onNotify={notify}
 								/>
@@ -789,8 +835,13 @@ export function App() {
 					settings={settingsQuery.data.settings}
 					dailyAiUsage={settingsQuery.data.dailyAiUsage}
 					capabilities={settingsQuery.data.capabilities}
+					folders={foldersQuery.data?.folders ?? []}
+					feeds={feedsQuery.data?.feeds ?? []}
 					onClose={closeOverlay}
-					onSaved={() => queryClient.invalidateQueries({ queryKey: ["settings"] })}
+					onSaved={() => {
+						queryClient.invalidateQueries({ queryKey: ["settings"] });
+						invalidateAll();
+					}}
 					onNewsletterSimulated={() => {
 						invalidateAll();
 						navigateToSelection({ kind: "view", view: "newsletters" });

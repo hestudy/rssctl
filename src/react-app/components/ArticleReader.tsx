@@ -14,6 +14,7 @@ import {
 	RefreshCw,
 	Sparkles,
 	Star,
+	ThumbsDown,
 	Type,
 	X,
 } from "lucide-react";
@@ -41,6 +42,7 @@ interface ArticleReaderProps {
 	onNext?: () => void;
 	onToggleRead: (article: ArticleDetail) => void;
 	onToggleStar: (article: ArticleDetail) => void;
+	onToggleDislike: (article: ArticleDetail) => void;
 	onArticleUpdated: () => void;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 }
@@ -56,6 +58,7 @@ export function ArticleReader({
 	onNext,
 	onToggleRead,
 	onToggleStar,
+	onToggleDislike,
 	onArticleUpdated,
 	onNotify,
 }: ArticleReaderProps) {
@@ -337,6 +340,12 @@ export function ArticleReader({
 								s
 							</kbd>
 							<span>星标</span>
+						</span>
+						<span className="inline-flex items-center gap-1.5">
+							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
+								x
+							</kbd>
+							<span>不感兴趣</span>
 						</span>
 						<span className="inline-flex items-center gap-1.5">
 							<kbd className="rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
@@ -650,6 +659,19 @@ export function ArticleReader({
 						>
 							<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
 							<span className="hidden lg:inline">{article.is_starred ? "已收藏" : "收藏"}</span>
+						</button>
+						<button
+							type="button"
+							onClick={() => onToggleDislike(article)}
+							title={article.is_disliked ? "取消不感兴趣 (x)" : "不感兴趣，用于优化个人画像 (x)"}
+							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition ${
+								article.is_disliked
+									? "bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:bg-rose-500/15 dark:text-rose-300"
+									: "text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-300 dark:hover:bg-stone-800/80 dark:hover:text-stone-100"
+							}`}
+						>
+							<ThumbsDown className={`h-4 w-4 ${article.is_disliked ? "fill-rose-500 text-rose-500" : ""}`} />
+							<span className="hidden lg:inline">{article.is_disliked ? "已踩" : "不感兴趣"}</span>
 						</button>
 					</div>
 
@@ -968,7 +990,7 @@ export function ArticleReader({
 
 			{/* Mobile Thumb-Friendly Bottom Action Bar */}
 			<footer className="safe-bottom shrink-0 border-t border-stone-200/80 bg-white/95 backdrop-blur-sm md:hidden dark:border-stone-800/80 dark:bg-stone-950/95">
-				<div className="grid grid-cols-5 gap-1 px-2 py-1.5">
+				<div className="grid grid-cols-6 gap-0.5 px-1.5 py-1.5">
 					<button
 						type="button"
 						onClick={() => onToggleRead(article)}
@@ -984,6 +1006,16 @@ export function ArticleReader({
 					>
 						<Star className={`h-4 w-4 ${article.is_starred ? "fill-amber-400 text-amber-400" : ""}`} />
 						<span>收藏</span>
+					</button>
+					<button
+						type="button"
+						onClick={() => onToggleDislike(article)}
+						className={`flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition active:bg-stone-100 dark:active:bg-stone-800 ${
+							article.is_disliked ? "text-rose-600 dark:text-rose-400" : "text-stone-600 dark:text-stone-300"
+						}`}
+					>
+						<ThumbsDown className={`h-4 w-4 ${article.is_disliked ? "fill-rose-500 text-rose-500" : ""}`} />
+						<span>无感</span>
 					</button>
 					<button
 						type="button"

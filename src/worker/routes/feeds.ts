@@ -1,6 +1,15 @@
 import { Hono } from "hono";
-import type { Feed, Folder, FulltextMode } from "../../shared/types";
+import type { Feed, FeedTier, FilterRule, Folder, FulltextMode } from "../../shared/types";
 import { isSafeHttpUrl } from "../services/crypto";
+import {
+	applyFilterRulesToRecentArticles,
+	isValidRuleAction,
+	isValidRuleField,
+	isValidRuleMatchType,
+	isValidRuleScope,
+	validateRulePattern,
+} from "../services/filter-rules";
+import { getFeedHealthReport } from "../services/maintenance";
 import {
 	clampFetchIntervalMin,
 	generateOpml,
@@ -9,6 +18,12 @@ import {
 	refreshFeed,
 } from "../services/rss-fetcher";
 import { getAppSettings } from "../services/settings";
+import { INBOX_VISIBLE_SQL } from "./articles";
+
+const VALID_TIERS = new Set<string>(["core", "normal", "filter"]);
+function isValidTier(val: unknown): val is FeedTier {
+	return typeof val === "string" && VALID_TIERS.has(val);
+}
 
 const FAST_NEWS_FOLDER_PATTERN = /(时讯|快讯|论坛|热点|社交|推特|bluesky|breaking|newsflash|forum|social)/i;
 
@@ -24,7 +39,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				COALESCE((
 					SELECT COUNT(*) FROM articles a
 					JOIN feeds f ON f.id = a.feed_id
-					WHERE f.folder_id = fo.id AND a.is_read = 0
+					WHERE f.folder_id = fo.id AND a.is_read = 0 AND ${INBOX_VISIBLE_SQL}
 				), 0) AS unread_count
 			 FROM folders fo
 			 ORDER BY fo.sort_order ASC, fo.name ASC`,
@@ -51,6 +66,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		const id = c.req.param("id");
 		const body = await c.req
 			.json<{
+				tier?: FeedTier;
 				fulltext_mode?: FulltextMode;
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
@@ -67,6 +83,10 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		const fields: string[] = [];
 		const values: unknown[] = [];
 
+		if (isValidTier(body.tier)) {
+			fields.push("tier = ?");
+			values.push(body.tier);
+		}
 		if (body.fulltext_mode && ["auto", "always", "browser", "off"].includes(body.fulltext_mode)) {
 			fields.push("fulltext_mode = ?");
 			values.push(body.fulltext_mode);
@@ -119,19 +139,24 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 	.get("/feeds", async (c) => {
 		const { results } = await c.env.DB.prepare(
 			`SELECT f.*,
-				COALESCE((SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0), 0) AS unread_count
+				COALESCE((
+					SELECT COUNT(*) FROM articles a
+					WHERE a.feed_id = f.id AND a.is_read = 0 AND ${INBOX_VISIBLE_SQL}
+				), 0) AS unread_count
 			 FROM feeds f
-			 ORDER BY f.type ASC, f.title COLLATE NOCASE ASC`,
+			 ORDER BY f.type ASC, CASE f.tier WHEN 'core' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, f.title COLLATE NOCASE ASC`,
 		).all<Feed>();
 
 		const stats = await c.env.DB.prepare(
 			`SELECT
 				COUNT(*) AS total,
-				SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
-				SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred,
-				SUM(CASE WHEN ai_score >= 4 AND is_read = 0 THEN 1 ELSE 0 END) AS high_score_unread,
-				COALESCE(MAX(fetched_at), 0) AS latest_fetched_at
-			 FROM articles`,
+				SUM(CASE WHEN a.is_read = 0 AND ${INBOX_VISIBLE_SQL} THEN 1 ELSE 0 END) AS unread,
+				SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred,
+				SUM(CASE WHEN a.is_read = 0 AND a.is_muted = 0 AND a.is_disliked = 0 AND (a.ai_score >= 4 OR a.is_boosted = 1) THEN 1 ELSE 0 END) AS high_score_unread,
+				COALESCE(MAX(a.fetched_at), 0) AS latest_fetched_at
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_muted = 0`,
 		).first<{
 			total: number;
 			unread: number;
@@ -143,7 +168,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		const newsletterUnread = await c.env.DB.prepare(
 			`SELECT COUNT(*) AS cnt FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
-			 WHERE f.type = 'newsletter' AND a.is_read = 0`,
+			 WHERE f.type = 'newsletter' AND a.is_read = 0 AND a.is_muted = 0 AND a.is_disliked = 0`,
 		).first<{ cnt: number }>();
 
 		return c.json({
@@ -158,12 +183,18 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			},
 		});
 	})
+	.get("/feeds/health", async (c) => {
+		const days = Number(c.req.query("days")) || 30;
+		const report = await getFeedHealthReport(c.env, days);
+		return c.json(report);
+	})
 	.post("/feeds", async (c) => {
 		const body = await c.req
 			.json<{
 				feed_url?: string;
 				title?: string;
 				folder_id?: string | null;
+				tier?: FeedTier;
 				fulltext_mode?: FulltextMode;
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
@@ -198,18 +229,20 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			}
 		}
 		const fetchIntervalMin = clampFetchIntervalMin(body.fetch_interval_min, defaultInterval);
+		const tier: FeedTier = isValidTier(body.tier) ? body.tier : "normal";
 
 		await c.env.DB.prepare(
 			`INSERT INTO feeds (
-				id, folder_id, type, title, feed_url, fulltext_mode,
+				id, folder_id, type, title, feed_url, tier, fulltext_mode,
 				ai_summary_enabled, auto_translate, fetch_interval_min, next_fetch_at, created_at, updated_at
-			) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		)
 			.bind(
 				id,
 				body.folder_id || null,
 				body.title?.trim() || feedUrl,
 				feedUrl,
+				tier,
 				fulltextMode,
 				body.ai_summary_enabled === false ? 0 : 1,
 				body.auto_translate ? 1 : 0,
@@ -234,6 +267,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			.json<{
 				title?: string;
 				folder_id?: string | null;
+				tier?: FeedTier;
 				fulltext_mode?: FulltextMode;
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
@@ -252,6 +286,10 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		if (body.folder_id !== undefined) {
 			fields.push("folder_id = ?");
 			values.push(body.folder_id || null);
+		}
+		if (isValidTier(body.tier)) {
+			fields.push("tier = ?");
+			values.push(body.tier);
 		}
 		if (body.fulltext_mode && ["auto", "always", "browser", "off"].includes(body.fulltext_mode)) {
 			fields.push("fulltext_mode = ?");
@@ -463,4 +501,139 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				"Content-Disposition": 'attachment; filename="cf-rss-subscriptions.opml"',
 			},
 		});
+	})
+	.get("/rules", async (c) => {
+		const { results } = await c.env.DB.prepare(
+			"SELECT * FROM filter_rules ORDER BY CASE WHEN action = 'boost' THEN 0 ELSE 1 END ASC, created_at DESC",
+		).all<FilterRule>();
+		return c.json({ rules: results });
+	})
+	.post("/rules", async (c) => {
+		const body = await c.req
+			.json<{
+				name?: string;
+				action?: string;
+				scope?: string;
+				target_id?: string | null;
+				field?: string;
+				match_type?: string;
+				pattern?: string;
+				is_enabled?: boolean;
+			}>()
+			.catch(() => ({} as Record<string, never>));
+
+		const name = body.name?.trim();
+		if (!name) return c.json({ error: "规则名称不能为空" }, 400);
+		if (!isValidRuleAction(body.action)) return c.json({ error: "无效的规则动作（需为 mute 或 boost）" }, 400);
+
+		const scope = isValidRuleScope(body.scope) ? body.scope : "global";
+		const targetId = scope === "global" ? null : body.target_id?.trim() || null;
+		if (scope !== "global" && !targetId) {
+			return c.json({ error: "非全局规则必须指定目标分组或订阅源" }, 400);
+		}
+
+		const field = isValidRuleField(body.field) ? body.field : "title";
+		const matchType = isValidRuleMatchType(body.match_type) ? body.match_type : "keyword";
+		const validation = validateRulePattern(matchType, body.pattern || "");
+		if (!validation.ok) return c.json({ error: validation.error }, 400);
+
+		const id = crypto.randomUUID();
+		const now = Math.floor(Date.now() / 1000);
+		await c.env.DB.prepare(
+			`INSERT INTO filter_rules (
+				id, name, action, scope, target_id, field, match_type, pattern, is_enabled, match_count, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		)
+			.bind(
+				id,
+				name.slice(0, 80),
+				body.action,
+				scope,
+				targetId,
+				field,
+				matchType,
+				validation.pattern,
+				body.is_enabled === false ? 0 : 1,
+				now,
+				now,
+			)
+			.run();
+
+		const rule = await c.env.DB.prepare("SELECT * FROM filter_rules WHERE id = ?").bind(id).first<FilterRule>();
+		return c.json({ rule }, 201);
+	})
+	.patch("/rules/:id", async (c) => {
+		const id = c.req.param("id");
+		const existing = await c.env.DB.prepare("SELECT * FROM filter_rules WHERE id = ?").bind(id).first<FilterRule>();
+		if (!existing) return c.json({ error: "规则不存在" }, 404);
+
+		const body = await c.req
+			.json<{
+				name?: string;
+				action?: string;
+				scope?: string;
+				target_id?: string | null;
+				field?: string;
+				match_type?: string;
+				pattern?: string;
+				is_enabled?: boolean;
+			}>()
+			.catch(() => ({} as Record<string, never>));
+
+		const nextMatchType = isValidRuleMatchType(body.match_type) ? body.match_type : existing.match_type;
+		const nextPatternRaw = typeof body.pattern === "string" ? body.pattern : existing.pattern;
+		const validation = validateRulePattern(nextMatchType, nextPatternRaw);
+		if (!validation.ok) return c.json({ error: validation.error }, 400);
+
+		const nextScope = isValidRuleScope(body.scope) ? body.scope : existing.scope;
+		const nextTargetId =
+			nextScope === "global"
+				? null
+				: body.target_id !== undefined
+					? body.target_id?.trim() || null
+					: existing.target_id;
+		if (nextScope !== "global" && !nextTargetId) {
+			return c.json({ error: "非全局规则必须指定目标分组或订阅源" }, 400);
+		}
+
+		const now = Math.floor(Date.now() / 1000);
+		await c.env.DB.prepare(
+			`UPDATE filter_rules SET
+				name = ?,
+				action = ?,
+				scope = ?,
+				target_id = ?,
+				field = ?,
+				match_type = ?,
+				pattern = ?,
+				is_enabled = ?,
+				updated_at = ?
+			 WHERE id = ?`,
+		)
+			.bind(
+				typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 80) : existing.name,
+				isValidRuleAction(body.action) ? body.action : existing.action,
+				nextScope,
+				nextTargetId,
+				isValidRuleField(body.field) ? body.field : existing.field,
+				nextMatchType,
+				validation.pattern,
+				typeof body.is_enabled === "boolean" ? (body.is_enabled ? 1 : 0) : existing.is_enabled,
+				now,
+				id,
+			)
+			.run();
+
+		const rule = await c.env.DB.prepare("SELECT * FROM filter_rules WHERE id = ?").bind(id).first<FilterRule>();
+		return c.json({ rule });
+	})
+	.delete("/rules/:id", async (c) => {
+		const id = c.req.param("id");
+		await c.env.DB.prepare("DELETE FROM filter_rules WHERE id = ?").bind(id).run();
+		return c.json({ ok: true });
+	})
+	.post("/rules/apply", async (c) => {
+		const body = await c.req.json<{ days?: number }>().catch(() => ({} as { days?: number }));
+		const result = await applyFilterRulesToRecentArticles(c.env, body.days ?? 7);
+		return c.json({ result });
 	});

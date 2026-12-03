@@ -18,10 +18,13 @@ import {
 	isSameSelection,
 	parseRoutePath,
 } from "../src/react-app/lib/navigation";
-import type { ArticleSummary, Feed } from "../src/shared/types";
+import type { ArticleSummary, Feed, FilterRule } from "../src/shared/types";
 import { isFastNewsFolderName } from "../src/worker/routes/feeds";
+import { buildSummarySystemPrompt } from "../src/worker/services/ai";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
+import { evaluateFilterRules, splitKeywords, validateRulePattern } from "../src/worker/services/filter-rules";
 import { isBlockedOrErrorPage } from "../src/worker/services/fulltext";
+import { computeFeedHealthMetrics } from "../src/worker/services/maintenance";
 import {
 	clampFetchIntervalMin,
 	computeErrorBackoffMin,
@@ -38,7 +41,7 @@ import {
 	needsTitleTranslation,
 	sanitizeHtml,
 } from "../src/worker/services/sanitizer";
-import { parseNonNegativeInt } from "../src/worker/services/settings";
+import { parseBoundedInt, parseNonNegativeInt } from "../src/worker/services/settings";
 
 describe("RSS / Atom / JSON Feed parser", () => {
 	it("parses RSS 2.0 feed", () => {
@@ -224,11 +227,13 @@ describe("Path-based SPA navigation routes", () => {
 			articleId: "art-456",
 		});
 		expect(parseRoutePath("/digest")).toEqual({ selection: { kind: "view", view: "digest" }, articleId: null });
+		expect(parseRoutePath("/health")).toEqual({ selection: { kind: "view", view: "health" }, articleId: null });
 
 		expect(buildRoutePath({ kind: "view", view: "unread" }, null)).toBe("/");
 		expect(buildRoutePath({ kind: "view", view: "unread" }, "art-123")).toBe("/articles/art-123");
 		expect(buildRoutePath({ kind: "view", view: "high-score" }, "art-123")).toBe("/high-score/articles/art-123");
 		expect(buildRoutePath({ kind: "view", view: "digest" }, "ignored")).toBe("/digest");
+		expect(buildRoutePath({ kind: "view", view: "health" }, "ignored")).toBe("/health");
 	});
 
 	it("round-trips folder and feed article routes including special characters", () => {
@@ -412,6 +417,11 @@ describe("Unread article retention during reading", () => {
 		ai_error: null,
 		is_read,
 		is_starred: false,
+		is_muted: false,
+		is_boosted: false,
+		is_disliked: false,
+		matched_rule_id: null,
+		opened_at: null,
 		read_at: is_read ? 1700000010 : null,
 		has_translation: false,
 	});
@@ -581,6 +591,7 @@ describe("Adaptive polling backoff & batched manual refresh", () => {
 			error_count: 0,
 			last_error: null,
 			is_paused: 0,
+			tier: "normal",
 			fulltext_mode: "auto",
 			ai_summary_enabled: 1,
 			auto_translate: 0,
@@ -602,5 +613,169 @@ describe("Adaptive polling backoff & batched manual refresh", () => {
 			["never", "old"],
 			["mid", "recent"],
 		]);
+	});
+});
+
+describe("Noise reduction: filter rules, personalized AI prompt, and feed health", () => {
+	const makeRule = (overrides: Partial<FilterRule>): FilterRule => ({
+		id: "r-1",
+		name: "Rule",
+		action: "mute",
+		scope: "global",
+		target_id: null,
+		field: "title",
+		match_type: "keyword",
+		pattern: "促销|抽奖",
+		is_enabled: 1,
+		match_count: 0,
+		created_at: 1,
+		updated_at: 1,
+		...overrides,
+	});
+
+	it("validates keyword and regex patterns safely", () => {
+		expect(splitKeywords("促销|抽奖，招聘\n早报")).toEqual(["促销", "抽奖", "招聘", "早报"]);
+		expect(validateRulePattern("keyword", "促销|抽奖")).toEqual({ ok: true, pattern: "促销|抽奖" });
+		expect(validateRulePattern("keyword", "   ").ok).toBe(false);
+		expect(validateRulePattern("regex", "^(早报|晚报)").ok).toBe(true);
+		expect(validateRulePattern("regex", "[unclosed").ok).toBe(false);
+	});
+
+	it("evaluates scoped rules and prioritizes boost over mute", () => {
+		const rules: FilterRule[] = [
+			makeRule({ id: "r-mute-global", action: "mute", scope: "global", pattern: "早报|促销" }),
+			makeRule({ id: "r-boost-topic", action: "boost", scope: "global", pattern: "Cloudflare|Workers" }),
+			makeRule({ id: "r-mute-folder", action: "mute", scope: "folder", target_id: "folder-news", pattern: "娱乐" }),
+			makeRule({
+				id: "r-mute-feed",
+				action: "mute",
+				scope: "feed",
+				target_id: "feed-2",
+				field: "author",
+				match_type: "regex",
+				pattern: "^sponsored",
+			}),
+			makeRule({ id: "r-disabled", action: "mute", is_enabled: 0, pattern: "disabled" }),
+		];
+
+		// Normal global mute hit
+		const res1 = evaluateFilterRules(
+			rules,
+			{ title: "今日早报：市场动态", contentText: "" },
+			{ feedId: "feed-1", folderId: "folder-tech" },
+		);
+		expect(res1.action).toBe("mute");
+		expect(res1.rule?.id).toBe("r-mute-global");
+
+		// Boost overrides mute when both match
+		const res2 = evaluateFilterRules(
+			rules,
+			{ title: "早报：Cloudflare 发布新能力", contentText: "" },
+			{ feedId: "feed-1", folderId: "folder-tech" },
+		);
+		expect(res2.action).toBe("boost");
+		expect(res2.rule?.id).toBe("r-boost-topic");
+
+		// Folder-scoped rule only matches its target folder
+		expect(
+			evaluateFilterRules(
+				rules,
+				{ title: "娱乐圈热点", contentText: "" },
+				{ feedId: "feed-1", folderId: "folder-tech" },
+			).action,
+		).toBeNull();
+		expect(
+			evaluateFilterRules(
+				rules,
+				{ title: "娱乐圈热点", contentText: "" },
+				{ feedId: "feed-1", folderId: "folder-news" },
+			).action,
+		).toBe("mute");
+
+		// Feed-scoped regex on author field
+		expect(
+			evaluateFilterRules(
+				rules,
+				{ title: "Normal post", contentText: "", author: "Sponsored Partner" },
+				{ feedId: "feed-2", folderId: null },
+			).action,
+		).toBe("mute");
+	});
+
+	it("injects personal interest profile into AI summary prompt only when configured", () => {
+		const plainPrompt = buildSummarySystemPrompt("zh-CN", "", "");
+		expect(plainPrompt).not.toContain("Personal Reader Profile");
+
+		const personalPrompt = buildSummarySystemPrompt("zh-CN", "AI Agent、前端架构", "促销广告、明星八卦");
+		expect(personalPrompt).toContain("Personal Reader Profile");
+		expect(personalPrompt).toContain("AI Agent、前端架构");
+		expect(personalPrompt).toContain("促销广告、明星八卦");
+	});
+
+	it("computes feed health recommendations accurately and clamps bounded settings", () => {
+		expect(parseBoundedInt("72", 72, 12, 720)).toBe(72);
+		expect(parseBoundedInt("3", 72, 12, 720)).toBe(12);
+		expect(parseBoundedInt("9999", 72, 12, 720)).toBe(720);
+
+		const noisy = computeFeedHealthMetrics({
+			tier: "normal",
+			is_paused: 0,
+			error_count: 0,
+			article_count: 40,
+			scored_count: 40,
+			high_score_count: 4,
+			avg_score: 2.3,
+			opened_count: 1,
+			starred_count: 0,
+			disliked_count: 1,
+			muted_count: 5,
+		});
+		expect(noisy.recommendation).toBe("suggest_filter");
+
+		const deadNoise = computeFeedHealthMetrics({
+			tier: "normal",
+			is_paused: 0,
+			error_count: 0,
+			article_count: 25,
+			scored_count: 25,
+			high_score_count: 0,
+			avg_score: 1.8,
+			opened_count: 0,
+			starred_count: 0,
+			disliked_count: 3,
+			muted_count: 2,
+		});
+		expect(deadNoise.recommendation).toBe("suggest_unsubscribe");
+
+		const broken = computeFeedHealthMetrics({
+			tier: "core",
+			is_paused: 0,
+			error_count: 6,
+			article_count: 0,
+			scored_count: 0,
+			high_score_count: 0,
+			avg_score: null,
+			opened_count: 0,
+			starred_count: 0,
+			disliked_count: 0,
+			muted_count: 0,
+		});
+		expect(broken.recommendation).toBe("suggest_unsubscribe");
+
+		const great = computeFeedHealthMetrics({
+			tier: "core",
+			is_paused: 0,
+			error_count: 0,
+			article_count: 12,
+			scored_count: 12,
+			high_score_count: 9,
+			avg_score: 4.3,
+			opened_count: 8,
+			starred_count: 3,
+			disliked_count: 0,
+			muted_count: 0,
+		});
+		expect(great.recommendation).toBe("healthy");
+		expect(great.signal_score).toBeGreaterThanOrEqual(80);
 	});
 });
