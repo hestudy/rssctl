@@ -1,5 +1,5 @@
 import { XMLParser } from "fast-xml-parser";
-import { escapeHtmlText } from "../../shared/article-dom";
+import { escapeHtmlText, isPlaceholderImageSrc } from "../../shared/article-dom";
 import type { AppSettings, DedupMatchReason, Feed, FilterRule, FulltextMode, FulltextStatus } from "../../shared/types";
 import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
@@ -13,7 +13,7 @@ import {
 } from "./dedup";
 import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
 import { extractFulltextForArticle } from "./fulltext";
-import { createExcerpt, decodeHtmlEntities, htmlToPlainText, sanitizeHtml } from "./sanitizer";
+import { countEffectiveWords, createExcerpt, decodeHtmlEntities, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 import { getAppSettings } from "./settings";
 
 export interface ParsedFeedItem {
@@ -24,6 +24,10 @@ export interface ParsedFeedItem {
 	author: string | null;
 	publishedAt: number;
 	contentHtml: string;
+	leadImageUrl?: string | null;
+	enclosureUrl?: string | null;
+	enclosureType?: string | null;
+	enclosureDuration?: number | null;
 }
 
 export interface ParsedFeedDocument {
@@ -46,6 +50,108 @@ const xmlParser = new XMLParser({
 });
 
 const IMAGE_URL_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|svg|bmp|ico)(?:[?#]|$)/i;
+const AUDIO_URL_EXT_RE = /\.(?:mp3|m4a|ogg|opus|wav|aac)(?:[?#]|$)/i;
+const TRACKER_COVER_RE =
+	/(?:open\.substack\.com\/o\/|list-manage\.com\/track\/open|mandrillapp\.com\/track\/open|sendgrid\.net\/wf\/open|mailgun\.[^/]+\/(?:o|track|open)\/|beehiiv\.com\/.*\/open(?:\/|\?|$)|pixel\.(?:wp|quantserve|facebook|twitter)\.|\/track\/open(?:\/|\?|$)|1x1\.(?:gif|png|webp)(?:\?|$)|spacer\.(?:gif|png|webp)(?:\?|$))/i;
+const GENERIC_IMAGE_STEMS = new Set([
+	"image",
+	"images",
+	"photo",
+	"photos",
+	"cover",
+	"banner",
+	"header",
+	"thumb",
+	"thumbnail",
+	"avatar",
+	"logo",
+	"default",
+	"index",
+	"picture",
+	"featured",
+	"placeholder",
+	"unnamed",
+]);
+
+function parseCharsetFromContentType(contentType: string | null | undefined): string | null {
+	if (!contentType) return null;
+	const match = /charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;,]+))/i.exec(contentType);
+	const raw = (match?.[1] || match?.[2] || match?.[3] || "").trim();
+	return raw || null;
+}
+
+function sniffBomCharset(bytes: Uint8Array): string | null {
+	if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+		return "utf-8";
+	}
+	if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+		return "utf-16le";
+	}
+	if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+		return "utf-16be";
+	}
+	return null;
+}
+
+function sniffXmlEncoding(bytes: Uint8Array): string | null {
+	if (bytes.length === 0) return null;
+	const headLen = Math.min(bytes.length, 512);
+	let ascii = "";
+	for (let i = 0; i < headLen; i++) {
+		ascii += String.fromCharCode(bytes[i]);
+	}
+	const declMatch = /<\?xml\b[^>]*\bencoding\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(ascii);
+	const enc = (declMatch?.[1] || declMatch?.[2] || "").trim();
+	return enc || null;
+}
+
+/**
+ * Decodes an RSS/Atom/JSON Feed HTTP response body with BOM, Content-Type charset,
+ * and `<?xml encoding="..."?>` sniffing (supporting GBK/GB2312/GB18030/ISO-8859-1/etc.),
+ * falling back cleanly to UTF-8.
+ */
+export function decodeFeedResponse(buffer: ArrayBuffer, contentType?: string | null): string {
+	const bytes = new Uint8Array(buffer);
+	if (bytes.length === 0) return "";
+
+	const candidates = [
+		sniffBomCharset(bytes),
+		parseCharsetFromContentType(contentType),
+		sniffXmlEncoding(bytes),
+		"utf-8",
+	];
+
+	const tried = new Set<string>();
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		const key = candidate.toLowerCase();
+		if (tried.has(key)) continue;
+		tried.add(key);
+		try {
+			return new TextDecoder(candidate, { fatal: false, ignoreBOM: false }).decode(bytes);
+		} catch {
+			// Unsupported label; try next candidate
+		}
+	}
+
+	return new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes);
+}
+
+function decodeFeedFieldText(raw: string): string {
+	if (!raw) return "";
+	return decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
+}
+
+function plainTextToHtmlParagraphs(raw: string): string {
+	const normalized = raw.replace(/\r\n?/g, "\n").trim();
+	if (!normalized) return "";
+	return normalized
+		.split(/\n{2,}/)
+		.map((para) => para.trim())
+		.filter(Boolean)
+		.map((para) => `<p>${escapeHtmlText(para).replace(/\n/g, "<br>")}</p>`)
+		.join("\n");
+}
 
 function resolveFeedUrl(raw: string | null | undefined, baseUrl: string): string | null {
 	if (!raw) return null;
@@ -83,16 +189,22 @@ function extractAtomBody(val: unknown): string {
 	if (typeof val === "object") {
 		const obj = val as Record<string, unknown>;
 		const contentType = String(obj["@_type"] || "").toLowerCase().trim();
-		const raw =
-			typeof obj["#cdata"] === "string"
-				? obj["#cdata"]
-				: typeof obj["#text"] === "string"
-					? obj["#text"]
-					: "";
+		const isCdataNode = typeof obj["#cdata"] === "string";
+		const raw = isCdataNode
+			? (obj["#cdata"] as string)
+			: typeof obj["#text"] === "string"
+				? (obj["#text"] as string)
+				: "";
 		if (!raw) return "";
 		const trimmed = raw.trim();
-		if (trimmed.startsWith("<![CDATA[") && trimmed.endsWith("]]>")) {
-			return trimmed.slice(9, -3).trim();
+		const unwrapped = unwrapCdata(trimmed);
+		const wasCdata = isCdataNode || unwrapped !== trimmed;
+		if (contentType === "text" || contentType === "text/plain") {
+			const plain = wasCdata ? unwrapped : decodeHtmlEntities(unwrapped);
+			return plainTextToHtmlParagraphs(plain);
+		}
+		if (wasCdata) {
+			return unwrapped;
 		}
 		if (contentType === "xhtml") {
 			return trimmed;
@@ -109,6 +221,164 @@ function isImageMediaDescriptor(type: string | null | undefined, medium: string 
 	if (m === "image") return true;
 	if (!t && !m && IMAGE_URL_EXT_RE.test(url)) return true;
 	return false;
+}
+
+function isAudioMediaDescriptor(type: string | null | undefined, medium: string | null | undefined, url: string): boolean {
+	const t = (type || "").toLowerCase().trim();
+	const m = (medium || "").toLowerCase().trim();
+	if (t.startsWith("audio/")) return true;
+	if (m === "audio") return true;
+	if (
+		(!t || t === "application/octet-stream" || t === "binary/octet-stream") &&
+		(!m || m === "audio") &&
+		AUDIO_URL_EXT_RE.test(url)
+	) {
+		return true;
+	}
+	if (!t.startsWith("image/") && !t.startsWith("video/") && !t.startsWith("text/") && AUDIO_URL_EXT_RE.test(url)) {
+		return true;
+	}
+	return false;
+}
+
+function inferAudioMimeType(type: string | null | undefined, url: string): string | null {
+	const t = (type || "").toLowerCase().split(";")[0].trim();
+	if (t.startsWith("audio/")) return t;
+	const lower = url.toLowerCase();
+	if (/\.mp3(?:[?#]|$)/.test(lower)) return "audio/mpeg";
+	if (/\.m4a(?:[?#]|$)/.test(lower)) return "audio/mp4";
+	if (/\.ogg(?:[?#]|$)/.test(lower)) return "audio/ogg";
+	if (/\.opus(?:[?#]|$)/.test(lower)) return "audio/opus";
+	if (/\.wav(?:[?#]|$)/.test(lower)) return "audio/wav";
+	if (/\.aac(?:[?#]|$)/.test(lower)) return "audio/aac";
+	return null;
+}
+
+export function parseItunesDuration(raw: unknown): number | null {
+	if (typeof raw === "number") {
+		return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+	}
+	const str = extractText(raw).trim();
+	if (!str) return null;
+
+	// Pure numeric seconds (e.g. "3600" or "1234.5")
+	if (/^\d+(?:\.\d+)?$/.test(str)) {
+		const secs = Number(str);
+		return Number.isFinite(secs) && secs > 0 ? Math.round(secs) : null;
+	}
+
+	// HH:MM:SS or MM:SS (allowing optional decimal seconds)
+	const parts = str.split(":").map((p) => p.trim());
+	if (parts.length === 2 || parts.length === 3) {
+		const nums = parts.map((p) => (/^\d+(?:\.\d+)?$/.test(p) ? Number(p) : Number.NaN));
+		if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+		const total =
+			nums.length === 3 ? nums[0] * 3600 + nums[1] * 60 + nums[2] : nums[0] * 60 + nums[1];
+		return Number.isFinite(total) && total > 0 ? Math.round(total) : null;
+	}
+
+	return null;
+}
+
+interface ExtractedAudioEnclosure {
+	url: string;
+	type: string | null;
+	duration: number | null;
+}
+
+function extractAudioEnclosureFromNode(node: Record<string, unknown>, baseUrl: string): ExtractedAudioEnclosure | null {
+	const itemDuration = parseItunesDuration(node["itunes:duration"]);
+
+	// 1. RSS <enclosure url="..." type="audio/..." />
+	for (const enc of toArray(node.enclosure)) {
+		if (!enc || typeof enc !== "object") continue;
+		const obj = enc as Record<string, unknown>;
+		const rawUrl = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
+		const rawType = typeof obj["@_type"] === "string" ? obj["@_type"].trim() : undefined;
+		if (rawUrl && isAudioMediaDescriptor(rawType, undefined, rawUrl)) {
+			const resolved = resolveFeedUrl(rawUrl, baseUrl);
+			if (resolved) {
+				return {
+					url: resolved,
+					type: inferAudioMimeType(rawType, resolved),
+					duration: itemDuration,
+				};
+			}
+		}
+	}
+
+	// 2. Atom <link rel="enclosure" type="audio/..." href="..." />
+	for (const link of toArray(node.link)) {
+		if (!link || typeof link !== "object") continue;
+		const obj = link as Record<string, unknown>;
+		const rel = String(obj["@_rel"] || "").toLowerCase().trim();
+		const rawHref = typeof obj["@_href"] === "string" ? obj["@_href"].trim() : "";
+		const rawType = typeof obj["@_type"] === "string" ? obj["@_type"].trim() : undefined;
+		if (rel === "enclosure" && rawHref && isAudioMediaDescriptor(rawType, undefined, rawHref)) {
+			const resolved = resolveFeedUrl(rawHref, baseUrl);
+			if (resolved) {
+				return {
+					url: resolved,
+					type: inferAudioMimeType(rawType, resolved),
+					duration: itemDuration,
+				};
+			}
+		}
+	}
+
+	// 3. <media:content> and <media:group>/<media:content>
+	const mediaContents = [...toArray(node["media:content"])];
+	for (const grp of toArray(node["media:group"])) {
+		if (!grp || typeof grp !== "object") continue;
+		mediaContents.push(...toArray((grp as Record<string, unknown>)["media:content"]));
+	}
+	for (const mc of mediaContents) {
+		if (!mc || typeof mc !== "object") continue;
+		const obj = mc as Record<string, unknown>;
+		const rawUrl = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
+		const rawType = typeof obj["@_type"] === "string" ? obj["@_type"].trim() : undefined;
+		const rawMedium = typeof obj["@_medium"] === "string" ? obj["@_medium"].trim() : undefined;
+		if (rawUrl && isAudioMediaDescriptor(rawType, rawMedium, rawUrl)) {
+			const resolved = resolveFeedUrl(rawUrl, baseUrl);
+			if (resolved) {
+				return {
+					url: resolved,
+					type: inferAudioMimeType(rawType, resolved),
+					duration: itemDuration ?? parseItunesDuration(obj["@_duration"]),
+				};
+			}
+		}
+	}
+
+	return null;
+}
+
+function parseMediaDimension(raw: unknown): number | null {
+	if (typeof raw === "number") {
+		return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+	}
+	if (typeof raw !== "string") return null;
+	const match = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(raw.trim());
+	if (!match) return null;
+	const n = Number(match[1]);
+	return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+}
+
+function rankMediaCandidates(
+	candidates: Array<{ url: string; width: number | null; order: number }>,
+): string[] {
+	// Skip tiny <200px thumbnails when explicit width is provided, and prefer largest width >= 200px
+	const filtered = candidates.filter((c) => c.width === null || c.width >= 200);
+	filtered.sort((a, b) => {
+		if (a.width !== null && b.width !== null) {
+			if (b.width !== a.width) return b.width - a.width;
+			return a.order - b.order;
+		}
+		if (a.width !== null) return -1;
+		if (b.width !== null) return 1;
+		return a.order - b.order;
+	});
+	return filtered.map((c) => c.url);
 }
 
 function extractMediaImagesFromNode(node: Record<string, unknown>, baseUrl: string): string[] {
@@ -144,7 +414,7 @@ function extractMediaImagesFromNode(node: Record<string, unknown>, baseUrl: stri
 		}
 	}
 
-	// 3. <media:content> and <media:group>
+	// 3. <media:content> and <media:group> (select best width >= 200px, skip tiny <200px thumbnails)
 	const mediaContents = [...toArray(node["media:content"])];
 	const mediaThumbnails = [...toArray(node["media:thumbnail"])];
 	for (const grp of toArray(node["media:group"])) {
@@ -154,20 +424,46 @@ function extractMediaImagesFromNode(node: Record<string, unknown>, baseUrl: stri
 		mediaThumbnails.push(...toArray(g["media:thumbnail"]));
 	}
 
-	for (const mc of mediaContents) {
+	const mediaContentCandidates: Array<{ url: string; width: number | null; order: number }> = [];
+	for (let i = 0; i < mediaContents.length; i++) {
+		const mc = mediaContents[i];
 		if (!mc || typeof mc !== "object") continue;
 		const obj = mc as Record<string, unknown>;
 		const url = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
 		if (url && isImageMediaDescriptor(obj["@_type"] as string | undefined, obj["@_medium"] as string | undefined, url)) {
-			push(primary, url);
+			const resolved = resolveFeedUrl(url, baseUrl);
+			if (resolved) {
+				mediaContentCandidates.push({
+					url: resolved,
+					width: parseMediaDimension(obj["@_width"]),
+					order: i,
+				});
+			}
 		}
 	}
+	for (const rankedUrl of rankMediaCandidates(mediaContentCandidates)) {
+		push(primary, rankedUrl);
+	}
 
-	for (const mt of mediaThumbnails) {
+	const mediaThumbnailCandidates: Array<{ url: string; width: number | null; order: number }> = [];
+	for (let i = 0; i < mediaThumbnails.length; i++) {
+		const mt = mediaThumbnails[i];
 		if (!mt || typeof mt !== "object") continue;
 		const obj = mt as Record<string, unknown>;
 		const url = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
-		if (url) push(secondary, url);
+		if (url) {
+			const resolved = resolveFeedUrl(url, baseUrl);
+			if (resolved) {
+				mediaThumbnailCandidates.push({
+					url: resolved,
+					width: parseMediaDimension(obj["@_width"]),
+					order: i,
+				});
+			}
+		}
+	}
+	for (const rankedThumbUrl of rankMediaCandidates(mediaThumbnailCandidates)) {
+		push(secondary, rankedThumbUrl);
 	}
 
 	// 4. <itunes:image href="..." />
@@ -193,14 +489,131 @@ function extractMediaImagesFromNode(node: Record<string, unknown>, baseUrl: stri
 	return [...primary, ...secondary];
 }
 
-function contentContainsImageUrl(contentHtml: string, imageUrl: string): boolean {
-	if (!contentHtml) return false;
+interface ImageDedupKey {
+	hostPath: string;
+	normPath: string;
+	stem: string | null;
+}
+
+function unwrapImageTransformUrl(raw: string): string {
+	let current = decodeHtmlEntities(raw).trim();
+	if (current.startsWith("//")) current = `https:${current}`;
+	// Substack CDN: https://substackcdn.com/image/fetch/w_1200,c_limit/.../https%3A%2F%2F...
+	const substackMatch = /\/image\/fetch\/[^/]+\/(https?(?:%3A|:)(?:%2F|\/){2}.+)$/i.exec(current);
+	if (substackMatch?.[1]) {
+		try {
+			return decodeURIComponent(substackMatch[1]);
+		} catch {
+			// ignore
+		}
+	}
+	// Cloudflare Image Resizing: /cdn-cgi/image/.../https://...
+	const cfMatch = /\/cdn-cgi\/image\/[^/]+\/(https?:\/\/.+)$/i.exec(current);
+	if (cfMatch?.[1]) {
+		return cfMatch[1];
+	}
+	return current;
+}
+
+function extractImageDedupKey(rawUrl: string): ImageDedupKey | null {
+	const unwrapped = unwrapImageTransformUrl(rawUrl);
+	if (!unwrapped || /^data:/i.test(unwrapped)) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(unwrapped);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+
+	const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+	let pathname = parsed.pathname;
+	try {
+		pathname = decodeURIComponent(pathname);
+	} catch {
+		// keep raw pathname
+	}
+	pathname = pathname.toLowerCase();
+	// Strip Aliyun/36Kr/Qiniu !style suffix (e.g. photo.jpg!heading)
+	pathname = pathname.replace(/![a-z0-9_.-]+$/i, "");
+	// Strip WordPress Photon /i0.wp.com/<origin-host>/... prefix
+	if (/^i[0-3]\.wp\.com$/i.test(host)) {
+		pathname = pathname.replace(/^\/[^/]+\.[^/]+(?=\/)/, "");
+	}
+	// Strip Ghost /size/w\d+/ path segment
+	pathname = pathname.replace(/\/size\/w\d+\//g, "/");
+	// Strip Medium /max/\d+/ or /fit/c/\d+/\d+/ or /resize:fit:\d+/
+	pathname = pathname.replace(/\/(?:max\/\d+|fit\/c\/\d+\/\d+|resize:[^/]+)\//g, "/");
+	// Strip WordPress/CMS dimension suffixes (-1200x630.jpg or _800x600.webp) and -scaled
+	pathname = pathname.replace(/(?:[-_]\d{2,4}x\d{2,4}|-scaled)(\.[a-z0-9]{2,5})$/i, "$1");
+	// Normalize duplicate slashes
+	pathname = pathname.replace(/\/{2,}/g, "/");
+
+	const lastSeg = pathname.split("/").filter(Boolean).pop() || "";
+	const rawStem = lastSeg.replace(/\.[a-z0-9]{2,5}$/i, "");
+	const stem =
+		rawStem.length >= 6 && !GENERIC_IMAGE_STEMS.has(rawStem) && !/^\d+$/.test(rawStem) ? rawStem : null;
+
+	return {
+		hostPath: `${host}${pathname}`,
+		normPath: pathname,
+		stem,
+	};
+}
+
+function extractImageUrlsFromHtmlForDedup(html: string): string[] {
+	const urls: string[] = [];
+	const tagRe = /<(?:img|source)\b[^>]*>/gi;
+	for (const match of html.matchAll(tagRe)) {
+		const tag = match[0];
+		for (const attrRe of [
+			/\b(?:src|data-src|data-original|data-lazy-src|data-original-src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+		]) {
+			for (const attrMatch of tag.matchAll(attrRe)) {
+				const val = (attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? "").trim();
+				if (val) urls.push(val);
+			}
+		}
+		const srcsetMatch = /\b(?:srcset|data-srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+		const srcsetVal = srcsetMatch?.[1] ?? srcsetMatch?.[2] ?? "";
+		if (srcsetVal) {
+			for (const urlMatch of srcsetVal.matchAll(/https?:\/\/[^\s"']+|\/\/[^\s"']+/gi)) {
+				urls.push(urlMatch[0].replace(/,+$/, ""));
+			}
+		}
+	}
+	return urls;
+}
+
+export function contentContainsImageUrl(contentHtml: string, imageUrl: string): boolean {
+	if (!contentHtml || !imageUrl) return false;
 	if (contentHtml.includes(imageUrl)) return true;
 	const escaped = escapeHtmlText(imageUrl);
 	if (contentHtml.includes(escaped)) return true;
 	// Also compare protocol-agnostic form (http:// vs https://)
 	const noProto = imageUrl.replace(/^https?:\/\//i, "//");
 	if (contentHtml.includes(noProto) || contentHtml.includes(escapeHtmlText(noProto))) return true;
+
+	// Normalized pathname / filename-stem comparison (ignores resize query params, WP -WxH, Ghost/Medium/Substack/36Kr CDN variants)
+	const targetKey = extractImageDedupKey(imageUrl);
+	if (!targetKey) return false;
+
+	const bodyUrls = extractImageUrlsFromHtmlForDedup(contentHtml);
+	for (const candidate of bodyUrls) {
+		const candKey = extractImageDedupKey(candidate);
+		if (!candKey) continue;
+		if (candKey.hostPath === targetKey.hostPath) return true;
+		if (targetKey.normPath.length > 8 && candKey.normPath === targetKey.normPath) return true;
+		if (
+			targetKey.normPath.length >= 12 &&
+			candKey.normPath.length >= 12 &&
+			(candKey.normPath.endsWith(targetKey.normPath) || targetKey.normPath.endsWith(candKey.normPath))
+		) {
+			return true;
+		}
+		if (targetKey.stem && candKey.stem && targetKey.stem === candKey.stem) return true;
+	}
+
 	return false;
 }
 
@@ -211,6 +624,159 @@ function prependLeadImageIfMissing(contentHtml: string, imageUrls: string[], tit
 	}
 	const figure = `<figure><img src="${escapeHtmlText(leadUrl)}" alt="${escapeHtmlText(title)}" /></figure>`;
 	return contentHtml ? `${figure}\n${contentHtml}` : figure;
+}
+
+export interface ArticleDisplayMetadata {
+	wordCount: number;
+	readingTimeMin: number | null;
+	coverImageUrl: string | null;
+}
+
+function extractCoverImageFromSanitizedHtml(html: string, baseUrl?: string | null): string | null {
+	if (!html) return null;
+	const imgRe = /<img\b[^>]*>/gi;
+	for (const match of html.matchAll(imgRe)) {
+		const tag = match[0];
+		if (/\bdata-inline\s*=\s*(?:"true"|'true'|true)/i.test(tag)) continue;
+
+		const widthMatch = /\bwidth\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i.exec(tag);
+		const heightMatch = /\bheight\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i.exec(tag);
+		const w = widthMatch ? Number(widthMatch[1] ?? widthMatch[2] ?? widthMatch[3]) : null;
+		const h = heightMatch ? Number(heightMatch[1] ?? heightMatch[2] ?? heightMatch[3]) : null;
+		if ((w !== null && w <= 48) || (h !== null && h <= 48)) continue;
+
+		const origMatch = /\bdata-original-src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+		const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+		let raw = (origMatch?.[1] ?? origMatch?.[2] ?? origMatch?.[3] ?? srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? "").trim();
+		if (!raw) continue;
+		raw = decodeHtmlEntities(raw).trim();
+		if (raw.startsWith("/api/image-proxy?")) {
+			try {
+				const parsed = new URL(raw, "https://proxy.local");
+				raw = parsed.searchParams.get("url")?.trim() || "";
+			} catch {
+				raw = "";
+			}
+		}
+		if (!raw || /^data:/i.test(raw) || raw.startsWith("/api/cid-image")) continue;
+		if (isPlaceholderImageSrc(raw) || TRACKER_COVER_RE.test(raw)) continue;
+
+		const resolved = baseUrl ? resolveFeedUrl(raw, baseUrl) : isSafeHttpUrl(raw) ? raw : null;
+		if (resolved && !TRACKER_COVER_RE.test(resolved)) {
+			return resolved;
+		}
+	}
+	return null;
+}
+
+/**
+ * Computes reader display metadata (`wordCount`, `readingTimeMin`, `coverImageUrl`)
+ * from sanitized article HTML. Strips `<pre>` code blocks before counting reading words.
+ */
+export function computeArticleDisplayMetadata(
+	sanitizedHtml: string,
+	options?: { leadImageUrl?: string | null; baseUrl?: string | null },
+): ArticleDisplayMetadata {
+	const htmlWithoutCode = sanitizedHtml.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, " ");
+	const wordCount = countEffectiveWords(htmlWithoutCode);
+	const readingTimeMin = wordCount > 0 ? Math.max(1, Math.ceil(wordCount / 260)) : null;
+
+	let coverImageUrl: string | null = null;
+	if (options?.leadImageUrl) {
+		const trimmed = decodeHtmlEntities(options.leadImageUrl).trim();
+		if (trimmed && !isPlaceholderImageSrc(trimmed) && !TRACKER_COVER_RE.test(trimmed)) {
+			coverImageUrl = options.baseUrl
+				? resolveFeedUrl(trimmed, options.baseUrl)
+				: isSafeHttpUrl(trimmed)
+					? trimmed
+					: null;
+		}
+	}
+	if (!coverImageUrl) {
+		coverImageUrl = extractCoverImageFromSanitizedHtml(sanitizedHtml, options?.baseUrl);
+	}
+
+	return {
+		wordCount,
+		readingTimeMin,
+		coverImageUrl,
+	};
+}
+
+const displayMetadataColumnCache = new WeakMap<D1Database, boolean>();
+
+async function hasDisplayMetadataColumns(db: D1Database): Promise<boolean> {
+	if (displayMetadataColumnCache.get(db) === true) return true;
+	try {
+		const { results } = await db.prepare("PRAGMA table_info(articles)").all<{ name: string }>();
+		const cols = new Set(results.map((r) => r.name));
+		const hasAll =
+			cols.has("word_count") &&
+			cols.has("reading_time_min") &&
+			cols.has("cover_image_url") &&
+			cols.has("enclosure_url") &&
+			cols.has("enclosure_type") &&
+			cols.has("enclosure_duration");
+		if (hasAll) {
+			displayMetadataColumnCache.set(db, true);
+		}
+		return hasAll;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Updates `word_count`, `reading_time_min`, `cover_image_url` (when missing), and
+ * backfills `author` from Readability `byline` (when missing) after fulltext extraction.
+ */
+export async function syncArticleMetadataAfterFulltext(
+	env: Env,
+	articleId: string,
+	options?: { byline?: string | null },
+): Promise<void> {
+	const hasMetaCols = await hasDisplayMetadataColumns(env.DB);
+	const cleanByline = options?.byline ? decodeFeedFieldText(options.byline) : null;
+	if (!hasMetaCols) {
+		if (cleanByline) {
+			await env.DB.prepare(
+				`UPDATE articles SET
+					author = CASE WHEN author IS NULL OR TRIM(author) = '' THEN ? ELSE author END
+				 WHERE id = ?`,
+			)
+				.bind(cleanByline, articleId)
+				.run();
+		}
+		return;
+	}
+
+	const row = await env.DB.prepare(
+		"SELECT content_r2_key, url, author, cover_image_url FROM articles WHERE id = ?",
+	)
+		.bind(articleId)
+		.first<{
+			content_r2_key: string | null;
+			url: string | null;
+			author: string | null;
+			cover_image_url: string | null;
+		}>();
+	if (!row?.content_r2_key) return;
+
+	const obj = await env.BUCKET.get(row.content_r2_key);
+	if (!obj) return;
+	const html = await obj.text();
+	const meta = computeArticleDisplayMetadata(html, { baseUrl: row.url });
+
+	await env.DB.prepare(
+		`UPDATE articles SET
+			word_count = ?,
+			reading_time_min = ?,
+			cover_image_url = COALESCE(cover_image_url, ?),
+			author = CASE WHEN author IS NULL OR TRIM(author) = '' THEN COALESCE(?, author) ELSE author END
+		 WHERE id = ?`,
+	)
+		.bind(meta.wordCount, meta.readingTimeMin, meta.coverImageUrl, cleanByline || null, articleId)
+		.run();
 }
 
 function extractText(val: unknown): string {
@@ -306,7 +872,7 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 				summary?: string;
 				image?: string;
 				banner_image?: string;
-				attachments?: Array<{ url?: string; mime_type?: string; title?: string }>;
+				attachments?: Array<{ url?: string; mime_type?: string; title?: string; duration_in_seconds?: number }>;
 				date_published?: string;
 				date_modified?: string;
 				author?: { name?: string };
@@ -322,13 +888,11 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			const title = (item.title || "Untitled").trim();
 			const rawContentHtml =
 				item.content_html ||
-				item.summary ||
 				(item.content_text
-					? item.content_text
-							.split(/\n{2,}/)
-							.map((para) => `<p>${escapeHtmlText(para).replace(/\n/g, "<br/>")}</p>`)
-							.join("\n")
-					: "");
+					? plainTextToHtmlParagraphs(item.content_text)
+					: item.summary
+						? plainTextToHtmlParagraphs(item.summary)
+						: "");
 			const itemBase = url || docBase;
 			const mediaUrls: string[] = [];
 			for (const candidate of [
@@ -341,8 +905,21 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 				const resolved = resolveFeedUrl(candidate, itemBase);
 				if (resolved && !mediaUrls.includes(resolved)) mediaUrls.push(resolved);
 			}
+			let audioEnclosure: ExtractedAudioEnclosure | null = null;
+			for (const att of item.attachments || []) {
+				if (!att.url || !isAudioMediaDescriptor(att.mime_type, undefined, att.url)) continue;
+				const resolved = resolveFeedUrl(att.url, itemBase);
+				if (resolved) {
+					audioEnclosure = {
+						url: resolved,
+						type: inferAudioMimeType(att.mime_type, resolved),
+						duration: parseItunesDuration(att.duration_in_seconds),
+					};
+					break;
+				}
+			}
 			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
-			const author = item.authors?.[0]?.name || item.author?.name || null;
+			const author = item.authors?.[0]?.name?.trim() || item.author?.name?.trim() || null;
 			const commentsUrl = extractCommentsUrl({ url, contentHtml });
 			return {
 				guid,
@@ -352,6 +929,10 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 				author,
 				publishedAt: parseDateToUnix(item.date_published || item.date_modified),
 				contentHtml,
+				leadImageUrl: mediaUrls[0] ?? null,
+				enclosureUrl: audioEnclosure?.url ?? null,
+				enclosureType: audioEnclosure?.type ?? null,
+				enclosureDuration: audioEnclosure?.duration ?? null,
 			};
 		});
 
@@ -382,11 +963,14 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			const e = entry as Record<string, unknown>;
 			const url = resolveFeedUrl(extractAtomLink(e.link), docBase);
 			const guid = extractText(e.id) || url || `${feedUrl}#${index}`;
-			const title = extractText(e.title) || "Untitled";
+			const title = decodeFeedFieldText(extractText(e.title)) || "Untitled";
 			const authorObj = e.author as Record<string, unknown> | undefined;
-			const author = authorObj ? extractText(authorObj.name) || extractText(authorObj) : null;
+			const rawAuthor = authorObj ? extractText(authorObj.name) || extractText(authorObj) : "";
+			const author = rawAuthor ? decodeFeedFieldText(rawAuthor) : null;
 			const rawContentHtml = extractAtomBody(e.content) || extractAtomBody(e.summary) || "";
-			const mediaUrls = extractMediaImagesFromNode(e, url || docBase);
+			const itemBase = url || docBase;
+			const mediaUrls = extractMediaImagesFromNode(e, itemBase);
+			const audioEnclosure = extractAudioEnclosureFromNode(e, itemBase);
 			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
 			const rawCommentsUrl = extractAtomCommentsLink(e.link, docBase);
 			const commentsUrl = extractCommentsUrl({ url, commentsUrl: rawCommentsUrl, contentHtml });
@@ -398,6 +982,10 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 				author: author || null,
 				publishedAt: parseDateToUnix(e.published || e.updated),
 				contentHtml,
+				leadImageUrl: mediaUrls[0] ?? null,
+				enclosureUrl: audioEnclosure?.url ?? null,
+				enclosureType: audioEnclosure?.type ?? null,
+				enclosureDuration: audioEnclosure?.duration ?? null,
 			};
 		});
 
@@ -407,9 +995,9 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			buildFaviconUrl(siteUrl, feedUrl);
 
 		return {
-			title: extractText(feed.title) || feedUrl,
+			title: decodeFeedFieldText(extractText(feed.title)) || feedUrl,
 			siteUrl,
-			description: extractText(feed.subtitle) || null,
+			description: decodeFeedFieldText(extractText(feed.subtitle)) || null,
 			iconUrl,
 			items,
 		};
@@ -428,17 +1016,20 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			const item = entry as Record<string, unknown>;
 			const url = resolveFeedUrl(extractText(item.link), docBase);
 			const guid = extractText(item.guid) || url || `${feedUrl}#${index}`;
-			const title = extractText(item.title) || "Untitled";
+			const title = decodeFeedFieldText(extractText(item.title)) || "Untitled";
 			const rawContentHtml =
 				extractText(item["content:encoded"]) ||
 				extractText(item.content) ||
 				extractText(item.description) ||
 				extractText(item.summary) ||
 				"";
-			const mediaUrls = extractMediaImagesFromNode(item, url || docBase);
+			const itemBase = url || docBase;
+			const mediaUrls = extractMediaImagesFromNode(item, itemBase);
+			const audioEnclosure = extractAudioEnclosureFromNode(item, itemBase);
 			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
-			const author =
-				extractText(item["dc:creator"]) || extractText(item.author) || extractText(item.creator) || null;
+			const rawAuthor =
+				extractText(item["dc:creator"]) || extractText(item.author) || extractText(item.creator) || "";
+			const author = rawAuthor ? decodeFeedFieldText(rawAuthor) : null;
 			const rawCommentsUrl = resolveFeedUrl(extractText(item.comments), docBase);
 			const commentsUrl = extractCommentsUrl({ url, commentsUrl: rawCommentsUrl, contentHtml });
 			return {
@@ -449,6 +1040,10 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 				author,
 				publishedAt: parseDateToUnix(item.pubDate || item["dc:date"] || item.updated),
 				contentHtml,
+				leadImageUrl: mediaUrls[0] ?? null,
+				enclosureUrl: audioEnclosure?.url ?? null,
+				enclosureType: audioEnclosure?.type ?? null,
+				enclosureDuration: audioEnclosure?.duration ?? null,
 			};
 		});
 
@@ -458,9 +1053,9 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			buildFaviconUrl(siteUrl, feedUrl);
 
 		return {
-			title: extractText(channel.title) || feedUrl,
+			title: decodeFeedFieldText(extractText(channel.title)) || feedUrl,
 			siteUrl,
-			description: extractText(channel.description) || null,
+			description: decodeFeedFieldText(extractText(channel.description)) || null,
 			iconUrl,
 			items,
 		};
@@ -670,7 +1265,7 @@ async function fetchAndParseFeed(
 			throw new Error(`HTTP ${res.status} ${res.statusText}`);
 		}
 
-		const bodyText = await res.text();
+		const bodyText = decodeFeedResponse(await res.arrayBuffer(), res.headers.get("content-type"));
 		const parsed = parseFeedText(bodyText, feed.feed_url);
 		const etag = res.headers.get("etag") || (force ? null : feed.etag);
 		const lastModified = res.headers.get("last-modified") || (force ? null : feed.last_modified);
@@ -811,8 +1406,13 @@ async function processFetchedFeedsBatch(
 	const hasAnyItems = parsedOutcomes.some((o) => o.parsed.items.length > 0);
 	let settings: AppSettings | null = null;
 	let activeRules: FilterRule[] = [];
+	let hasMetaCols = false;
 	if (hasAnyItems) {
-		[settings, activeRules] = await Promise.all([getAppSettings(env), loadActiveFilterRules(env)]);
+		[settings, activeRules, hasMetaCols] = await Promise.all([
+			getAppSettings(env),
+			loadActiveFilterRules(env),
+			hasDisplayMetadataColumns(env.DB),
+		]);
 	}
 
 	const ruleHitCounts = new Map<string, number>();
@@ -890,8 +1490,9 @@ async function processFetchedFeedsBatch(
 			if (existing) {
 				if (!overwriteExisting) continue;
 
+				const itemBaseUrl = item.url || parsed.siteUrl || feed.site_url || feed.feed_url;
 				const sanitized = await sanitizeHtml(item.contentHtml, {
-					baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
+					baseUrl: itemBaseUrl,
 					articleTitle: item.title,
 				});
 				const contentKey = existing.content_r2_key || `articles/${feed.id}/${existing.id}/content.html`;
@@ -903,35 +1504,89 @@ async function processFetchedFeedsBatch(
 				}
 
 				const excerpt = createExcerpt(sanitized);
-				overwriteStatements.push(
-					env.DB.prepare(
-						`UPDATE articles SET
-							title = ?,
-							url = COALESCE(?, url),
-							comments_url = COALESCE(?, comments_url),
-							author = COALESCE(?, author),
-							excerpt = ?,
-							content_r2_key = ?,
-							fulltext_status = 'rss',
-							translation_r2_key = NULL,
-							ai_tldr = NULL,
-							ai_points_json = NULL,
-							ai_tags_json = NULL,
-							ai_score = NULL,
-							ai_error = NULL,
-							ai_status = ?
-						 WHERE id = ?`,
-					).bind(
-						item.title,
-						item.url,
-						item.commentsUrl ?? null,
-						item.author,
-						excerpt,
-						contentKey,
-						willAutoSummarize ? "pending" : "skipped",
-						existing.id,
-					),
-				);
+				const displayMeta = computeArticleDisplayMetadata(sanitized, {
+					leadImageUrl: item.leadImageUrl,
+					baseUrl: itemBaseUrl,
+				});
+				if (hasMetaCols) {
+					overwriteStatements.push(
+						env.DB.prepare(
+							`UPDATE articles SET
+								title = ?,
+								url = COALESCE(?, url),
+								comments_url = COALESCE(?, comments_url),
+								author = COALESCE(?, author),
+								excerpt = ?,
+								content_r2_key = ?,
+								fulltext_status = 'rss',
+								translation_r2_key = NULL,
+								ai_tldr = NULL,
+								ai_points_json = NULL,
+								ai_tags_json = NULL,
+								ai_meta_json = NULL,
+								ai_score = NULL,
+								ai_score_100 = NULL,
+								ai_content_type = NULL,
+								ai_error = NULL,
+								ai_status = ?,
+								word_count = ?,
+								reading_time_min = ?,
+								cover_image_url = ?,
+								enclosure_url = COALESCE(?, enclosure_url),
+								enclosure_type = COALESCE(?, enclosure_type),
+								enclosure_duration = COALESCE(?, enclosure_duration)
+							 WHERE id = ?`,
+						).bind(
+							item.title,
+							item.url,
+							item.commentsUrl ?? null,
+							item.author,
+							excerpt,
+							contentKey,
+							willAutoSummarize ? "pending" : "skipped",
+							displayMeta.wordCount,
+							displayMeta.readingTimeMin,
+							displayMeta.coverImageUrl,
+							item.enclosureUrl ?? null,
+							item.enclosureType ?? null,
+							item.enclosureDuration ?? null,
+							existing.id,
+						),
+					);
+				} else {
+					overwriteStatements.push(
+						env.DB.prepare(
+							`UPDATE articles SET
+								title = ?,
+								url = COALESCE(?, url),
+								comments_url = COALESCE(?, comments_url),
+								author = COALESCE(?, author),
+								excerpt = ?,
+								content_r2_key = ?,
+								fulltext_status = 'rss',
+								translation_r2_key = NULL,
+								ai_tldr = NULL,
+								ai_points_json = NULL,
+								ai_tags_json = NULL,
+								ai_meta_json = NULL,
+								ai_score = NULL,
+								ai_score_100 = NULL,
+								ai_content_type = NULL,
+								ai_error = NULL,
+								ai_status = ?
+							 WHERE id = ?`,
+						).bind(
+							item.title,
+							item.url,
+							item.commentsUrl ?? null,
+							item.author,
+							excerpt,
+							contentKey,
+							willAutoSummarize ? "pending" : "skipped",
+							existing.id,
+						),
+					);
+				}
 
 				state.updatedCount++;
 				state.workflowArticles.push({ id: existing.id, isResync: true });
@@ -959,27 +1614,56 @@ async function processFetchedFeedsBatch(
 
 			if (ruleEval.action === "mute") {
 				const mutedExcerpt = htmlToPlainText(item.contentHtml).slice(0, 220);
-				mutedStatements.push(
-					env.DB.prepare(
-						`INSERT OR IGNORE INTO articles (
-							id, feed_id, guid, url, comments_url, title, author, published_at, fetched_at,
-							excerpt, content_r2_key, fulltext_status, ai_status,
-							is_read, is_muted, is_boosted, matched_rule_id, semantic_state
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'rss', 'skipped', 1, 1, 0, ?, 2)`,
-					).bind(
-						articleId,
-						feed.id,
-						item.guid,
-						item.url,
-						item.commentsUrl ?? null,
-						item.title,
-						item.author,
-						item.publishedAt,
-						now,
-						mutedExcerpt,
-						ruleEval.rule?.id ?? null,
-					),
-				);
+				if (hasMetaCols) {
+					mutedStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, comments_url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_read, is_muted, is_boosted, matched_rule_id, semantic_state,
+								cover_image_url, enclosure_url, enclosure_type, enclosure_duration
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'rss', 'skipped', 1, 1, 0, ?, 2, ?, ?, ?, ?)`,
+						).bind(
+							articleId,
+							feed.id,
+							item.guid,
+							item.url,
+							item.commentsUrl ?? null,
+							item.title,
+							item.author,
+							item.publishedAt,
+							now,
+							mutedExcerpt,
+							ruleEval.rule?.id ?? null,
+							item.leadImageUrl ?? null,
+							item.enclosureUrl ?? null,
+							item.enclosureType ?? null,
+							item.enclosureDuration ?? null,
+						),
+					);
+				} else {
+					mutedStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, comments_url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_read, is_muted, is_boosted, matched_rule_id, semantic_state
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'rss', 'skipped', 1, 1, 0, ?, 2)`,
+						).bind(
+							articleId,
+							feed.id,
+							item.guid,
+							item.url,
+							item.commentsUrl ?? null,
+							item.title,
+							item.author,
+							item.publishedAt,
+							now,
+							mutedExcerpt,
+							ruleEval.rule?.id ?? null,
+						),
+					);
+				}
 				continue;
 			}
 
@@ -1070,13 +1754,19 @@ async function processFetchedFeedsBatch(
 			const state = feedStates.get(s.feed.id)!;
 
 			// Skip R2 write & linkedom sanitization when exact duplicate lacks meaningfully richer content
+			const itemBaseUrl = s.item.url || s.parsed.siteUrl || s.feed.site_url || s.feed.feed_url;
 			let contentKey: string | null = null;
 			let excerpt: string;
+			let displayMeta: ArticleDisplayMetadata;
 			if (isFoldedDuplicate && dec!.skipR2Put) {
 				excerpt = createExcerpt(s.item.contentHtml);
+				displayMeta = computeArticleDisplayMetadata(s.item.contentHtml, {
+					leadImageUrl: s.item.leadImageUrl,
+					baseUrl: itemBaseUrl,
+				});
 			} else {
 				const sanitized = await sanitizeHtml(s.item.contentHtml, {
-					baseUrl: s.item.url || s.parsed.siteUrl || s.feed.site_url || s.feed.feed_url,
+					baseUrl: itemBaseUrl,
 					articleTitle: s.item.title,
 				});
 				contentKey = `articles/${s.feed.id}/${s.articleId}/content.html`;
@@ -1084,111 +1774,236 @@ async function processFetchedFeedsBatch(
 					httpMetadata: { contentType: "text/html; charset=utf-8" },
 				});
 				excerpt = createExcerpt(sanitized);
+				displayMeta = computeArticleDisplayMetadata(sanitized, {
+					leadImageUrl: s.item.leadImageUrl,
+					baseUrl: itemBaseUrl,
+				});
 			}
 
 			const effectiveCommentsUrl = fp.commentsUrl || s.item.commentsUrl || null;
 
 			if (isFoldedDuplicate && dec) {
 				// Folded duplicate: ai_status='skipped', semantic_state=2, inherit read state if DB canonical was read
-				duplicateInsertStatements.push(
-					env.DB.prepare(
-						`INSERT OR IGNORE INTO articles (
-							id, feed_id, guid, url, title, author, published_at, fetched_at,
-							excerpt, content_r2_key, fulltext_status, ai_status,
-							is_read, read_at, is_muted, is_boosted, matched_rule_id,
-							canonical_url, canonical_url_hash, norm_title_hash, content_hash,
-							simhash_hi, simhash_lo, comments_url,
-							dedup_cluster_id, canonical_article_id, dedup_state,
-							dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
-						) VALUES (
-							?, ?, ?, ?, ?, ?, ?, ?,
-							?, ?, 'rss', 'skipped',
-							COALESCE((SELECT is_read FROM articles WHERE id = ?), 0),
-							(SELECT read_at FROM articles WHERE id = ?),
-							0, ?, ?,
-							?, ?, ?, ?,
-							?, ?, ?,
-							?, ?, 'duplicate',
-							0, ?, ?, 2
-						)`,
-					).bind(
-						s.articleId,
-						s.feed.id,
-						s.item.guid,
-						s.item.url,
-						s.item.title,
-						s.item.author,
-						s.item.publishedAt,
-						now,
-						excerpt,
-						contentKey,
-						dec.matchedArticleId,
-						dec.matchedArticleId,
-						s.isBoosted,
-						s.matchedRuleId,
-						fp.canonicalUrl,
-						fp.canonicalUrlHash,
-						fp.normTitleHash,
-						fp.contentHash,
-						fp.simhashHi,
-						fp.simhashLo,
-						effectiveCommentsUrl,
-						dec.clusterId,
-						dec.matchedArticleId,
-						dec.reason,
-						dec.score,
-					),
-				);
+				if (hasMetaCols) {
+					duplicateInsertStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_read, read_at, is_muted, is_boosted, matched_rule_id,
+								canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+								simhash_hi, simhash_lo, comments_url,
+								dedup_cluster_id, canonical_article_id, dedup_state,
+								dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state,
+								word_count, reading_time_min, cover_image_url,
+								enclosure_url, enclosure_type, enclosure_duration
+							) VALUES (
+								?, ?, ?, ?, ?, ?, ?, ?,
+								?, ?, 'rss', 'skipped',
+								COALESCE((SELECT is_read FROM articles WHERE id = ?), 0),
+								(SELECT read_at FROM articles WHERE id = ?),
+								0, ?, ?,
+								?, ?, ?, ?,
+								?, ?, ?,
+								?, ?, 'duplicate',
+								0, ?, ?, 2,
+								?, ?, ?,
+								?, ?, ?
+							)`,
+						).bind(
+							s.articleId,
+							s.feed.id,
+							s.item.guid,
+							s.item.url,
+							s.item.title,
+							s.item.author,
+							s.item.publishedAt,
+							now,
+							excerpt,
+							contentKey,
+							dec.matchedArticleId,
+							dec.matchedArticleId,
+							s.isBoosted,
+							s.matchedRuleId,
+							fp.canonicalUrl,
+							fp.canonicalUrlHash,
+							fp.normTitleHash,
+							fp.contentHash,
+							fp.simhashHi,
+							fp.simhashLo,
+							effectiveCommentsUrl,
+							dec.clusterId,
+							dec.matchedArticleId,
+							dec.reason,
+							dec.score,
+							displayMeta.wordCount,
+							displayMeta.readingTimeMin,
+							displayMeta.coverImageUrl,
+							s.item.enclosureUrl ?? null,
+							s.item.enclosureType ?? null,
+							s.item.enclosureDuration ?? null,
+						),
+					);
+				} else {
+					duplicateInsertStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_read, read_at, is_muted, is_boosted, matched_rule_id,
+								canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+								simhash_hi, simhash_lo, comments_url,
+								dedup_cluster_id, canonical_article_id, dedup_state,
+								dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
+							) VALUES (
+								?, ?, ?, ?, ?, ?, ?, ?,
+								?, ?, 'rss', 'skipped',
+								COALESCE((SELECT is_read FROM articles WHERE id = ?), 0),
+								(SELECT read_at FROM articles WHERE id = ?),
+								0, ?, ?,
+								?, ?, ?, ?,
+								?, ?, ?,
+								?, ?, 'duplicate',
+								0, ?, ?, 2
+							)`,
+						).bind(
+							s.articleId,
+							s.feed.id,
+							s.item.guid,
+							s.item.url,
+							s.item.title,
+							s.item.author,
+							s.item.publishedAt,
+							now,
+							excerpt,
+							contentKey,
+							dec.matchedArticleId,
+							dec.matchedArticleId,
+							s.isBoosted,
+							s.matchedRuleId,
+							fp.canonicalUrl,
+							fp.canonicalUrlHash,
+							fp.normTitleHash,
+							fp.contentHash,
+							fp.simhashHi,
+							fp.simhashLo,
+							effectiveCommentsUrl,
+							dec.clusterId,
+							dec.matchedArticleId,
+							dec.reason,
+							dec.score,
+						),
+					);
+				}
 				state.insertedCount++;
 				state.dedupedCount++;
 			} else if (isPromotingWinner && dec) {
 				// Insert temporarily attached to oldCanonicalId so promoteClusterCanonical atomically swaps & carries state/AI
-				canonicalInsertStatements.push(
-					env.DB.prepare(
-						`INSERT OR IGNORE INTO articles (
-							id, feed_id, guid, url, title, author, published_at, fetched_at,
-							excerpt, content_r2_key, fulltext_status, ai_status,
-							is_muted, is_boosted, matched_rule_id,
-							canonical_url, canonical_url_hash, norm_title_hash, content_hash,
-							simhash_hi, simhash_lo, comments_url,
-							dedup_cluster_id, canonical_article_id, dedup_state,
-							dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
-						) VALUES (
-							?, ?, ?, ?, ?, ?, ?, ?,
-							?, ?, 'rss', ?,
-							0, ?, ?,
-							?, ?, ?, ?,
-							?, ?, ?,
-							?, ?, 'duplicate',
-							0, ?, ?, 0
-						)`,
-					).bind(
-						s.articleId,
-						s.feed.id,
-						s.item.guid,
-						s.item.url,
-						s.item.title,
-						s.item.author,
-						s.item.publishedAt,
-						now,
-						excerpt,
-						contentKey,
-						s.willAutoSummarize ? "pending" : "skipped",
-						s.isBoosted,
-						s.matchedRuleId,
-						fp.canonicalUrl,
-						fp.canonicalUrlHash,
-						fp.normTitleHash,
-						fp.contentHash,
-						fp.simhashHi,
-						fp.simhashLo,
-						effectiveCommentsUrl,
-						dec.clusterId,
-						dec.matchedArticleId,
-						dec.reason,
-						dec.score,
-					),
-				);
+				if (hasMetaCols) {
+					canonicalInsertStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_muted, is_boosted, matched_rule_id,
+								canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+								simhash_hi, simhash_lo, comments_url,
+								dedup_cluster_id, canonical_article_id, dedup_state,
+								dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state,
+								word_count, reading_time_min, cover_image_url,
+								enclosure_url, enclosure_type, enclosure_duration
+							) VALUES (
+								?, ?, ?, ?, ?, ?, ?, ?,
+								?, ?, 'rss', ?,
+								0, ?, ?,
+								?, ?, ?, ?,
+								?, ?, ?,
+								?, ?, 'duplicate',
+								0, ?, ?, 0,
+								?, ?, ?,
+								?, ?, ?
+							)`,
+						).bind(
+							s.articleId,
+							s.feed.id,
+							s.item.guid,
+							s.item.url,
+							s.item.title,
+							s.item.author,
+							s.item.publishedAt,
+							now,
+							excerpt,
+							contentKey,
+							s.willAutoSummarize ? "pending" : "skipped",
+							s.isBoosted,
+							s.matchedRuleId,
+							fp.canonicalUrl,
+							fp.canonicalUrlHash,
+							fp.normTitleHash,
+							fp.contentHash,
+							fp.simhashHi,
+							fp.simhashLo,
+							effectiveCommentsUrl,
+							dec.clusterId,
+							dec.matchedArticleId,
+							dec.reason,
+							dec.score,
+							displayMeta.wordCount,
+							displayMeta.readingTimeMin,
+							displayMeta.coverImageUrl,
+							s.item.enclosureUrl ?? null,
+							s.item.enclosureType ?? null,
+							s.item.enclosureDuration ?? null,
+						),
+					);
+				} else {
+					canonicalInsertStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_muted, is_boosted, matched_rule_id,
+								canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+								simhash_hi, simhash_lo, comments_url,
+								dedup_cluster_id, canonical_article_id, dedup_state,
+								dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
+							) VALUES (
+								?, ?, ?, ?, ?, ?, ?, ?,
+								?, ?, 'rss', ?,
+								0, ?, ?,
+								?, ?, ?, ?,
+								?, ?, ?,
+								?, ?, 'duplicate',
+								0, ?, ?, 0
+							)`,
+						).bind(
+							s.articleId,
+							s.feed.id,
+							s.item.guid,
+							s.item.url,
+							s.item.title,
+							s.item.author,
+							s.item.publishedAt,
+							now,
+							excerpt,
+							contentKey,
+							s.willAutoSummarize ? "pending" : "skipped",
+							s.isBoosted,
+							s.matchedRuleId,
+							fp.canonicalUrl,
+							fp.canonicalUrlHash,
+							fp.normTitleHash,
+							fp.contentHash,
+							fp.simhashHi,
+							fp.simhashLo,
+							effectiveCommentsUrl,
+							dec.clusterId,
+							dec.matchedArticleId,
+							dec.reason,
+							dec.score,
+						),
+					);
+				}
 				state.insertedCount++;
 				survivingNewIds.push(s.articleId);
 				state.newArticles.push({ id: s.articleId, title: s.item.title });
@@ -1196,50 +2011,107 @@ async function processFetchedFeedsBatch(
 			} else {
 				// Standalone or intra-batch canonical winner
 				const clusterMeta = batchCanonicalCluster.get(s.articleId);
-				canonicalInsertStatements.push(
-					env.DB.prepare(
-						`INSERT OR IGNORE INTO articles (
-							id, feed_id, guid, url, title, author, published_at, fetched_at,
-							excerpt, content_r2_key, fulltext_status, ai_status,
-							is_muted, is_boosted, matched_rule_id,
-							canonical_url, canonical_url_hash, norm_title_hash, content_hash,
-							simhash_hi, simhash_lo, comments_url,
-							dedup_cluster_id, canonical_article_id, dedup_state,
-							dedup_sibling_count, semantic_state
-						) VALUES (
-							?, ?, ?, ?, ?, ?, ?, ?,
-							?, ?, 'rss', ?,
-							0, ?, ?,
-							?, ?, ?, ?,
-							?, ?, ?,
-							?, NULL, ?,
-							0, 0
-						)`,
-					).bind(
-						s.articleId,
-						s.feed.id,
-						s.item.guid,
-						s.item.url,
-						s.item.title,
-						s.item.author,
-						s.item.publishedAt,
-						now,
-						excerpt,
-						contentKey,
-						s.willAutoSummarize ? "pending" : "skipped",
-						Math.max(s.isBoosted, clusterMeta?.boosted ?? 0),
-						s.matchedRuleId,
-						fp.canonicalUrl,
-						fp.canonicalUrlHash,
-						fp.normTitleHash,
-						fp.contentHash,
-						fp.simhashHi,
-						fp.simhashLo,
-						effectiveCommentsUrl,
-						clusterMeta?.clusterId ?? null,
-						clusterMeta ? "canonical" : "none",
-					),
-				);
+				if (hasMetaCols) {
+					canonicalInsertStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_muted, is_boosted, matched_rule_id,
+								canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+								simhash_hi, simhash_lo, comments_url,
+								dedup_cluster_id, canonical_article_id, dedup_state,
+								dedup_sibling_count, semantic_state,
+								word_count, reading_time_min, cover_image_url,
+								enclosure_url, enclosure_type, enclosure_duration
+							) VALUES (
+								?, ?, ?, ?, ?, ?, ?, ?,
+								?, ?, 'rss', ?,
+								0, ?, ?,
+								?, ?, ?, ?,
+								?, ?, ?,
+								?, NULL, ?,
+								0, 0,
+								?, ?, ?,
+								?, ?, ?
+							)`,
+						).bind(
+							s.articleId,
+							s.feed.id,
+							s.item.guid,
+							s.item.url,
+							s.item.title,
+							s.item.author,
+							s.item.publishedAt,
+							now,
+							excerpt,
+							contentKey,
+							s.willAutoSummarize ? "pending" : "skipped",
+							Math.max(s.isBoosted, clusterMeta?.boosted ?? 0),
+							s.matchedRuleId,
+							fp.canonicalUrl,
+							fp.canonicalUrlHash,
+							fp.normTitleHash,
+							fp.contentHash,
+							fp.simhashHi,
+							fp.simhashLo,
+							effectiveCommentsUrl,
+							clusterMeta?.clusterId ?? null,
+							clusterMeta ? "canonical" : "none",
+							displayMeta.wordCount,
+							displayMeta.readingTimeMin,
+							displayMeta.coverImageUrl,
+							s.item.enclosureUrl ?? null,
+							s.item.enclosureType ?? null,
+							s.item.enclosureDuration ?? null,
+						),
+					);
+				} else {
+					canonicalInsertStatements.push(
+						env.DB.prepare(
+							`INSERT OR IGNORE INTO articles (
+								id, feed_id, guid, url, title, author, published_at, fetched_at,
+								excerpt, content_r2_key, fulltext_status, ai_status,
+								is_muted, is_boosted, matched_rule_id,
+								canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+								simhash_hi, simhash_lo, comments_url,
+								dedup_cluster_id, canonical_article_id, dedup_state,
+								dedup_sibling_count, semantic_state
+							) VALUES (
+								?, ?, ?, ?, ?, ?, ?, ?,
+								?, ?, 'rss', ?,
+								0, ?, ?,
+								?, ?, ?, ?,
+								?, ?, ?,
+								?, NULL, ?,
+								0, 0
+							)`,
+						).bind(
+							s.articleId,
+							s.feed.id,
+							s.item.guid,
+							s.item.url,
+							s.item.title,
+							s.item.author,
+							s.item.publishedAt,
+							now,
+							excerpt,
+							contentKey,
+							s.willAutoSummarize ? "pending" : "skipped",
+							Math.max(s.isBoosted, clusterMeta?.boosted ?? 0),
+							s.matchedRuleId,
+							fp.canonicalUrl,
+							fp.canonicalUrlHash,
+							fp.normTitleHash,
+							fp.contentHash,
+							fp.simhashHi,
+							fp.simhashLo,
+							effectiveCommentsUrl,
+							clusterMeta?.clusterId ?? null,
+							clusterMeta ? "canonical" : "none",
+						),
+					);
+				}
 				state.insertedCount++;
 				survivingNewIds.push(s.articleId);
 				state.newArticles.push({ id: s.articleId, title: s.item.title });
@@ -1598,6 +2470,7 @@ export async function refreshSingleArticle(env: Env, articleId: string): Promise
 		if (row.url) {
 			const ft = await extractFulltextForArticle(env, articleId, { force: true });
 			if (ft.updated) {
+				await syncArticleMetadataAfterFulltext(env, articleId, { byline: ft.byline }).catch(() => {});
 				return {
 					updated: true,
 					source: ft.status === "browser" ? "browser" : "fulltext",
@@ -1629,11 +2502,13 @@ export async function refreshSingleArticle(env: Env, articleId: string): Promise
 			if (!res.ok) {
 				rssError = `HTTP ${res.status} ${res.statusText}`;
 			} else {
-				const parsed = parseFeedText(await res.text(), row.feed_url);
+				const bodyText = decodeFeedResponse(await res.arrayBuffer(), res.headers.get("content-type"));
+				const parsed = parseFeedText(bodyText, row.feed_url);
 				const matched = findMatchingFeedItem(parsed.items, row.guid, row.url);
 				if (matched) {
+					const itemBaseUrl = matched.url || parsed.siteUrl || row.site_url || row.feed_url;
 					const sanitized = await sanitizeHtml(matched.contentHtml, {
-						baseUrl: matched.url || parsed.siteUrl || row.site_url || row.feed_url,
+						baseUrl: itemBaseUrl,
 						articleTitle: matched.title,
 					});
 					const contentKey = row.content_r2_key || `articles/${row.feed_id}/${row.id}/content.html`;
@@ -1644,20 +2519,77 @@ export async function refreshSingleArticle(env: Env, articleId: string): Promise
 						await env.BUCKET.delete(row.translation_r2_key).catch(() => {});
 					}
 					const excerpt = createExcerpt(sanitized);
-					await env.DB.prepare(
-						`UPDATE articles SET
-							title = ?,
-							url = COALESCE(?, url),
-							author = COALESCE(?, author),
-							excerpt = ?,
-							content_r2_key = ?,
-							fulltext_status = 'rss',
-							translation_r2_key = NULL,
-							ai_error = NULL
-						 WHERE id = ?`,
-					)
-						.bind(matched.title, matched.url, matched.author, excerpt, contentKey, row.id)
-						.run();
+					const displayMeta = computeArticleDisplayMetadata(sanitized, {
+						leadImageUrl: matched.leadImageUrl,
+						baseUrl: itemBaseUrl,
+					});
+					const hasMetaCols = await hasDisplayMetadataColumns(env.DB);
+					if (hasMetaCols) {
+						await env.DB.prepare(
+							`UPDATE articles SET
+								title = ?,
+								url = COALESCE(?, url),
+								author = COALESCE(?, author),
+								excerpt = ?,
+								content_r2_key = ?,
+								fulltext_status = 'rss',
+								translation_r2_key = NULL,
+								ai_tldr = NULL,
+								ai_points_json = '[]',
+								ai_tags_json = '[]',
+								ai_meta_json = NULL,
+								ai_score = NULL,
+								ai_score_100 = NULL,
+								ai_content_type = NULL,
+								ai_status = 'pending',
+								ai_error = NULL,
+								word_count = ?,
+								reading_time_min = ?,
+								cover_image_url = ?,
+								enclosure_url = COALESCE(?, enclosure_url),
+								enclosure_type = COALESCE(?, enclosure_type),
+								enclosure_duration = COALESCE(?, enclosure_duration)
+							 WHERE id = ?`,
+						)
+							.bind(
+								matched.title,
+								matched.url,
+								matched.author,
+								excerpt,
+								contentKey,
+								displayMeta.wordCount,
+								displayMeta.readingTimeMin,
+								displayMeta.coverImageUrl,
+								matched.enclosureUrl ?? null,
+								matched.enclosureType ?? null,
+								matched.enclosureDuration ?? null,
+								row.id,
+							)
+							.run();
+					} else {
+						await env.DB.prepare(
+							`UPDATE articles SET
+								title = ?,
+								url = COALESCE(?, url),
+								author = COALESCE(?, author),
+								excerpt = ?,
+								content_r2_key = ?,
+								fulltext_status = 'rss',
+								translation_r2_key = NULL,
+								ai_tldr = NULL,
+								ai_points_json = '[]',
+								ai_tags_json = '[]',
+								ai_meta_json = NULL,
+								ai_score = NULL,
+								ai_score_100 = NULL,
+								ai_content_type = NULL,
+								ai_status = 'pending',
+								ai_error = NULL
+							 WHERE id = ?`,
+						)
+							.bind(matched.title, matched.url, matched.author, excerpt, contentKey, row.id)
+							.run();
+					}
 					rssRestored = true;
 				}
 			}
@@ -1686,6 +2618,7 @@ export async function refreshSingleArticle(env: Env, articleId: string): Promise
 	});
 
 	if (ft.updated) {
+		await syncArticleMetadataAfterFulltext(env, articleId, { byline: ft.byline }).catch(() => {});
 		return {
 			updated: true,
 			source: ft.status === "browser" ? "browser" : "fulltext",
