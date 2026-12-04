@@ -21,6 +21,7 @@ import {
 	SlidersHorizontal,
 	Sparkles,
 	Star,
+	Type,
 	X,
 	Zap,
 } from "lucide-react";
@@ -28,16 +29,23 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
 	AiContentType,
+	DigestArticleContext,
 	DigestDetail,
 	DigestGenerateOptions,
 	DigestHydratedArticle,
 	DigestRecord,
 	DigestScope,
 	Folder,
+	ReaderFontFamily,
+	ReaderFontSize,
+	ReaderLineHeight,
+	ReaderPaperTheme,
+	ReaderPreferences,
+	ReaderWidth,
 } from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
 import { renderInline, renderMarkdownToHtml } from "../lib/markdown";
-import { loadReaderPreferences, type ReaderPreferences } from "../lib/reader-dom";
+import { loadReaderPreferences } from "../lib/reader-dom";
 import { SegmentedControl } from "./ui";
 
 export interface DigestViewProps {
@@ -57,6 +65,128 @@ export interface DigestViewProps {
 	onToggleArticleStar?: (article: DigestHydratedArticle) => void;
 	onOpenMobileMenu: () => void;
 	onOpenArticle?: (articleId: string, digestDate?: string) => void;
+	onSelectArticle?: (articleId: string) => void;
+	onOpenDigestArticle?: (articleId: string, context?: DigestArticleContext) => void;
+}
+
+const READER_PREFS_STORAGE_KEY = "cf-rss-reader-prefs";
+const READER_PREFS_EVENT = "cf-rss-reader-prefs-changed";
+
+const VALID_FONT_SIZES = new Set<ReaderFontSize>(["xs", "sm", "md", "lg", "xl"]);
+const VALID_WIDTHS = new Set<ReaderWidth>(["narrow", "normal", "wide"]);
+const VALID_PAPER_THEMES = new Set<ReaderPaperTheme>(["auto", "light", "sepia", "dark", "oled"]);
+const VALID_LINE_HEIGHTS = new Set<ReaderLineHeight>(["compact", "normal", "relaxed"]);
+
+const DIGEST_FONT_SIZE_MAP: Record<ReaderFontSize, string> = {
+	xs: "0.8125rem",
+	sm: "0.875rem",
+	md: "0.9375rem",
+	lg: "1.0625rem",
+	xl: "1.1875rem",
+};
+
+const DIGEST_LINE_HEIGHT_MAP: Record<ReaderLineHeight, string> = {
+	compact: "1.52",
+	normal: "1.7",
+	relaxed: "1.92",
+};
+
+const DIGEST_FONT_STACK: Record<ReaderFontFamily, string> = {
+	sans: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+	serif: 'Georgia, "Times New Roman", "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", serif',
+};
+
+const PAPER_THEME_OPTIONS: ReadonlyArray<{
+	value: ReaderPaperTheme;
+	label: string;
+	swatchClass: string;
+}> = [
+	{ value: "auto", label: "跟随", swatchClass: "bg-gradient-to-br from-white via-stone-100 to-stone-800" },
+	{ value: "light", label: "纯白", swatchClass: "bg-white" },
+	{ value: "sepia", label: "暖纸", swatchClass: "bg-[#f6f1e6]" },
+	{ value: "dark", label: "暗灰", swatchClass: "bg-stone-900" },
+	{ value: "oled", label: "纯黑", swatchClass: "bg-black" },
+];
+
+const FONT_SIZE_OPTIONS: ReadonlyArray<{ value: ReaderFontSize; label: string }> = [
+	{ value: "xs", label: "极小" },
+	{ value: "sm", label: "偏小" },
+	{ value: "md", label: "标准" },
+	{ value: "lg", label: "偏大" },
+	{ value: "xl", label: "特大" },
+];
+
+interface DigestViewSavedState {
+	scrollTop: number;
+	collapsedClusters: Record<number, boolean>;
+	sourcesExpanded?: boolean;
+}
+
+const MAX_SAVED_DIGEST_STATES = 50;
+const digestViewStateCache = new Map<string, DigestViewSavedState>();
+
+function setDigestSavedState(digestId: string, patch: Partial<DigestViewSavedState>): void {
+	const existing = digestViewStateCache.get(digestId) ?? {
+		scrollTop: 0,
+		collapsedClusters: {},
+	};
+	const next: DigestViewSavedState = {
+		...existing,
+		...patch,
+	};
+	digestViewStateCache.delete(digestId);
+	digestViewStateCache.set(digestId, next);
+	if (digestViewStateCache.size > MAX_SAVED_DIGEST_STATES) {
+		const oldestKey = digestViewStateCache.keys().next().value;
+		if (oldestKey) digestViewStateCache.delete(oldestKey);
+	}
+}
+
+function loadDigestReaderPreferences(): ReaderPreferences {
+	const base = loadReaderPreferences();
+	if (typeof window === "undefined") {
+		return {
+			fontFamily: base.fontFamily,
+			fontSize: base.fontSize,
+			width: base.width,
+			paperTheme: base.paperTheme,
+			lineHeight: base.lineHeight,
+		};
+	}
+	try {
+		const raw = localStorage.getItem(READER_PREFS_STORAGE_KEY);
+		if (!raw) return base;
+		const parsed = JSON.parse(raw) as Partial<ReaderPreferences>;
+		return {
+			...parsed,
+			fontFamily: parsed.fontFamily === "serif" ? "serif" : "sans",
+			fontSize: parsed.fontSize && VALID_FONT_SIZES.has(parsed.fontSize) ? parsed.fontSize : base.fontSize,
+			width: parsed.width && VALID_WIDTHS.has(parsed.width) ? parsed.width : base.width,
+			paperTheme:
+				parsed.paperTheme && VALID_PAPER_THEMES.has(parsed.paperTheme) ? parsed.paperTheme : base.paperTheme,
+			lineHeight:
+				parsed.lineHeight && VALID_LINE_HEIGHTS.has(parsed.lineHeight) ? parsed.lineHeight : base.lineHeight,
+		};
+	} catch {
+		return base;
+	}
+}
+
+function persistDigestReaderPreferences(patch: Partial<ReaderPreferences>): ReaderPreferences {
+	const current = loadDigestReaderPreferences();
+	const next: ReaderPreferences = { ...current, ...patch };
+	if (typeof window !== "undefined") {
+		try {
+			const raw = localStorage.getItem(READER_PREFS_STORAGE_KEY);
+			const existing = raw ? (JSON.parse(raw) as Partial<ReaderPreferences>) : {};
+			const merged = { ...existing, ...next };
+			localStorage.setItem(READER_PREFS_STORAGE_KEY, JSON.stringify(merged));
+			window.dispatchEvent(new CustomEvent(READER_PREFS_EVENT, { detail: merged }));
+		} catch {
+			// Ignore storage quota errors
+		}
+	}
+	return next;
 }
 
 const CONTENT_TYPE_LABELS: Record<AiContentType, string> = {
@@ -286,13 +416,16 @@ export function DigestView({
 	onToggleArticleStar,
 	onOpenMobileMenu,
 	onOpenArticle,
+	onSelectArticle,
+	onOpenDigestArticle,
 }: DigestViewProps) {
 	const [internalSelectedDate, setInternalSelectedDate] = useState<string | null>(null);
-	const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPreferences());
+	const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadDigestReaderPreferences());
 	const [copied, setCopied] = useState(false);
 	const [sourcesExpanded, setSourcesExpanded] = useState(false);
 	const [archiveSearch, setArchiveSearch] = useState("");
 	const [collapsedClusters, setCollapsedClusters] = useState<Record<number, boolean>>({});
+	const [showTypographyPopover, setShowTypographyPopover] = useState(false);
 
 	// Generation options popover state
 	const [showGenOptions, setShowGenOptions] = useState(false);
@@ -307,7 +440,10 @@ export function DigestView({
 
 	const copyTimerRef = useRef<number | null>(null);
 	const genPopoverRef = useRef<HTMLDivElement | null>(null);
+	const typoPopoverRef = useRef<HTMLDivElement | null>(null);
 	const contentScrollRef = useRef<HTMLDivElement | null>(null);
+	const activeDigestIdRef = useRef<string | null>(null);
+	const isRestoringScrollRef = useRef(false);
 
 	const effectiveSelectedDate = controlledSelectedDate !== undefined ? controlledSelectedDate : internalSelectedDate;
 
@@ -343,15 +479,22 @@ export function DigestView({
 	const meta = matchedDetail?.meta ?? current?.meta ?? null;
 	const hydratedArticles = matchedDetail?.articles ?? [];
 
-	// Sync reader preferences if changed in another tab or reader view
+	// Sync reader preferences if changed in same tab, another tab, or reader view
 	useEffect(() => {
-		const refreshPrefs = () => setReaderPrefs(loadReaderPreferences());
+		const refreshPrefs = () => setReaderPrefs(loadDigestReaderPreferences());
+		window.addEventListener(READER_PREFS_EVENT, refreshPrefs);
 		window.addEventListener("storage", refreshPrefs);
 		window.addEventListener("focus", refreshPrefs);
 		return () => {
+			window.removeEventListener(READER_PREFS_EVENT, refreshPrefs);
 			window.removeEventListener("storage", refreshPrefs);
 			window.removeEventListener("focus", refreshPrefs);
 		};
+	}, []);
+
+	const updateReaderPref = useCallback((patch: Partial<ReaderPreferences>) => {
+		const next = persistDigestReaderPreferences(patch);
+		setReaderPrefs(next);
 	}, []);
 
 	// Sync defaultMinScore if settings arrive later
@@ -368,7 +511,7 @@ export function DigestView({
 		}
 	}, [genScope, genFolderId, folders]);
 
-	// Close options popover on outside click / Escape
+	// Close generation options popover on outside click / Escape
 	useEffect(() => {
 		if (!showGenOptions) return;
 		const onMouseDown = (e: MouseEvent) => {
@@ -390,15 +533,92 @@ export function DigestView({
 		};
 	}, [showGenOptions]);
 
-	// Reset local view state when switching digest editions
+	// Close typography popover on outside click / Escape
 	useEffect(() => {
+		if (!showTypographyPopover) return;
+		const onMouseDown = (e: MouseEvent) => {
+			if (typoPopoverRef.current && !typoPopoverRef.current.contains(e.target as Node)) {
+				setShowTypographyPopover(false);
+			}
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") {
+				e.stopPropagation();
+				setShowTypographyPopover(false);
+			}
+		};
+		document.addEventListener("mousedown", onMouseDown);
+		window.addEventListener("keydown", onKeyDown);
+		return () => {
+			document.removeEventListener("mousedown", onMouseDown);
+			window.removeEventListener("keydown", onKeyDown);
+		};
+	}, [showTypographyPopover]);
+
+	// Restore or reset per-digest view state (scroll position, collapsed clusters, sources strip)
+	const currentDigestId = current?.id ?? null;
+	useEffect(() => {
+		activeDigestIdRef.current = currentDigestId;
 		setCopied(false);
-		setCollapsedClusters({});
-		setSourcesExpanded(!hasStructuredContent);
-		if (contentScrollRef.current) {
-			contentScrollRef.current.scrollTop = 0;
-		}
-	}, [current?.id, current?.digest_date, hasStructuredContent]);
+		const saved = currentDigestId ? digestViewStateCache.get(currentDigestId) : undefined;
+		setCollapsedClusters(saved ? { ...saved.collapsedClusters } : {});
+		setSourcesExpanded(saved?.sourcesExpanded !== undefined ? saved.sourcesExpanded : !hasStructuredContent);
+
+		const targetTop = saved?.scrollTop ?? 0;
+		isRestoringScrollRef.current = true;
+		const frameId = window.requestAnimationFrame(() => {
+			if (contentScrollRef.current) {
+				contentScrollRef.current.scrollTop = targetTop;
+			}
+			window.requestAnimationFrame(() => {
+				isRestoringScrollRef.current = false;
+			});
+		});
+		return () => {
+			window.cancelAnimationFrame(frameId);
+			isRestoringScrollRef.current = false;
+		};
+	}, [currentDigestId, current?.digest_date, hasStructuredContent]);
+
+	// Persist scroll position on scroll and unmount
+	const handleContentScroll = useCallback(() => {
+		if (isRestoringScrollRef.current) return;
+		const id = activeDigestIdRef.current;
+		const scroller = contentScrollRef.current;
+		if (!id || !scroller) return;
+		setDigestSavedState(id, { scrollTop: scroller.scrollTop });
+	}, []);
+
+	useEffect(() => {
+		const scroller = contentScrollRef.current;
+		return () => {
+			const id = activeDigestIdRef.current;
+			if (id && scroller && scroller.scrollTop > 0) {
+				setDigestSavedState(id, { scrollTop: scroller.scrollTop });
+			}
+		};
+	}, []);
+
+	const updateCollapsedClusters = useCallback(
+		(updater: (prev: Record<number, boolean>) => Record<number, boolean>) => {
+			setCollapsedClusters((prev) => {
+				const next = updater(prev);
+				const id = activeDigestIdRef.current;
+				if (id) setDigestSavedState(id, { collapsedClusters: next });
+				return next;
+			});
+		},
+		[],
+	);
+
+	const toggleSourcesExpanded = useCallback(() => {
+		setSourcesExpanded((prev) => {
+			const next = !prev;
+			const id = activeDigestIdRef.current;
+			if (id) setDigestSavedState(id, { sourcesExpanded: next });
+			return next;
+		});
+	}, []);
 
 	useEffect(() => {
 		return () => {
@@ -516,9 +736,31 @@ export function DigestView({
 		return renderMarkdownToHtml(cleaned);
 	}, [contentJson, current?.content_md]);
 
+	const canOpenArticle = Boolean(onOpenDigestArticle || onOpenArticle || onSelectArticle);
+
+	const openArticle = useCallback(
+		(articleId: string, context?: DigestArticleContext) => {
+			const id = activeDigestIdRef.current;
+			const scroller = contentScrollRef.current;
+			if (id && scroller) {
+				setDigestSavedState(id, { scrollTop: scroller.scrollTop });
+			}
+			const resolvedContext: DigestArticleContext | undefined =
+				context ?? (current ? { digestId: current.id, digestDate: current.digest_date } : undefined);
+			if (onOpenDigestArticle) {
+				onOpenDigestArticle(articleId, resolvedContext);
+			} else if (onOpenArticle) {
+				onOpenArticle(articleId, resolvedContext?.digestDate ?? current?.digest_date);
+			} else if (onSelectArticle) {
+				onSelectArticle(articleId);
+			}
+		},
+		[onOpenDigestArticle, onOpenArticle, onSelectArticle, current],
+	);
+
 	const handleMarkdownClick = useCallback(
 		(e: React.MouseEvent<HTMLDivElement>) => {
-			if (!onOpenArticle) return;
+			if (!canOpenArticle) return;
 			const anchor = (e.target as HTMLElement | null)?.closest("a");
 			if (!anchor) return;
 			const rawHref = anchor.getAttribute("href");
@@ -529,10 +771,13 @@ export function DigestView({
 			const linkDate = match[1] ? decodeURIComponent(match[1]) : current?.digest_date;
 			const linkArticleId = decodeURIComponent(match[2]);
 			if (linkArticleId) {
-				onOpenArticle(linkArticleId, linkDate);
+				openArticle(linkArticleId, {
+					digestId: current?.id,
+					digestDate: linkDate,
+				});
 			}
 		},
-		[onOpenArticle, current?.digest_date],
+		[canOpenArticle, openArticle, current?.id, current?.digest_date],
 	);
 
 	const handleCopyMarkdown = async () => {
@@ -604,36 +849,44 @@ export function DigestView({
 	};
 
 	const handleJumpToCluster = (idx: number) => {
-		setCollapsedClusters((prev) => (prev[idx] ? { ...prev, [idx]: false } : prev));
+		updateCollapsedClusters((prev) => (prev[idx] ? { ...prev, [idx]: false } : prev));
 		window.requestAnimationFrame(() => {
 			const el = document.getElementById(`digest-cluster-${idx}`);
 			el?.scrollIntoView({ behavior: "smooth", block: "start" });
 		});
 	};
 
-	const openArticle = useCallback(
-		(articleId: string) => {
-			onOpenArticle?.(articleId, current?.digest_date);
-		},
-		[onOpenArticle, current?.digest_date],
-	);
-
 	const paperTheme = readerPrefs.paperTheme ?? "auto";
 	const isCustomPaper = paperTheme !== "auto";
 	const isLightPaper = paperTheme === "light" || paperTheme === "sepia";
+	const fontFamily = readerPrefs.fontFamily ?? "sans";
+	const fontSize = readerPrefs.fontSize ?? "md";
 	const lineHeight = readerPrefs.lineHeight ?? "normal";
-	const paperSurfaceClass = isCustomPaper ? `reader-paper-${paperTheme}` : "bg-white dark:bg-stone-950";
-	const maxWidthClass = readerPrefs.width === "wide" ? "max-w-[860px]" : "max-w-[740px]";
+	const width = readerPrefs.width ?? "normal";
+	const paperSurfaceClass = `reader-paper-${paperTheme}`;
+	const fontFamilyClass = fontFamily === "serif" ? "reader-font-serif" : "reader-font-sans";
+	const maxWidthClass =
+		width === "narrow" ? "max-w-[640px]" : width === "wide" ? "max-w-[860px]" : "max-w-[740px]";
 	const proseClasses = [
 		"article-prose",
-		`reader-size-${readerPrefs.fontSize}`,
-		readerPrefs.fontFamily === "serif" ? "reader-font-serif" : "",
+		`reader-size-${fontSize}`,
+		fontFamilyClass,
 		`prose-lh-${lineHeight}`,
 	]
 		.filter(Boolean)
 		.join(" ");
 
-	const titleFontClass = readerPrefs.fontFamily === "serif" ? "font-serif" : "";
+	const digestTypographyStyle = useMemo(
+		() =>
+			({
+				"--digest-font-size": DIGEST_FONT_SIZE_MAP[fontSize],
+				"--digest-line-height": DIGEST_LINE_HEIGHT_MAP[lineHeight],
+				fontFamily: DIGEST_FONT_STACK[fontFamily],
+			}) as React.CSSProperties,
+		[fontSize, lineHeight, fontFamily],
+	);
+
+	const titleFontClass = fontFamily === "serif" ? "font-serif" : "";
 
 	const cardSurfaceStyle: React.CSSProperties | undefined = isCustomPaper
 		? {
@@ -656,7 +909,7 @@ export function DigestView({
 
 	const sourceStripArticles = hydratedArticles;
 	const showSourceStrip = Boolean(
-		onOpenArticle && (sourceStripArticles.length > 0 || orderedArticleIds.length > 0),
+		canOpenArticle && (sourceStripArticles.length > 0 || orderedArticleIds.length > 0),
 	);
 
 	// Edition badge descriptor
@@ -732,7 +985,7 @@ export function DigestView({
 
 		return (
 			<div className="space-y-1.5">
-				<p className="text-[14px] leading-[1.7]">{inlineNodes}</p>
+				<p className="text-[var(--digest-font-size)] leading-[var(--digest-line-height)]">{inlineNodes}</p>
 				{trailingRefs.length > 0 && (
 					<div className="flex flex-wrap gap-1.5">
 						{trailingRefs.map((ref) => {
@@ -791,11 +1044,139 @@ export function DigestView({
 					</div>
 
 					<div className="flex shrink-0 items-center gap-2">
+						{/* Inline Reading Typography Quick Control */}
+						<div className="relative" ref={typoPopoverRef}>
+							<button
+								type="button"
+								onClick={() => {
+									setShowGenOptions(false);
+									setShowTypographyPopover((v) => !v);
+								}}
+								aria-expanded={showTypographyPopover}
+								aria-label="调整简报阅读排版"
+								title="调整纸张、字体与字号"
+								className={`flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition active:scale-[0.97] ${
+									showTypographyPopover
+										? "border-orange-300 bg-orange-50/90 text-orange-700 dark:border-orange-500/40 dark:bg-orange-950/40 dark:text-orange-300"
+										: "border-stone-200/90 bg-white text-stone-600 hover:bg-stone-100 hover:text-stone-900 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+								}`}
+							>
+								<Type className="h-3.5 w-3.5" />
+								<span className="hidden lg:inline">排版</span>
+							</button>
+
+							{showTypographyPopover && (
+								<div className="anim-popover-enter absolute top-full right-0 z-40 mt-2 w-[280px] origin-top-right rounded-2xl border border-stone-200/90 bg-white/98 p-3.5 shadow-xl backdrop-blur-md sm:w-[300px] dark:border-stone-800 dark:bg-stone-900/98">
+									<div className="mb-3 flex items-center justify-between">
+										<div className="flex items-center gap-1.5 text-xs font-bold text-stone-900 dark:text-stone-100">
+											<Type className="h-3.5 w-3.5 text-orange-500" />
+											<span>阅读排版（与正文同步）</span>
+										</div>
+										<button
+											type="button"
+											onClick={() => setShowTypographyPopover(false)}
+											aria-label="关闭排版面板"
+											className="flex h-6 w-6 items-center justify-center rounded-md text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+										>
+											<X className="h-3.5 w-3.5" />
+										</button>
+									</div>
+
+									<div className="space-y-3 text-xs">
+										<div>
+											<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">纸张主题</div>
+											<div className="grid grid-cols-5 gap-1.5">
+												{PAPER_THEME_OPTIONS.map((opt) => {
+													const active = paperTheme === opt.value;
+													return (
+														<button
+															key={opt.value}
+															type="button"
+															onClick={() => updateReaderPref({ paperTheme: opt.value })}
+															className={`flex flex-col items-center gap-1 rounded-lg border py-1.5 text-[10.5px] font-medium transition active:scale-[0.97] ${
+																active
+																	? "border-orange-500 bg-orange-50/70 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300"
+																	: "border-stone-200/90 text-stone-600 hover:border-stone-300 dark:border-stone-700 dark:text-stone-300"
+															}`}
+														>
+															<span
+																className={`h-4 w-4 rounded-full border border-stone-300/80 shadow-2xs dark:border-stone-600 ${opt.swatchClass}`}
+															/>
+															<span>{opt.label}</span>
+														</button>
+													);
+												})}
+											</div>
+										</div>
+
+										<div>
+											<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">字号</div>
+											<SegmentedControl<ReaderFontSize>
+												ariaLabel="简报字号"
+												size="xs"
+												value={fontSize}
+												onChange={(val) => updateReaderPref({ fontSize: val })}
+												options={FONT_SIZE_OPTIONS}
+											/>
+										</div>
+
+										<div className="grid grid-cols-2 gap-2">
+											<div>
+												<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">字体</div>
+												<SegmentedControl<ReaderFontFamily>
+													ariaLabel="简报字体"
+													size="xs"
+													value={fontFamily}
+													onChange={(val) => updateReaderPref({ fontFamily: val })}
+													options={[
+														{ value: "sans", label: "无衬线" },
+														{ value: "serif", label: "衬线" },
+													]}
+												/>
+											</div>
+											<div>
+												<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">行距</div>
+												<SegmentedControl<ReaderLineHeight>
+													ariaLabel="简报行距"
+													size="xs"
+													value={lineHeight}
+													onChange={(val) => updateReaderPref({ lineHeight: val })}
+													options={[
+														{ value: "compact", label: "紧凑" },
+														{ value: "normal", label: "舒适" },
+														{ value: "relaxed", label: "宽松" },
+													]}
+												/>
+											</div>
+										</div>
+
+										<div>
+											<div className="mb-1.5 font-medium text-stone-500 dark:text-stone-400">栏宽</div>
+											<SegmentedControl<ReaderWidth>
+												ariaLabel="简报栏宽"
+												size="xs"
+												value={width}
+												onChange={(val) => updateReaderPref({ width: val })}
+												options={[
+													{ value: "narrow", label: "窄栏" },
+													{ value: "normal", label: "标准" },
+													{ value: "wide", label: "宽栏" },
+												]}
+											/>
+										</div>
+									</div>
+								</div>
+							)}
+						</div>
+
 						{/* Generation Options Popover Trigger */}
 						<div className="relative" ref={genPopoverRef}>
 							<button
 								type="button"
-								onClick={() => setShowGenOptions((v) => !v)}
+								onClick={() => {
+									setShowTypographyPopover(false);
+									setShowGenOptions((v) => !v);
+								}}
 								disabled={isGenerating}
 								aria-expanded={showGenOptions}
 								aria-label="配置简报生成选项"
@@ -1169,7 +1550,8 @@ export function DigestView({
 				{/* Main Editorial Reading Surface */}
 				<div
 					ref={contentScrollRef}
-					className={`safe-bottom flex-1 overflow-y-auto px-4 py-6 sm:px-8 sm:py-9 lg:px-10 ${paperSurfaceClass}`}
+					onScroll={handleContentScroll}
+					className={`safe-bottom flex-1 overflow-y-auto px-4 py-6 sm:px-8 sm:py-9 lg:px-10 ${paperSurfaceClass} ${fontFamilyClass}`}
 					style={isCustomPaper ? { backgroundColor: "var(--reader-bg)", color: "var(--reader-fg)" } : undefined}
 				>
 					{isGenerating ? (
@@ -1195,7 +1577,10 @@ export function DigestView({
 							</div>
 						</div>
 					) : current ? (
-						<article className={`mx-auto w-full ${maxWidthClass} pb-24 transition-[max-width] duration-200`}>
+						<article
+							style={digestTypographyStyle}
+							className={`mx-auto w-full ${maxWidthClass} ${fontFamilyClass} pb-24 transition-[max-width] duration-200`}
+						>
 							{/* ================================================================
 							 * Morning Briefing Masthead (Headline + KPI Strip + Action Bar)
 							 * ================================================================ */}
@@ -1270,7 +1655,7 @@ export function DigestView({
 
 								{/* Dynamic Magazine Headline */}
 								<h1
-									className={`text-2xl leading-[1.28] font-bold tracking-tight sm:text-[28px] ${titleFontClass} ${
+									className={`text-[calc(var(--digest-font-size)*1.65)] leading-[1.28] font-bold tracking-tight sm:text-[calc(var(--digest-font-size)*1.85)] ${titleFontClass} ${
 										isCustomPaper ? "" : "text-stone-900 dark:text-stone-50"
 									}`}
 									style={headingStyle}
@@ -1451,7 +1836,7 @@ export function DigestView({
 							 * Structured Magazine Body (when content_json exists)
 							 * ================================================================ */}
 							{contentJson ? (
-								<div onClick={handleMarkdownClick} className="digest-inline-prose space-y-9">
+								<div onClick={handleMarkdownClick} className={`digest-inline-prose ${fontFamilyClass} space-y-9`}>
 									{/* 1. 今日概览 (Overview Editorial Callout Card) */}
 									{contentJson.overview.length > 0 && (
 										<section
@@ -1636,11 +2021,20 @@ export function DigestView({
 															</div>
 
 															{/* Title */}
-															<h3 className={`text-[16.5px] leading-snug font-bold tracking-tight sm:text-[17.5px] ${titleFontClass}`}>
-																{articleId && onOpenArticle ? (
+															<h3
+																className={`text-[calc(var(--digest-font-size)*1.16)] leading-[1.35] font-bold tracking-tight sm:text-[calc(var(--digest-font-size)*1.22)] ${titleFontClass}`}
+															>
+																{articleId && canOpenArticle ? (
 																	<button
 																		type="button"
-																		onClick={() => openArticle(articleId)}
+																		onClick={() =>
+																			openArticle(articleId, {
+																				digestId: current.id,
+																				digestDate: current.digest_date,
+																				whyItMatters: mr.why_it_matters || undefined,
+																				readingAngle: mr.reading_angle || undefined,
+																			})
+																		}
 																		style={headingStyle}
 																		className={`text-left transition ${
 																			isCustomPaper
@@ -1660,7 +2054,7 @@ export function DigestView({
 															{/* Why It Matters */}
 															{mr.why_it_matters && (
 																<p
-																	className={`mt-2.5 text-[13.5px] leading-[1.7] ${
+																	className={`mt-2.5 text-[var(--digest-font-size)] leading-[var(--digest-line-height)] ${
 																		isCustomPaper ? "" : "text-stone-700 dark:text-stone-300"
 																	}`}
 																	dangerouslySetInnerHTML={{ __html: renderInline(mr.why_it_matters) }}
@@ -1670,7 +2064,7 @@ export function DigestView({
 															{/* Key Takeaways */}
 															{mr.key_takeaways.length > 0 && (
 																<ul
-																	className={`mt-3 space-y-1.5 border-t pt-3 text-[13px] leading-[1.65] ${
+																	className={`mt-3 space-y-1.5 border-t pt-3 text-[calc(var(--digest-font-size)*0.94)] leading-[var(--digest-line-height)] ${
 																		isCustomPaper
 																			? "border-[var(--reader-border)]"
 																			: "border-stone-200/70 text-stone-700 dark:border-stone-800/80 dark:text-stone-300"
@@ -1691,7 +2085,7 @@ export function DigestView({
 															{/* Optional Reading Angle */}
 															{mr.reading_angle && (
 																<div
-																	className={`mt-3 rounded-xl px-3 py-2 text-xs leading-relaxed ${
+																	className={`mt-3 rounded-xl px-3 py-2 text-[calc(var(--digest-font-size)*0.88)] leading-[var(--digest-line-height)] ${
 																		isCustomPaper
 																			? "bg-[var(--reader-code-bg)] text-[var(--reader-muted)]"
 																			: "bg-stone-100/85 text-stone-600 dark:bg-stone-800/70 dark:text-stone-300"
@@ -1713,10 +2107,17 @@ export function DigestView({
 																}`}
 															>
 																<div className="flex flex-wrap items-center gap-1.5">
-																	{articleId && onOpenArticle && (
+																	{articleId && canOpenArticle && (
 																		<button
 																			type="button"
-																			onClick={() => openArticle(articleId)}
+																			onClick={() =>
+																				openArticle(articleId, {
+																					digestId: current.id,
+																					digestDate: current.digest_date,
+																					whyItMatters: mr.why_it_matters || undefined,
+																					readingAngle: mr.reading_angle || undefined,
+																				})
+																			}
 																			className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-orange-500 px-2.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-orange-600 active:scale-[0.97]"
 																		>
 																			<BookOpen className="h-3.5 w-3.5" />
@@ -1865,7 +2266,7 @@ export function DigestView({
 															<button
 																type="button"
 																onClick={() =>
-																	setCollapsedClusters((prev) => ({
+																	updateCollapsedClusters((prev) => ({
 																		...prev,
 																		[clusterIdx]: !prev[clusterIdx],
 																	}))
@@ -1880,7 +2281,7 @@ export function DigestView({
 																<div className="flex min-w-0 items-center gap-2">
 																	<span className="h-2 w-2 shrink-0 rounded-full bg-orange-500" aria-hidden="true" />
 																	<h3
-																		className={`truncate text-[15px] font-bold tracking-tight ${titleFontClass} ${
+																		className={`truncate text-[calc(var(--digest-font-size)*1.05)] font-bold tracking-tight ${titleFontClass} ${
 																			isCustomPaper ? "" : "text-stone-900 dark:text-stone-100"
 																		}`}
 																		style={headingStyle}
@@ -1914,7 +2315,7 @@ export function DigestView({
 																>
 																	{cluster.summary && (
 																		<p
-																			className={`mb-4 text-[13.5px] leading-[1.68] ${
+																			className={`mb-4 text-[calc(var(--digest-font-size)*0.96)] leading-[var(--digest-line-height)] ${
 																				isCustomPaper ? "" : "text-stone-600 dark:text-stone-300"
 																			}`}
 																			style={mutedStyle}
@@ -1945,7 +2346,7 @@ export function DigestView({
 																									{sources.length} 源综合
 																								</span>
 																								<p
-																									className="min-w-0 flex-1 text-[13.5px] leading-[1.65]"
+																									className="min-w-0 flex-1 text-[calc(var(--digest-font-size)*0.95)] leading-[var(--digest-line-height)]"
 																									dangerouslySetInnerHTML={{
 																										__html: renderInline(item.one_liner),
 																									}}
@@ -2047,7 +2448,7 @@ export function DigestView({
 																											type="button"
 																											onClick={() => openArticle(primary.id)}
 																											style={headingStyle}
-																											className={`text-left font-semibold transition ${
+																											className={`text-left text-[calc(var(--digest-font-size)*0.96)] font-semibold transition ${
 																												isCustomPaper
 																													? "hover:opacity-80"
 																													: primaryArticle?.is_read
@@ -2084,7 +2485,7 @@ export function DigestView({
 																									</div>
 																								)}
 																								<p
-																									className={`text-[13px] leading-[1.65] ${
+																									className={`text-[calc(var(--digest-font-size)*0.94)] leading-[var(--digest-line-height)] ${
 																										isCustomPaper
 																											? "text-[var(--reader-fg)] opacity-90"
 																											: "text-stone-600 dark:text-stone-300"
@@ -2229,8 +2630,8 @@ export function DigestView({
 																	)}
 																</div>
 
-																<div className="text-[13.5px] leading-[1.6]">
-																	{articleId && onOpenArticle ? (
+																<div className="text-[calc(var(--digest-font-size)*0.95)] leading-[var(--digest-line-height)]">
+																	{articleId && canOpenArticle ? (
 																		<button
 																			type="button"
 																			onClick={() => openArticle(articleId)}
@@ -2278,7 +2679,7 @@ export function DigestView({
 																		)}
 																	</button>
 																)}
-																{articleId && onOpenArticle && (
+																{articleId && canOpenArticle && (
 																	<button
 																		type="button"
 																		onClick={() => openArticle(articleId)}
@@ -2323,7 +2724,7 @@ export function DigestView({
 								>
 									<button
 										type="button"
-										onClick={() => setSourcesExpanded((v) => !v)}
+										onClick={toggleSourcesExpanded}
 										aria-expanded={sourcesExpanded}
 										className={`flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition active:scale-[0.995] ${
 											isCustomPaper

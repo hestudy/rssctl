@@ -16,6 +16,7 @@ import {
 	Send,
 	Sparkles,
 	Trash2,
+	Type,
 	Upload,
 	X,
 	Zap,
@@ -47,6 +48,15 @@ import type {
 	Folder,
 	FulltextMode,
 	ProfileEvolutionSuggestion,
+	ReaderDarkImageMode,
+	ReaderDefaultTranslateMode,
+	ReaderFontFamily,
+	ReaderFontSize,
+	ReaderLineHeight,
+	ReaderListDensity,
+	ReaderPaperTheme,
+	ReaderPreferences,
+	ReaderWidth,
 	SettingsUpdate,
 	SourceRole,
 	SummaryStyle,
@@ -1536,13 +1546,173 @@ export function OpmlModal({
 	);
 }
 
-type SettingsTab = "noise" | "ai" | "newsletter";
+type SettingsTab = "noise" | "ai" | "display" | "newsletter";
 
 const SETTINGS_TABS: Array<{ value: SettingsTab; label: string }> = [
 	{ value: "noise", label: "兴趣与降噪" },
 	{ value: "ai", label: "AI 与翻译" },
+	{ value: "display", label: "阅读显示" },
 	{ value: "newsletter", label: "邮件接入" },
 ];
+
+const READER_PREFS_STORAGE_KEY = "cf-rss-reader-prefs";
+const LIST_DENSITY_STORAGE_KEY = "cf-rss-list-density";
+const READER_PREFS_EVENT = "cf-rss-reader-prefs-changed";
+
+const DEFAULT_READER_DISPLAY_PREFS: Required<ReaderPreferences> = {
+	fontFamily: "sans",
+	fontSize: "md",
+	width: "normal",
+	paperTheme: "auto",
+	lineHeight: "normal",
+	codeWrap: false,
+	darkImageMode: "auto",
+	defaultAiExpanded: true,
+	defaultTranslateMode: "original",
+	listDensity: "comfortable",
+};
+
+const VALID_PAPER_THEMES = new Set<ReaderPaperTheme>(["auto", "light", "sepia", "dark", "oled"]);
+const VALID_FONT_SIZES = new Set<ReaderFontSize>(["xs", "sm", "md", "lg", "xl"]);
+const VALID_LINE_HEIGHTS = new Set<ReaderLineHeight>(["compact", "normal", "relaxed"]);
+const VALID_WIDTHS = new Set<ReaderWidth>(["narrow", "normal", "wide"]);
+const VALID_DARK_IMAGE_MODES = new Set<ReaderDarkImageMode>(["auto", "soft", "light-bg", "invert"]);
+const VALID_TRANSLATE_MODES = new Set<ReaderDefaultTranslateMode>(["original", "bilingual", "translated"]);
+
+const PAPER_THEME_OPTIONS: ReadonlyArray<{
+	value: ReaderPaperTheme;
+	label: string;
+	swatchClass: string;
+}> = [
+	{ value: "auto", label: "跟随系统", swatchClass: "bg-gradient-to-br from-white via-stone-100 to-stone-800" },
+	{ value: "light", label: "纯白纸", swatchClass: "bg-white" },
+	{ value: "sepia", label: "暖纸", swatchClass: "bg-[#f6f1e6]" },
+	{ value: "dark", label: "暗灰", swatchClass: "bg-stone-900" },
+	{ value: "oled", label: "纯黑 OLED", swatchClass: "bg-black" },
+];
+
+const FONT_FAMILY_OPTIONS: ReadonlyArray<{ value: ReaderFontFamily; label: string }> = [
+	{ value: "sans", label: "无衬线（现代清晰）" },
+	{ value: "serif", label: "衬线体（书刊阅读）" },
+];
+
+const FONT_SIZE_OPTIONS: ReadonlyArray<{ value: ReaderFontSize; label: string }> = [
+	{ value: "xs", label: "极小" },
+	{ value: "sm", label: "偏小" },
+	{ value: "md", label: "标准" },
+	{ value: "lg", label: "偏大" },
+	{ value: "xl", label: "特大" },
+];
+
+const LINE_HEIGHT_OPTIONS: ReadonlyArray<{ value: ReaderLineHeight; label: string }> = [
+	{ value: "compact", label: "紧凑" },
+	{ value: "normal", label: "舒适" },
+	{ value: "relaxed", label: "宽松" },
+];
+
+const READER_WIDTH_OPTIONS: ReadonlyArray<{ value: ReaderWidth; label: string; title: string }> = [
+	{ value: "narrow", label: "窄栏", title: "600px，适合深度长文精读" },
+	{ value: "normal", label: "标准", title: "680px，默认均衡行宽" },
+	{ value: "wide", label: "宽栏", title: "820px，适合多列表格与代码" },
+];
+
+const DARK_IMAGE_MODE_OPTIONS: ReadonlyArray<{ value: ReaderDarkImageMode; label: string; title: string }> = [
+	{ value: "auto", label: "自动", title: "暗色纸张默认柔和微降亮度，保护视觉舒适" },
+	{ value: "soft", label: "柔和压暗", title: "进一步降低图片眩光，适合夜间阅读" },
+	{ value: "light-bg", label: "浅灰底垫", title: "给透明底架构图/公式增加柔和浅灰底垫，避免黑线隐身" },
+	{ value: "invert", label: "线图反色", title: "反转暗色模式下的白底黑线图与公式图" },
+];
+
+const DARK_IMAGE_MODE_HINTS: Record<ReaderDarkImageMode, string> = {
+	auto: "暗色/OLED 纸张下自动微降高亮图眩光；单张图表仍可在正文点击切换底垫或反色。",
+	soft: "更柔和地降低所有正文图片亮度与对比度，减少深夜阅读时的白屏刺眼感。",
+	"light-bg": "为透明背景 PNG/SVG 架构图与公式提供柔和浅底垫，彻底解决“黑底黑线”看不清的问题。",
+	invert: "在暗色纸张下对线稿、图表与数学公式自动反色，保留原图色相的同时融入深色页面。",
+};
+
+const LIST_DENSITY_OPTIONS: ReadonlyArray<{ value: ReaderListDensity; label: string }> = [
+	{ value: "comfortable", label: "舒适（含摘要与缩略图）" },
+	{ value: "compact", label: "紧凑（高密度标题速览）" },
+];
+
+const PREVIEW_FONT_SIZE: Record<ReaderFontSize, string> = {
+	xs: "0.875rem",
+	sm: "0.9375rem",
+	md: "1.03125rem",
+	lg: "1.15625rem",
+	xl: "1.28125rem",
+};
+
+const PREVIEW_LINE_HEIGHT: Record<ReaderLineHeight, number> = {
+	compact: 1.55,
+	normal: 1.78,
+	relaxed: 2,
+};
+
+function sanitizeReaderPrefs(raw: Partial<ReaderPreferences> | null | undefined): Required<ReaderPreferences> {
+	const r = raw ?? {};
+	return {
+		fontFamily: r.fontFamily === "serif" ? "serif" : "sans",
+		fontSize: r.fontSize && VALID_FONT_SIZES.has(r.fontSize) ? r.fontSize : DEFAULT_READER_DISPLAY_PREFS.fontSize,
+		width: r.width && VALID_WIDTHS.has(r.width) ? r.width : DEFAULT_READER_DISPLAY_PREFS.width,
+		paperTheme:
+			r.paperTheme && VALID_PAPER_THEMES.has(r.paperTheme) ? r.paperTheme : DEFAULT_READER_DISPLAY_PREFS.paperTheme,
+		lineHeight:
+			r.lineHeight && VALID_LINE_HEIGHTS.has(r.lineHeight) ? r.lineHeight : DEFAULT_READER_DISPLAY_PREFS.lineHeight,
+		codeWrap: typeof r.codeWrap === "boolean" ? r.codeWrap : DEFAULT_READER_DISPLAY_PREFS.codeWrap,
+		darkImageMode:
+			r.darkImageMode && VALID_DARK_IMAGE_MODES.has(r.darkImageMode)
+				? r.darkImageMode
+				: DEFAULT_READER_DISPLAY_PREFS.darkImageMode,
+		defaultAiExpanded:
+			typeof r.defaultAiExpanded === "boolean"
+				? r.defaultAiExpanded
+				: DEFAULT_READER_DISPLAY_PREFS.defaultAiExpanded,
+		defaultTranslateMode:
+			r.defaultTranslateMode && VALID_TRANSLATE_MODES.has(r.defaultTranslateMode)
+				? r.defaultTranslateMode
+				: DEFAULT_READER_DISPLAY_PREFS.defaultTranslateMode,
+		listDensity: r.listDensity === "compact" ? "compact" : "comfortable",
+	};
+}
+
+function parseReaderPrefsJson(rawJson?: string | null): Partial<ReaderPreferences> | null {
+	if (!rawJson || !rawJson.trim()) return null;
+	try {
+		const parsed = JSON.parse(rawJson);
+		if (parsed && typeof parsed === "object") {
+			return parsed as Partial<ReaderPreferences>;
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+function readLocalReaderPrefsFallback(): Partial<ReaderPreferences> {
+	if (typeof window === "undefined") return {};
+	try {
+		const raw = localStorage.getItem(READER_PREFS_STORAGE_KEY);
+		const parsed = parseReaderPrefsJson(raw) ?? {};
+		if (!parsed.listDensity) {
+			const density = localStorage.getItem(LIST_DENSITY_STORAGE_KEY);
+			if (density === "compact" || density === "comfortable") {
+				parsed.listDensity = density;
+			}
+		}
+		return parsed;
+	} catch {
+		return {};
+	}
+}
+
+function resolveInitialReaderPrefs(settingJson?: string): Required<ReaderPreferences> {
+	const fromServer = parseReaderPrefsJson(settingJson);
+	if (fromServer) {
+		return sanitizeReaderPrefs(fromServer);
+	}
+	return sanitizeReaderPrefs(readLocalReaderPrefsFallback());
+}
 
 const RULE_FIELD_LABELS: Record<FilterRuleField, string> = {
 	title: "标题",
@@ -1576,6 +1746,7 @@ const DIGEST_TIMEZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> =
 ];
 
 function normalizeSettingsForm(settings: AppSettings): AppSettings {
+	const resolvedPrefs = resolveInitialReaderPrefs(settings.reader_prefs);
 	return {
 		...settings,
 		summary_style: settings.summary_style || "sharp",
@@ -1590,6 +1761,7 @@ function normalizeSettingsForm(settings: AppSettings): AppSettings {
 		dedup_keep_aggregator_links: settings.dedup_keep_aggregator_links === "false" ? "false" : "true",
 		dedup_semantic_enabled: settings.dedup_semantic_enabled === "false" ? "false" : "true",
 		dedup_llm_tiebreaker_enabled: settings.dedup_llm_tiebreaker_enabled === "true" ? "true" : "false",
+		reader_prefs: JSON.stringify(resolvedPrefs),
 	};
 }
 
@@ -1675,6 +1847,19 @@ export function SettingsModal({
 		};
 	}, []);
 
+	const readerPrefs = useMemo(
+		() => sanitizeReaderPrefs(parseReaderPrefsJson(form.reader_prefs)),
+		[form.reader_prefs],
+	);
+
+	const updateReaderPrefsForm = useCallback((patch: Partial<ReaderPreferences>) => {
+		setForm((prev) => {
+			const currentPrefs = sanitizeReaderPrefs(parseReaderPrefsJson(prev.reader_prefs));
+			const nextPrefs = sanitizeReaderPrefs({ ...currentPrefs, ...patch });
+			return { ...prev, reader_prefs: JSON.stringify(nextPrefs) };
+		});
+	}, []);
+
 	const isDirty = useMemo(
 		() => (Object.keys(initialForm) as Array<keyof AppSettings>).some((key) => form[key] !== initialForm[key]),
 		[form, initialForm],
@@ -1689,13 +1874,25 @@ export function SettingsModal({
 		e.preventDefault();
 		setSaving(true);
 		try {
+			const normalizedPrefs = sanitizeReaderPrefs(parseReaderPrefsJson(form.reader_prefs));
+			const serializedPrefs = JSON.stringify(normalizedPrefs);
 			const payload: SettingsUpdate = {
 				...form,
 				summary_style: form.summary_style,
 				summary_focus: form.summary_focus.slice(0, 200),
 				digest_timezone: form.digest_timezone,
+				reader_prefs: serializedPrefs,
 			};
 			await api.updateSettings(payload);
+			if (typeof window !== "undefined") {
+				try {
+					localStorage.setItem(READER_PREFS_STORAGE_KEY, serializedPrefs);
+					localStorage.setItem(LIST_DENSITY_STORAGE_KEY, normalizedPrefs.listDensity);
+					window.dispatchEvent(new CustomEvent(READER_PREFS_EVENT, { detail: normalizedPrefs }));
+				} catch {
+					// Ignore storage quota errors
+				}
+			}
 			onNotify("全局设置已保存");
 			onSaved();
 			closeAnimated();
@@ -1960,7 +2157,7 @@ export function SettingsModal({
 		<>
 			<ModalShell
 				open={open}
-				title="阅读器设置 · 兴趣降噪、AI 与邮件"
+				title="阅读器设置 · 降噪、AI、显示与邮件"
 				headerBadge={
 					isDirty ? (
 						<span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/80 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:border-amber-500/35 dark:bg-amber-950/50 dark:text-amber-300">
@@ -2804,6 +3001,200 @@ export function SettingsModal({
 								<span>图片代理签名: {capabilities.hasImageProxySecret ? "✅ 已启用" : "⚠️ 未设 Secret"}</span>
 								<span className="text-stone-300 dark:text-stone-700">·</span>
 								<span>AI Gateway: {capabilities.hasAiGateway ? "✅ 已配置" : "直连模式"}</span>
+							</div>
+						</div>
+					)}
+
+					{activeTab === "display" && (
+						<div className="space-y-4">
+							<div className="flex flex-wrap items-center justify-between gap-2">
+								<div className="flex flex-wrap items-center gap-2">
+									<div className="flex items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
+										<Type className="h-3.5 w-3.5 text-orange-500" />
+										<span>阅读排版与显示偏好（支持跨设备云同步）</span>
+									</div>
+									<span className={saveRequiredBadgeClass}>需点击保存</span>
+								</div>
+								<button
+									type="button"
+									onClick={() => updateReaderPrefsForm(DEFAULT_READER_DISPLAY_PREFS)}
+									className="inline-flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-600 transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300"
+								>
+									<RotateCcw className="h-3 w-3" />
+									<span>恢复默认排版</span>
+								</button>
+							</div>
+
+							{/* Paper Theme Selector */}
+							<div className="space-y-3 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
+								<div>
+									<label className={labelClass}>默认纸张主题</label>
+									<div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+										{PAPER_THEME_OPTIONS.map((opt) => {
+											const active = readerPrefs.paperTheme === opt.value;
+											return (
+												<button
+													key={opt.value}
+													type="button"
+													onClick={() => updateReaderPrefsForm({ paperTheme: opt.value })}
+													className={`flex flex-col items-center gap-1.5 rounded-xl border px-2 py-2.5 text-xs font-medium transition active:scale-[0.97] ${
+														active
+															? "border-orange-500 bg-orange-50/80 text-orange-700 shadow-2xs dark:bg-orange-500/15 dark:text-orange-300"
+															: "border-stone-200/90 bg-white text-stone-600 hover:border-stone-300 hover:text-stone-900 dark:border-stone-700/80 dark:bg-stone-900/70 dark:text-stone-300 dark:hover:border-stone-600"
+													}`}
+												>
+													<span
+														className={`h-5 w-5 rounded-full border border-stone-300/90 shadow-2xs dark:border-stone-600 ${opt.swatchClass}`}
+													/>
+													<span>{opt.label}</span>
+												</button>
+											);
+										})}
+									</div>
+								</div>
+
+								{/* Font Family & Font Size */}
+								<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+									<div>
+										<label className={labelClass}>默认正文字体</label>
+										<SegmentedControl<ReaderFontFamily>
+											options={FONT_FAMILY_OPTIONS}
+											value={readerPrefs.fontFamily}
+											onChange={(fontFamily) => updateReaderPrefsForm({ fontFamily })}
+											size="sm"
+											ariaLabel="默认正文字体"
+											className="w-full"
+										/>
+									</div>
+									<div>
+										<label className={labelClass}>默认字号</label>
+										<SegmentedControl<ReaderFontSize>
+											options={FONT_SIZE_OPTIONS}
+											value={readerPrefs.fontSize}
+											onChange={(fontSize) => updateReaderPrefsForm({ fontSize })}
+											size="sm"
+											ariaLabel="默认字号"
+											className="w-full"
+										/>
+									</div>
+								</div>
+
+								{/* Line Height & Reading Width */}
+								<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+									<div>
+										<label className={labelClass}>默认行高</label>
+										<SegmentedControl<ReaderLineHeight>
+											options={LINE_HEIGHT_OPTIONS}
+											value={readerPrefs.lineHeight}
+											onChange={(lineHeight) => updateReaderPrefsForm({ lineHeight })}
+											size="sm"
+											ariaLabel="默认行高"
+											className="w-full"
+										/>
+									</div>
+									<div>
+										<label className={labelClass}>正文阅读宽度</label>
+										<SegmentedControl<ReaderWidth>
+											options={READER_WIDTH_OPTIONS}
+											value={readerPrefs.width}
+											onChange={(width) => updateReaderPrefsForm({ width })}
+											size="sm"
+											ariaLabel="正文阅读宽度"
+											className="w-full"
+										/>
+									</div>
+								</div>
+
+								{/* Live Typography Preview */}
+								<div
+									className={`reader-paper-${readerPrefs.paperTheme} rounded-xl border p-3.5 transition-colors`}
+									style={{
+										backgroundColor: "var(--reader-bg)",
+										borderColor: "var(--reader-border)",
+										color: "var(--reader-text)",
+										fontFamily:
+											readerPrefs.fontFamily === "serif"
+												? 'Georgia, "Times New Roman", "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", serif'
+												: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif',
+									}}
+								>
+									<div
+										className="mb-1 text-[11px] font-medium"
+										style={{ color: "var(--reader-muted)" }}
+									>
+										排版实时预览（正文与 AI 简报共用）
+									</div>
+									<p
+										style={{
+											fontSize: PREVIEW_FONT_SIZE[readerPrefs.fontSize],
+											lineHeight: PREVIEW_LINE_HEIGHT[readerPrefs.lineHeight],
+										}}
+									>
+										Cloudflare Workers 让 RSS 阅读器在边缘节点毫秒级响应，享受无广告干扰的沉浸式长文阅读体验。
+									</p>
+								</div>
+							</div>
+
+							{/* Dark Mode Images & List Density */}
+							<div className="space-y-3.5 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
+								<div>
+									<label className={labelClass}>暗色模式图片适配</label>
+									<SegmentedControl<ReaderDarkImageMode>
+										options={DARK_IMAGE_MODE_OPTIONS}
+										value={readerPrefs.darkImageMode}
+										onChange={(darkImageMode) => updateReaderPrefsForm({ darkImageMode })}
+										size="sm"
+										ariaLabel="暗色模式图片适配"
+										className="w-full"
+									/>
+									<p className="mt-1.5 text-[11px] leading-snug text-stone-500 dark:text-stone-400">
+										{DARK_IMAGE_MODE_HINTS[readerPrefs.darkImageMode]}
+									</p>
+								</div>
+
+								<div>
+									<label className={labelClass}>默认文章列表密度</label>
+									<SegmentedControl<ReaderListDensity>
+										options={LIST_DENSITY_OPTIONS}
+										value={readerPrefs.listDensity}
+										onChange={(listDensity) => updateReaderPrefsForm({ listDensity })}
+										size="sm"
+										ariaLabel="默认文章列表密度"
+										className="w-full"
+									/>
+								</div>
+							</div>
+
+							{/* Reading Interaction Toggles */}
+							<div className={checkboxBoxClass}>
+								<label className="flex cursor-pointer items-start gap-2.5">
+									<input
+										type="checkbox"
+										checked={readerPrefs.codeWrap}
+										onChange={(e) => updateReaderPrefsForm({ codeWrap: e.target.checked })}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>
+										代码块默认自动换行
+										<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
+											开启后长代码与终端日志自动折行，避免移动端与窄屏下频繁横向滚动
+										</span>
+									</span>
+								</label>
+								<label className="flex cursor-pointer items-start gap-2.5">
+									<input
+										type="checkbox"
+										checked={readerPrefs.defaultAiExpanded}
+										onChange={(e) => updateReaderPrefsForm({ defaultAiExpanded: e.target.checked })}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>
+										AI 摘要卡片默认展开
+										<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
+											关闭后打开文章默认收起 AI 摘要卡片，直入正文首屏（随时可按 a 键展开）
+										</span>
+									</span>
+								</label>
 							</div>
 						</div>
 					)}

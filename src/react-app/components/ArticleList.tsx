@@ -4,6 +4,7 @@ import {
 	CheckCheck,
 	CheckCircle2,
 	Circle,
+	Clock,
 	ExternalLink,
 	Filter,
 	Languages,
@@ -23,16 +24,125 @@ import {
 	Star,
 	X,
 } from "lucide-react";
-import type { CSSProperties, RefObject } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { AiContentType, ArticleSortMode, ArticleSummary } from "../../shared/types";
+import type { CSSProperties, ReactNode, RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+	AiContentType,
+	AiScoreFlag,
+	ArticleSortMode,
+	ArticleSummary,
+	ReaderListDensity,
+	ReaderPreferences,
+} from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
 import { prefersReducedMotion } from "../lib/motion";
 import { SegmentedControl } from "./ui";
 
-type ListDensity = "comfortable" | "compact";
+type ListDensity = ReaderListDensity;
 
 const LIST_DENSITY_KEY = "cf-rss-list-density";
+const READER_PREFS_STORAGE_KEY = "cf-rss-reader-prefs";
+const READER_PREFS_EVENT = "cf-rss-reader-prefs-changed";
+
+const HIGH_SIGNAL_FLAG_BADGES: Partial<
+	Record<AiScoreFlag, { label: string; title: string; className: string }>
+> = {
+	clickbait: {
+		label: "标题党",
+		title: "AI 提示：标题可能存在夸大或吸引点击倾向",
+		className:
+			"bg-rose-50 text-rose-700 ring-1 ring-rose-200/80 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30",
+	},
+	promotional: {
+		label: "推广",
+		title: "AI 提示：内容偏向营销、软文或商业推广",
+		className:
+			"bg-amber-50 text-amber-700 ring-1 ring-amber-200/80 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-500/30",
+	},
+	truncated_snippet: {
+		label: "摘要源",
+		title: "AI 提示：原始 RSS 仅提供截断摘要，可进入正文抓取全文",
+		className:
+			"bg-sky-50 text-sky-700 ring-1 ring-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-500/30",
+	},
+};
+
+function escapeRegExp(str: string): string {
+	return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildSearchHighlightRegex(query: string): RegExp | null {
+	const trimmed = query.trim();
+	if (!trimmed) return null;
+	const terms = Array.from(new Set(trimmed.split(/\s+/).filter(Boolean)))
+		.slice(0, 6)
+		.sort((a, b) => b.length - a.length);
+	if (terms.length === 0) return null;
+	return new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "gi");
+}
+
+function renderHighlightedText(text: string, regex: RegExp | null): ReactNode {
+	if (!regex || !text) return text;
+	const parts = text.split(regex);
+	if (parts.length <= 1) return text;
+	return parts.map((part, idx) =>
+		idx % 2 === 1 ? (
+			<mark
+				key={idx}
+				className="rounded-xs bg-amber-200/80 px-0.5 text-inherit dark:bg-amber-500/30 dark:text-amber-100"
+			>
+				{part}
+			</mark>
+		) : (
+			part
+		),
+	);
+}
+
+function ListFeedFavicon({ url, title }: { url?: string | null; title: string }) {
+	const [broken, setBroken] = useState(false);
+	useEffect(() => {
+		setBroken(false);
+	}, [url]);
+
+	if (!url || broken) return null;
+	return (
+		<img
+			src={url}
+			alt=""
+			aria-hidden="true"
+			title={title}
+			width={14}
+			height={14}
+			loading="lazy"
+			decoding="async"
+			referrerPolicy="no-referrer"
+			onError={() => setBroken(true)}
+			className="h-3.5 w-3.5 shrink-0 rounded-xs object-cover ring-1 ring-black/5 dark:ring-white/10"
+		/>
+	);
+}
+
+function ArticleCoverThumbnail({ url }: { url?: string | null }) {
+	const [broken, setBroken] = useState(false);
+	useEffect(() => {
+		setBroken(false);
+	}, [url]);
+
+	if (!url || broken) return null;
+	return (
+		<img
+			src={url}
+			alt=""
+			aria-hidden="true"
+			loading="lazy"
+			decoding="async"
+			referrerPolicy="no-referrer"
+			onError={() => setBroken(true)}
+			className="h-16 w-20 shrink-0 rounded-lg bg-stone-100 object-cover ring-1 ring-black/5 sm:h-[68px] sm:w-[88px] dark:bg-stone-800 dark:ring-white/10"
+		/>
+	);
+}
 
 const SORT_MODE_OPTIONS: ReadonlyArray<{ value: ArticleSortMode; label: string }> = [
 	{ value: "latest", label: "最新" },
@@ -66,9 +176,30 @@ function getListScoreBadgeClass(score: number): string {
 function loadListDensity(): ListDensity {
 	if (typeof window === "undefined") return "comfortable";
 	try {
+		const rawPrefs = localStorage.getItem(READER_PREFS_STORAGE_KEY);
+		if (rawPrefs) {
+			const parsed = JSON.parse(rawPrefs) as Partial<ReaderPreferences>;
+			if (parsed.listDensity === "compact" || parsed.listDensity === "comfortable") {
+				return parsed.listDensity;
+			}
+		}
 		return localStorage.getItem(LIST_DENSITY_KEY) === "compact" ? "compact" : "comfortable";
 	} catch {
 		return "comfortable";
+	}
+}
+
+function persistListDensity(next: ListDensity): void {
+	if (typeof window === "undefined") return;
+	try {
+		localStorage.setItem(LIST_DENSITY_KEY, next);
+		const rawPrefs = localStorage.getItem(READER_PREFS_STORAGE_KEY);
+		const existing = rawPrefs ? (JSON.parse(rawPrefs) as Partial<ReaderPreferences>) : {};
+		const merged = { ...existing, listDensity: next };
+		localStorage.setItem(READER_PREFS_STORAGE_KEY, JSON.stringify(merged));
+		window.dispatchEvent(new CustomEvent(READER_PREFS_EVENT, { detail: merged }));
+	} catch {
+		// Ignore storage quota errors
 	}
 }
 
@@ -116,6 +247,7 @@ interface ArticleListProps {
 	onToggleSidebar?: () => void;
 	width?: number;
 	instantSwitch?: boolean;
+	listDensity?: ListDensity;
 }
 
 export function ArticleList({
@@ -162,20 +294,49 @@ export function ArticleList({
 	onToggleSidebar,
 	width,
 	instantSwitch = false,
+	listDensity: controlledListDensity,
 }: ArticleListProps) {
-	const [density, setDensity] = useState<ListDensity>(loadListDensity);
+	const [internalDensity, setInternalDensity] = useState<ListDensity>(() => controlledListDensity ?? loadListDensity());
+	const [expandedSiblingsId, setExpandedSiblingsId] = useState<string | null>(null);
 	const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 	const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 	const internalScrollRef = useRef<HTMLDivElement | null>(null);
 	const activeScrollRef = scrollContainerRef ?? internalScrollRef;
 
+	const density: ListDensity = controlledListDensity ?? internalDensity;
+
 	useEffect(() => {
-		try {
-			localStorage.setItem(LIST_DENSITY_KEY, density);
-		} catch {
-			// Ignore storage quota errors
+		if (controlledListDensity) {
+			setInternalDensity(controlledListDensity);
 		}
+	}, [controlledListDensity]);
+
+	useEffect(() => {
+		const syncDensity = (e?: Event) => {
+			if (e instanceof CustomEvent && e.detail && typeof e.detail === "object") {
+				const detailDensity = (e.detail as Partial<ReaderPreferences>).listDensity;
+				if (detailDensity === "compact" || detailDensity === "comfortable") {
+					setInternalDensity(detailDensity);
+					return;
+				}
+			}
+			setInternalDensity(loadListDensity());
+		};
+		window.addEventListener(READER_PREFS_EVENT, syncDensity);
+		window.addEventListener("storage", syncDensity);
+		return () => {
+			window.removeEventListener(READER_PREFS_EVENT, syncDensity);
+			window.removeEventListener("storage", syncDensity);
+		};
+	}, []);
+
+	const handleToggleDensity = useCallback(() => {
+		const next: ListDensity = density === "comfortable" ? "compact" : "comfortable";
+		setInternalDensity(next);
+		persistListDensity(next);
 	}, [density]);
+
+	const searchHighlightRegex = useMemo(() => buildSearchHighlightRegex(searchQuery), [searchQuery]);
 
 	const registerCardRef = useCallback((id: string, el: HTMLDivElement | null) => {
 		if (el) {
@@ -279,7 +440,7 @@ export function ArticleList({
 						)}
 						<button
 							type="button"
-							onClick={() => setDensity((d) => (d === "comfortable" ? "compact" : "comfortable"))}
+							onClick={handleToggleDensity}
 							title={density === "compact" ? "切换舒适视图" : "切换紧凑视图"}
 							aria-label={density === "compact" ? "切换舒适视图" : "切换紧凑视图"}
 							className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
@@ -577,8 +738,30 @@ export function ArticleList({
 									(article.ai_score === null || article.ai_score < 4);
 								const siblingCount = article.dedup_sibling_count ?? 0;
 								const siblingFeeds = article.dedup_sibling_feeds ?? [];
+								const isSiblingsExpanded = expandedSiblingsId === article.id;
 								const isMergedDuplicate = Boolean(article.canonical_article_id);
 								const discussionUrl = article.dedup_comments_url || article.comments_url || null;
+								const readingMinutes =
+									typeof article.reading_time_min === "number" && article.reading_time_min > 0
+										? article.reading_time_min
+										: null;
+								const warningFlags = (article.ai_meta?.flags ?? []).filter((flag) =>
+									Boolean(HIGH_SIGNAL_FLAG_BADGES[flag]),
+								);
+								const authorText = article.author?.trim() || null;
+								const showCoverThumb = density === "comfortable" && Boolean(article.cover_image_url);
+								const hasSecondaryMeta = Boolean(
+									authorText ||
+										readingMinutes ||
+										isMergedDuplicate ||
+										article.is_boosted ||
+										isFilteredMuted ||
+										(article.ai_content_type && article.ai_content_type !== "other") ||
+										article.has_translation ||
+										siblingCount > 0 ||
+										discussionUrl ||
+										warningFlags.length > 0,
+								);
 
 								return (
 									<div
@@ -655,54 +838,106 @@ export function ArticleList({
 											</div>
 										)}
 
-										{/* Top Meta Row */}
+										{/* Top Meta Row: kept lean so feed title never gets crushed on narrow 320px panes */}
 										<div
 											className={`flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-stone-400 ${
-												density === "compact" ? "mb-1" : "mb-2"
+												density === "compact" ? "mb-1" : "mb-1.5"
 											}`}
 										>
 											<div className="flex min-w-0 flex-1 items-center gap-1.5">
 												{!article.is_read && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" />}
+												<ListFeedFavicon
+													url={article.feed_icon_url}
+													title={article.feed_title || "订阅源"}
+												/>
 												{article.feed_type === "newsletter" && <Mail className="h-3 w-3 shrink-0 text-amber-500" />}
 												<span className="truncate font-medium">{article.feed_title || "订阅源"}</span>
-												{siblingCount > 0 && (
-													<span
-														title={
-															siblingFeeds.length > 0
-																? `也出现在：${siblingFeeds.join("、")}`
-																: `已合并 ${siblingCount} 篇重复来源`
-														}
-														className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-stone-200/75 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-600 tabular-nums dark:bg-stone-800 dark:text-stone-300"
-													>
-														<Layers className="h-2.5 w-2.5 shrink-0 text-stone-400 dark:text-stone-500" />
-														<span>+{siblingCount} 源</span>
-													</span>
-												)}
-												{discussionUrl && (
-													<a
-														href={discussionUrl}
-														target="_blank"
-														rel="noopener noreferrer"
-														onClick={(e) => e.stopPropagation()}
-														title="打开社区讨论串"
-														aria-label="打开社区讨论串"
-														className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-stone-400 transition hover:bg-stone-200/80 hover:text-orange-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-orange-400"
-													>
-														<MessageSquare className="h-3 w-3" />
-													</a>
-												)}
 											</div>
 											<div className="flex shrink-0 items-center gap-1 tabular-nums">
-												{isMergedDuplicate && (
+												{article.ai_score !== null && (
 													<span
 														title={
-															article.canonical_feed_title
-																? `已合并至「${article.canonical_feed_title}」的主文章`
-																: "已合并至其它订阅源的主文章"
+															typeof article.ai_score_100 === "number"
+																? `AI 评分 ${article.ai_score}★ (${article.ai_score_100}/100)`
+																: `AI 评分 ${article.ai_score}★`
 														}
-														className="max-w-[110px] truncate rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-500 dark:bg-stone-800 dark:text-stone-400"
+														className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${getListScoreBadgeClass(
+															article.ai_score,
+														)}`}
 													>
-														已合并 · {article.canonical_feed_title || "主文章"}
+														{article.ai_score}★
+													</span>
+												)}
+												{article.is_starred && <Star className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400" />}
+												<span className="whitespace-nowrap text-stone-400 dark:text-stone-500">
+													{formatRelativeTime(article.published_at)}
+												</span>
+											</div>
+										</div>
+
+										{/* Title + Excerpt + Optional Right-Aligned Cover Thumbnail */}
+										<div className={showCoverThumb ? "flex items-start gap-3" : ""}>
+											<div className="min-w-0 flex-1">
+												<h3
+													className={`line-clamp-2 tracking-[-0.005em] ${
+														density === "compact" ? "text-[13.5px] leading-[1.4]" : "text-[14px] leading-[1.45]"
+													} ${
+														article.is_read
+															? "font-normal text-stone-600 dark:text-stone-400"
+															: "font-semibold text-stone-900 dark:text-stone-100"
+													}`}
+												>
+													{renderHighlightedText(primaryTitle, searchHighlightRegex)}
+												</h3>
+
+												{density === "comfortable" && secondaryTitle && (
+													<p className="mt-1 line-clamp-1 text-[11.5px] leading-snug text-stone-400 dark:text-stone-500">
+														{renderHighlightedText(secondaryTitle, searchHighlightRegex)}
+													</p>
+												)}
+
+												{/* AI TL;DR or Excerpt (hidden in compact mode for fast headline triage) */}
+												{density === "comfortable" && (
+													<p className="mt-1.5 line-clamp-2 text-[12.5px] leading-[1.55] text-stone-500 dark:text-stone-400">
+														{article.ai_tldr ? (
+															<>
+																<span className="mr-1 font-medium text-orange-600 dark:text-orange-400">AI:</span>
+																{renderHighlightedText(article.ai_tldr, searchHighlightRegex)}
+															</>
+														) : article.excerpt ? (
+															renderHighlightedText(article.excerpt, searchHighlightRegex)
+														) : (
+															"点击阅读正文…"
+														)}
+													</p>
+												)}
+											</div>
+
+											{showCoverThumb && <ArticleCoverThumbnail url={article.cover_image_url} />}
+										</div>
+
+										{/* Secondary Meta Strip (wraps cleanly on narrow panes; mobile-friendly +N sources) */}
+										{hasSecondaryMeta && (
+											<div
+												className={`flex flex-wrap items-center gap-1.5 text-[10.5px] text-stone-400 dark:text-stone-500 ${
+													density === "compact" ? "mt-1.5" : "mt-2"
+												}`}
+											>
+												{authorText && (
+													<span
+														title={`作者：${authorText}`}
+														className="max-w-[112px] truncate text-stone-500 dark:text-stone-400"
+													>
+														{authorText}
+													</span>
+												)}
+												{readingMinutes !== null && (
+													<span
+														title={`预计阅读约 ${readingMinutes} 分钟`}
+														className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-stone-100/90 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-500 tabular-nums dark:bg-stone-800/80 dark:text-stone-400"
+													>
+														<Clock className="h-2.5 w-2.5 shrink-0 opacity-75" />
+														<span>{density === "compact" ? `${readingMinutes}m` : `${readingMinutes} 分钟`}</span>
 													</span>
 												)}
 												{article.is_boosted ? (
@@ -725,63 +960,114 @@ export function ArticleList({
 														{CONTENT_TYPE_LABELS[article.ai_content_type]}
 													</span>
 												)}
-												{article.ai_score !== null && (
+												{warningFlags.map((flag) => {
+													const badge = HIGH_SIGNAL_FLAG_BADGES[flag];
+													if (!badge) return null;
+													return (
+														<span
+															key={flag}
+															title={badge.title}
+															className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium ${badge.className}`}
+														>
+															{badge.label}
+														</span>
+													);
+												})}
+												{isMergedDuplicate && (
 													<span
 														title={
-															typeof article.ai_score_100 === "number"
-																? `AI 评分 ${article.ai_score}★ (${article.ai_score_100}/100)`
-																: `AI 评分 ${article.ai_score}★`
+															article.canonical_feed_title
+																? `已合并至「${article.canonical_feed_title}」的主文章`
+																: "已合并至其它订阅源的主文章"
 														}
-														className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${getListScoreBadgeClass(
-															article.ai_score,
-														)}`}
+														className="max-w-[130px] truncate rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-500 dark:bg-stone-800 dark:text-stone-400"
 													>
-														{article.ai_score}★
+														已合并 · {article.canonical_feed_title || "主文章"}
 													</span>
+												)}
+												{siblingCount > 0 && (
+													<button
+														type="button"
+														onClick={(e) => {
+															e.stopPropagation();
+															setExpandedSiblingsId((prev) => (prev === article.id ? null : article.id));
+														}}
+														aria-expanded={isSiblingsExpanded}
+														title={
+															siblingFeeds.length > 0
+																? `点击查看同报道来源：${siblingFeeds.join("、")}`
+																: `已合并 ${siblingCount} 篇重复来源`
+														}
+														className={`inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums transition active:scale-[0.97] ${
+															isSiblingsExpanded
+																? "bg-orange-100 text-orange-700 ring-1 ring-orange-300/70 dark:bg-orange-500/20 dark:text-orange-300 dark:ring-orange-500/40"
+																: "bg-stone-200/75 text-stone-600 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
+														}`}
+													>
+														<Layers className="h-2.5 w-2.5 shrink-0 opacity-75" />
+														<span>+{siblingCount} 源</span>
+													</button>
 												)}
 												{article.has_translation && (
-													<span title="已缓存双语译文">
-														<Languages className="h-3 w-3 text-sky-500" />
+													<span
+														title="已缓存双语译文"
+														className="inline-flex shrink-0 items-center text-sky-500"
+													>
+														<Languages className="h-3 w-3" />
 													</span>
 												)}
-												{article.is_starred && <Star className="h-3 w-3 fill-amber-400 text-amber-400" />}
-												<span className="text-stone-400 dark:text-stone-500">
-													{formatRelativeTime(article.published_at)}
-												</span>
+												{discussionUrl && (
+													<a
+														href={discussionUrl}
+														target="_blank"
+														rel="noopener noreferrer"
+														onClick={(e) => e.stopPropagation()}
+														title="打开社区讨论串"
+														aria-label="打开社区讨论串"
+														className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-stone-400 transition hover:bg-stone-200/80 hover:text-orange-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-orange-400"
+													>
+														<MessageSquare className="h-3 w-3" />
+													</a>
+												)}
 											</div>
-										</div>
-
-										{/* Title */}
-										<h3
-											className={`line-clamp-2 tracking-[-0.005em] ${
-												density === "compact" ? "text-[13.5px] leading-[1.4]" : "text-[14px] leading-[1.45]"
-											} ${
-												article.is_read
-													? "font-normal text-stone-600 dark:text-stone-400"
-													: "font-semibold text-stone-900 dark:text-stone-100"
-											}`}
-										>
-											{primaryTitle}
-										</h3>
-
-										{density === "comfortable" && secondaryTitle && (
-											<p className="mt-1 line-clamp-1 text-[11.5px] leading-snug text-stone-400 dark:text-stone-500">
-												{secondaryTitle}
-											</p>
 										)}
 
-										{/* AI TL;DR or Excerpt (hidden in compact mode for fast headline triage) */}
-										{density === "comfortable" && (
-											<p className="mt-2 line-clamp-2 text-[12.5px] leading-[1.55] text-stone-500 dark:text-stone-400">
-												{article.ai_tldr ? (
-													<>
-														<span className="mr-1 font-medium text-orange-600 dark:text-orange-400">AI:</span>
-														{article.ai_tldr}
-													</>
+										{/* Mobile & Desktop Expandable Sibling Sources Drawer */}
+										{isSiblingsExpanded && siblingCount > 0 && (
+											<div
+												onClick={(e) => e.stopPropagation()}
+												className="mt-2 rounded-lg border border-stone-200/80 bg-stone-50/90 px-2.5 py-2 text-[11px] text-stone-600 dark:border-stone-700/80 dark:bg-stone-900/90 dark:text-stone-300"
+											>
+												<div className="mb-1 flex items-center justify-between gap-2">
+													<span className="font-medium text-stone-500 dark:text-stone-400">
+														同报道已合并来源（+{siblingCount}）
+													</span>
+													<button
+														type="button"
+														onClick={() => setExpandedSiblingsId(null)}
+														aria-label="收起同报道来源"
+														className="rounded p-0.5 text-stone-400 hover:bg-stone-200/70 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+													>
+														<X className="h-3 w-3" />
+													</button>
+												</div>
+												{siblingFeeds.length > 0 ? (
+													<div className="flex flex-wrap gap-1">
+														{siblingFeeds.map((feedName, idx) => (
+															<span
+																key={`${feedName}-${idx}`}
+																className="max-w-full truncate rounded-md border border-stone-200/80 bg-white px-1.5 py-0.5 text-[10.5px] text-stone-700 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"
+															>
+																{feedName}
+															</span>
+														))}
+													</div>
 												) : (
-													article.excerpt || "点击阅读正文…"
+													<p className="text-[10.5px] text-stone-500 dark:text-stone-400">
+														已自动合并 {siblingCount} 篇重复来源，打开正文可查看完整对比与拆分。
+													</p>
 												)}
-											</p>
+											</div>
 										)}
 									</div>
 								);
