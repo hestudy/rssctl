@@ -21,6 +21,7 @@
 		"@mozilla/readability": "^0.6.0",
 		"@tanstack/react-query": "^5.108.4",
 		"fast-xml-parser": "^5.12.1",
+		"highlight.js": "^11.12.0",
 		"hono": "^4.13.23",
 		"linkedom": "^0.18.15",
 		"lucide-react": "^1.85.0",
