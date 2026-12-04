@@ -550,7 +550,7 @@ async function runLlmCompletion(
 		enableThinking?: boolean;
 		timeoutMs?: number;
 	} = {},
-): Promise<{ text: string; model: string }> {
+): Promise<{ text: string; model: string; finishReason: string | null }> {
 	const maxTokens = options.maxTokens ?? 1000;
 	const temperature = options.temperature ?? 0.28;
 
@@ -583,16 +583,18 @@ async function runLlmCompletion(
 		}
 
 		const data = (await res.json()) as {
-			choices?: Array<{ message?: { content?: string } }>;
+			choices?: Array<{ message?: { content?: string }; finish_reason?: string | null }>;
 		};
 		const content = data.choices?.[0]?.message?.content?.trim() || "";
 		if (!content) throw new Error("Empty completion from external AI provider");
-		return { text: content, model };
+		const finishReason = data.choices?.[0]?.finish_reason ?? null;
+		return { text: content, model, finishReason };
 	}
 
 	// Provider 2 (Default / Free Tier): Cloudflare Workers AI binding (optionally routed via AI Gateway)
 	const model = settings.ai_model || env.DEFAULT_AI_MODEL || "@cf/zai-org/glm-4.7-flash";
 	const aiOptions = env.AI_GATEWAY_ID ? { gateway: { id: env.AI_GATEWAY_ID } } : undefined;
+	const enableThinking = Boolean(options.enableThinking);
 
 	const payload: Record<string, unknown> = {
 		messages,
@@ -600,54 +602,97 @@ async function runLlmCompletion(
 		temperature,
 	};
 
-	// Keep background ingestion fast/cheap with thinking off; enable thinking on demand in deep mode
-	if (/glm-4\.7|glm-5/i.test(model)) {
-		payload.chat_template_kwargs = { enable_thinking: Boolean(options.enableThinking) };
-	} else if (/deepseek-v4|qwen3/i.test(model)) {
-		payload.reasoning_effort = options.enableThinking ? "medium" : "none";
+	// Configure reasoning parameters per Workers AI model schema so reasoning tokens never silently starve output
+	let thinkingActive = false;
+	if (/glm-5\.3/i.test(model)) {
+		// GLM-5.3 reasoning is always enabled and cannot be disabled
+		payload.reasoning_effort = enableThinking ? "high" : "low";
+		thinkingActive = true;
+	} else if (/glm-4\.7|glm-5/i.test(model)) {
+		payload.chat_template_kwargs = { enable_thinking: enableThinking };
+		thinkingActive = enableThinking;
+	} else if (/deepseek-v4/i.test(model)) {
+		payload.reasoning_effort = enableThinking ? "low" : "none";
+		payload.chat_template_kwargs = { enable_thinking: enableThinking };
+		thinkingActive = enableThinking;
+	} else if (/qwen3/i.test(model)) {
+		payload.chat_template_kwargs = { enable_thinking: enableThinking };
+		if (enableThinking) {
+			payload.reasoning_effort = "low";
+		}
+		thinkingActive = enableThinking;
+	}
+	if (thinkingActive) {
+		payload.max_tokens = Math.max(maxTokens, 4096);
 	}
 	if (options.jsonMode) {
 		payload.response_format = { type: "json_object" };
 	}
 
 	const rawResult = (await env.AI.run(model as keyof AiModels, payload, aiOptions)) as {
-		response?: string;
-		choices?: Array<{ message?: { content?: string } }>;
+		response?: unknown;
+		choices?: Array<{ message?: { content?: string }; finish_reason?: string | null }>;
 	};
 
-	const text = (rawResult?.response || rawResult?.choices?.[0]?.message?.content || "").trim();
+	const rawText =
+		typeof rawResult?.response === "string"
+			? rawResult.response
+			: rawResult?.response && typeof rawResult.response === "object"
+				? JSON.stringify(rawResult.response)
+				: rawResult?.choices?.[0]?.message?.content || "";
+	const text = rawText.trim();
+	const finishReason = rawResult?.choices?.[0]?.finish_reason ?? null;
 	if (!text) {
 		throw new Error("Empty response from Workers AI");
 	}
-	return { text, model };
+	return { text, model, finishReason };
 }
 
-function extractJsonObject(raw: string): Record<string, unknown> | null {
-	const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+function tryParseJsonObject(candidate: string): Record<string, unknown> | null {
+	if (!candidate) return null;
+	const parseObj = (text: string): Record<string, unknown> | null => {
+		const parsed = JSON.parse(text) as unknown;
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			return parsed as Record<string, unknown>;
+		}
+		return null;
+	};
+	try {
+		return parseObj(candidate);
+	} catch {
+		try {
+			return parseObj(candidate.replace(/,\s*([}\]])/g, "$1"));
+		} catch {
+			return null;
+		}
+	}
+}
+
+export function extractJsonObject(raw: string): Record<string, unknown> | null {
+	let withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+	const lastCloseThink = withoutThink.toLowerCase().lastIndexOf("</think>");
+	if (lastCloseThink !== -1) {
+		withoutThink = withoutThink.slice(lastCloseThink + "</think>".length).trim();
+	}
+
 	const cleaned = withoutThink
 		.replace(/^```(?:json)?\s*/i, "")
 		.replace(/\s*```\s*$/i, "")
 		.trim();
-	try {
-		const direct = JSON.parse(cleaned) as unknown;
-		if (direct && typeof direct === "object" && !Array.isArray(direct)) {
-			return direct as Record<string, unknown>;
-		}
-	} catch {
-		// Fall through to bracket slicing
+	const direct = tryParseJsonObject(cleaned);
+	if (direct) return direct;
+
+	const fenceRegex = /```(?:json)?\s*([\s\S]*?)\s*```/gi;
+	let fenceMatch: RegExpExecArray | null;
+	while ((fenceMatch = fenceRegex.exec(withoutThink)) !== null) {
+		const inner = tryParseJsonObject(fenceMatch[1].trim());
+		if (inner) return inner;
 	}
+
 	const start = cleaned.indexOf("{");
 	const end = cleaned.lastIndexOf("}");
 	if (start === -1 || end === -1 || end <= start) return null;
-	try {
-		const sliced = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
-		if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) {
-			return sliced as Record<string, unknown>;
-		}
-		return null;
-	} catch {
-		return null;
-	}
+	return tryParseJsonObject(cleaned.slice(start, end + 1));
 }
 
 function splitTopicKeywords(raw: string): string[] {
@@ -1126,24 +1171,93 @@ export async function summarizeArticleContent(
 
 	const userPrompt = `${metadataLines.join("\n")}\n\nContent:\n${llmContext || article.title}`;
 
-	const { text } = await runLlmCompletion(
-		env,
-		settings,
-		[
-			{ role: "system", content: systemPrompt },
-			{ role: "user", content: userPrompt },
-		],
-		{
-			maxTokens: mode === "deep" ? 1800 : 1000,
+	const baseMessages: ChatMessage[] = [
+		{ role: "system", content: systemPrompt },
+		{ role: "user", content: userPrompt },
+	];
+
+	let text = "";
+	let model = "";
+	let finishReason: string | null = null;
+	let parsed: Record<string, unknown> | null = null;
+
+	try {
+		const first = await runLlmCompletion(env, settings, baseMessages, {
+			maxTokens: mode === "deep" ? 2200 : 1200,
 			temperature: mode === "deep" ? 0.32 : 0.28,
 			jsonMode: true,
-			enableThinking: mode === "deep",
-		},
-	);
+			enableThinking: false,
+		});
+		text = first.text;
+		model = first.model;
+		finishReason = first.finishReason;
+		parsed = extractJsonObject(text);
+	} catch (err) {
+		if (!(err instanceof Error && /empty (completion|response)/i.test(err.message))) {
+			throw err;
+		}
+		console.warn(
+			JSON.stringify({
+				message: "Summary LLM returned empty completion; retrying once",
+				articleId: article.id,
+				mode,
+				error: err.message,
+			}),
+		);
+	}
 
-	const parsed = extractJsonObject(text);
 	if (!parsed) {
-		throw new Error("Model returned malformed JSON summary");
+		if (text) {
+			console.warn(
+				JSON.stringify({
+					message: "Summary LLM returned malformed or truncated JSON; retrying once",
+					articleId: article.id,
+					mode,
+					model,
+					finishReason,
+					textLength: text.length,
+					preview: text.slice(0, 200),
+				}),
+			);
+		}
+		const retry = await runLlmCompletion(
+			env,
+			settings,
+			[
+				...baseMessages,
+				{
+					role: "user",
+					content:
+						"Output ONLY one complete, valid JSON object matching the required schema with no markdown fences or extra text.",
+				},
+			],
+			{
+				maxTokens: mode === "deep" ? 3200 : 2000,
+				temperature: 0.15,
+				jsonMode: true,
+				enableThinking: false,
+			},
+		);
+		text = retry.text;
+		model = retry.model;
+		finishReason = retry.finishReason;
+		parsed = extractJsonObject(text);
+	}
+
+	if (!parsed) {
+		console.error(
+			JSON.stringify({
+				message: "Summary LLM failed to return valid JSON after retry",
+				articleId: article.id,
+				mode,
+				model,
+				finishReason,
+				textLength: text.length,
+			}),
+		);
+		throw new Error(
+			finishReason === "length" ? "Model returned truncated JSON summary" : "Model returned malformed JSON summary",
+		);
 	}
 
 	const maxPoints = mode === "deep" ? 5 : 4;
@@ -1244,7 +1358,7 @@ export async function enrichArticleWithAi(
 ): Promise<ArticleSummaryOutput> {
 	const article = await env.DB.prepare(
 		`SELECT a.id, a.feed_id, a.title, a.url, a.author, a.published_at, a.fetched_at,
-		        a.content_r2_key, a.excerpt, a.fulltext_status,
+		        a.content_r2_key, a.excerpt, a.fulltext_status, a.ai_status, a.ai_tldr,
 		        f.title AS feed_title, f.type AS feed_type,
 		        fl.name AS folder_name
 		 FROM articles a
@@ -1264,6 +1378,8 @@ export async function enrichArticleWithAi(
 			content_r2_key: string | null;
 			excerpt: string;
 			fulltext_status: FulltextStatus;
+			ai_status: string;
+			ai_tldr: string | null;
 			feed_title: string;
 			feed_type: FeedType;
 			folder_name: string | null;
@@ -1271,9 +1387,12 @@ export async function enrichArticleWithAi(
 
 	if (!article) throw new Error(`Article ${articleId} not found`);
 
-	await env.DB.prepare("UPDATE articles SET ai_status = 'processing', ai_error = NULL WHERE id = ?")
-		.bind(articleId)
-		.run();
+	const hasExistingSummary = article.ai_status === "done" && Boolean(article.ai_tldr && article.ai_tldr.trim());
+	if (!hasExistingSummary) {
+		await env.DB.prepare("UPDATE articles SET ai_status = 'processing', ai_error = NULL WHERE id = ?")
+			.bind(articleId)
+			.run();
+	}
 
 	try {
 		const contentHtml =
@@ -1373,10 +1492,12 @@ export async function enrichArticleWithAi(
 
 		return result;
 	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
-		await env.DB.prepare("UPDATE articles SET ai_status = 'failed', ai_error = ? WHERE id = ?")
-			.bind(msg.slice(0, 400), articleId)
-			.run();
+		if (!hasExistingSummary) {
+			const msg = err instanceof Error ? err.message : String(err);
+			await env.DB.prepare("UPDATE articles SET ai_status = 'failed', ai_error = ? WHERE id = ?")
+				.bind(msg.slice(0, 400), articleId)
+				.run();
+		}
 		throw err;
 	}
 }

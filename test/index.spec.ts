@@ -38,6 +38,7 @@ import {
 	computeCalibratedScore,
 	curateDigestCandidates,
 	detectRecentDuplicateCoverage,
+	extractJsonObject,
 	generateDailyDigest,
 	parseAiMeta,
 	parseDigestContent,
@@ -1769,7 +1770,7 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 		expect(detailJson.article.ai_content_type).toBe("engineering");
 		expect(detailJson.article.ai_meta?.subscores?.depth).toBe(3);
 
-		// POST /api/articles/:id/summarize?mode=deep invokes LLM with deep mode + thinking enabled and persists calibrated score
+		// POST /api/articles/:id/summarize?mode=deep invokes LLM with deep critique prompt + thinking disabled (prevents token starvation) and persists calibrated score
 		let capturedPayload: Record<string, unknown> | null = null;
 		const aiEnv = makeMockAiEnv((_model, payload) => {
 			capturedPayload = payload;
@@ -1807,8 +1808,10 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 		expect(sumJson.summary.content_type).toBe("engineering");
 		expect(sumJson.summary.meta.mode).toBe("deep");
 		expect(sumJson.summary.meta.summary_source).toBe("fulltext");
-		expect(capturedPayload?.max_tokens).toBe(1800);
-		expect(capturedPayload?.chat_template_kwargs).toEqual({ enable_thinking: true });
+		expect(capturedPayload?.max_tokens).toBe(2200);
+		expect(capturedPayload?.chat_template_kwargs).toEqual({ enable_thinking: false });
+		const capturedMessages = capturedPayload?.messages as Array<{ role: string; content: string }> | undefined;
+		expect(capturedMessages?.[0]?.content).toContain("Deep Critique Lens (mode=deep)");
 	});
 
 	it("generates structured digests with date window isolation, unscored exclusion, ref validation, fallback, empty ON CONFLICT, weekly edition, hydration & mark-read", async () => {
@@ -2026,5 +2029,168 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 		expect(emptyDist.total7).toBe(0);
 		expect(emptyDist.dominantBucket7).toBeNull();
 		expect(emptyDist.dominantShare7).toBe(0);
+	});
+
+	it("extractJsonObject handles think tags, embedded fences, trailing commas, and rejects truncated JSON", () => {
+		expect(
+			extractJsonObject('<think>reasoning step 1</think>\n{"tldr":"ok","points":["a"],"subscores":{"depth":1,"novelty":1}}'),
+		).toEqual({
+			tldr: "ok",
+			points: ["a"],
+			subscores: { depth: 1, novelty: 1 },
+		});
+
+		expect(
+			extractJsonObject('unmatched thinking prose</think>\n```json\n{"tldr":"after close",}\n```'),
+		).toEqual({ tldr: "after close" });
+
+		expect(
+			extractJsonObject('Here is the result:\n```json\n{"tldr":"embedded","tags":["AI",],}\n```\nDone.'),
+		).toEqual({ tldr: "embedded", tags: ["AI"] });
+
+		expect(extractJsonObject('{"title_zh": null, "flags": [\n   ')).toBeNull();
+	});
+
+	it("retries deep summarization on truncated JSON, preserves existing done summaries on failure, and respects model-specific reasoning parameters", async () => {
+		await resetFullV2Schema();
+		const now = Math.floor(Date.now() / 1000);
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-deep', NULL, 'rss', 'Deep Feed', 'https://deep.example.com/rss', 'normal')",
+			),
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, excerpt, fulltext_status, ai_tldr, ai_score, ai_status)
+				 VALUES ('a-deep', 'f-deep', 'g-deep', 'https://deep.example.com/1', 'White House AI Safety', ?, ?, 'Original excerpt', 'rss', '既有有效摘要', 4, 'done')`,
+			).bind(now, now),
+		]);
+
+		// 1) First response truncated (finish_reason=length), second attempt succeeds
+		const calls: Array<{ model: string; payload: Record<string, unknown> }> = [];
+		const retrySuccessEnv = makeMockAiEnv((model, payload) => {
+			calls.push({ model, payload });
+			if (calls.length === 1) {
+				return {
+					choices: [
+						{
+							finish_reason: "length",
+							message: { content: '{"title_zh": null, "flags": [\n   ' },
+						},
+					],
+				};
+			}
+			return {
+				choices: [
+					{
+						finish_reason: "stop",
+						message: {
+							content: JSON.stringify({
+								title_zh: null,
+								content_type: "news",
+								tldr: "深度拆解成功摘要",
+								points: ["**机制**：外部审计与内部团队", "**局限**：关键领域未定义", "**权衡**：非约束承诺"],
+								tags: ["AI安全"],
+								entities: ["OpenAI"],
+								subscores: { depth: 2, novelty: 1 },
+								flags: [],
+								verdict: "重点关注执行细则落地",
+							}),
+						},
+					},
+				],
+			};
+		});
+
+		const retryRes = await app.request("/api/articles/a-deep/summarize?mode=deep", { method: "POST" }, retrySuccessEnv);
+		expect(retryRes.status).toBe(200);
+		const retryJson = (await retryRes.json()) as { summary: { tldr: string; meta: { mode?: string } } };
+		expect(retryJson.summary.tldr).toBe("深度拆解成功摘要");
+		expect(retryJson.summary.meta.mode).toBe("deep");
+		expect(calls).toHaveLength(2);
+		expect(calls[1].payload.max_tokens).toBe(3200);
+		expect(calls[1].payload.temperature).toBe(0.15);
+		expect(calls[1].payload.chat_template_kwargs).toEqual({ enable_thinking: false });
+
+		// 2) Both attempts return malformed JSON -> returns 500, preserves existing ai_status='done' & ai_tldr
+		const alwaysMalformedEnv = makeMockAiEnv(() => ({
+			choices: [{ finish_reason: "stop", message: { content: "not valid json at all" } }],
+		}));
+		const failRes = await app.request("/api/articles/a-deep/summarize?mode=deep", { method: "POST" }, alwaysMalformedEnv);
+		expect(failRes.status).toBe(500);
+		const failJson = (await failRes.json()) as { error: string };
+		expect(failJson.error).toBe("Model returned malformed JSON summary");
+
+		const preservedRow = await env.DB.prepare("SELECT ai_status, ai_tldr, ai_error FROM articles WHERE id = 'a-deep'").first<{
+			ai_status: string;
+			ai_tldr: string | null;
+			ai_error: string | null;
+		}>();
+		expect(preservedRow?.ai_status).toBe("done");
+		expect(preservedRow?.ai_tldr).toBe("深度拆解成功摘要");
+		expect(preservedRow?.ai_error).toBeNull();
+
+		// 3) Truncated failure returns truncated error message while still preserving existing summary
+		const alwaysTruncatedEnv = makeMockAiEnv(() => ({
+			choices: [{ finish_reason: "length", message: { content: '{"title_zh": null, "flags": [' } }],
+		}));
+		const truncRes = await app.request("/api/articles/a-deep/summarize?mode=deep", { method: "POST" }, alwaysTruncatedEnv);
+		expect(truncRes.status).toBe(500);
+		const truncJson = (await truncRes.json()) as { error: string };
+		expect(truncJson.error).toBe("Model returned truncated JSON summary");
+
+		// 4) Model-specific reasoning parameters: glm-5.3-flash & qwen3.8-27b
+		await env.DB.prepare(
+			"INSERT INTO settings (key, value, updated_at) VALUES ('ai_model', '@cf/zai-org/glm-5.3-flash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		)
+			.bind(now)
+			.run();
+		let glm53Payload: Record<string, unknown> | null = null;
+		const glm53Env = makeMockAiEnv((_model, payload) => {
+			glm53Payload = payload;
+			return {
+				response: {
+					title_zh: null,
+					content_type: "news",
+					tldr: "GLM-5.3 object response",
+					points: ["**要点1**：内容1", "**要点2**：内容2", "**要点3**：内容3"],
+					tags: ["AI"],
+					entities: [],
+					subscores: { depth: 1, novelty: 1 },
+					flags: [],
+					verdict: "ok",
+				},
+			};
+		});
+		const glm53Res = await app.request("/api/articles/a-deep/summarize?mode=deep", { method: "POST" }, glm53Env);
+		expect(glm53Res.status).toBe(200);
+		expect(glm53Payload?.reasoning_effort).toBe("low");
+		expect(glm53Payload?.max_tokens).toBe(4096);
+		expect(glm53Payload?.chat_template_kwargs).toBeUndefined();
+
+		await env.DB.prepare(
+			"INSERT INTO settings (key, value, updated_at) VALUES ('ai_model', '@cf/qwen/qwen3.8-27b', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		)
+			.bind(now)
+			.run();
+		let qwenPayload: Record<string, unknown> | null = null;
+		const qwenEnv = makeMockAiEnv((_model, payload) => {
+			qwenPayload = payload;
+			return {
+				response: JSON.stringify({
+					title_zh: null,
+					content_type: "news",
+					tldr: "Qwen3.8 response",
+					points: ["**要点1**：内容1", "**要点2**：内容2", "**要点3**：内容3"],
+					tags: ["AI"],
+					entities: [],
+					subscores: { depth: 1, novelty: 1 },
+					flags: [],
+					verdict: "ok",
+				}),
+			};
+		});
+		const qwenRes = await app.request("/api/articles/a-deep/summarize?mode=deep", { method: "POST" }, qwenEnv);
+		expect(qwenRes.status).toBe(200);
+		expect(qwenPayload?.chat_template_kwargs).toEqual({ enable_thinking: false });
+		expect(qwenPayload?.reasoning_effort).toBeUndefined();
 	});
 });
