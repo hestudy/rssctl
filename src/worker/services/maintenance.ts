@@ -1,4 +1,12 @@
-import type { FeedHealthItem, FeedHealthRecommendation, FeedHealthResponse, FeedTier, FeedType } from "../../shared/types";
+import type {
+	FeedHealthItem,
+	FeedHealthRecommendation,
+	FeedHealthResponse,
+	FeedTier,
+	FeedType,
+	ScoreDistribution,
+	ScoreDistributionBucket,
+} from "../../shared/types";
 import {
 	DEFAULT_AUTO_DECAY_HOURS,
 	DEFAULT_AUTO_DECAY_MAX_SCORE,
@@ -179,11 +187,73 @@ interface FeedHealthSqlRow {
 	unread_count: number;
 }
 
+interface ScoreCountRow {
+	score: number;
+	count: number;
+}
+
+const SCORE_BUCKETS: ReadonlyArray<1 | 2 | 3 | 4 | 5> = [1, 2, 3, 4, 5];
+
+export function buildScoreDistribution(rows7: ScoreCountRow[], rows30: ScoreCountRow[]): ScoreDistribution {
+	const map7 = new Map<number, number>();
+	for (const row of rows7) {
+		const s = Math.round(Number(row.score));
+		if (s >= 1 && s <= 5) {
+			map7.set(s, (map7.get(s) ?? 0) + Number(row.count ?? 0));
+		}
+	}
+
+	const map30 = new Map<number, number>();
+	for (const row of rows30) {
+		const s = Math.round(Number(row.score));
+		if (s >= 1 && s <= 5) {
+			map30.set(s, (map30.get(s) ?? 0) + Number(row.count ?? 0));
+		}
+	}
+
+	const days7: ScoreDistributionBucket[] = SCORE_BUCKETS.map((score) => ({
+		score,
+		count: map7.get(score) ?? 0,
+	}));
+	const days30: ScoreDistributionBucket[] = SCORE_BUCKETS.map((score) => ({
+		score,
+		count: map30.get(score) ?? 0,
+	}));
+
+	const total7 = days7.reduce((sum, b) => sum + b.count, 0);
+	const total30 = days30.reduce((sum, b) => sum + b.count, 0);
+
+	let dominantBucket7: number | null = null;
+	let dominantShare7 = 0;
+	if (total7 > 0) {
+		let topBucket = days7[0];
+		for (const bucket of days7) {
+			if (bucket.count > topBucket.count) {
+				topBucket = bucket;
+			}
+		}
+		dominantBucket7 = topBucket.score;
+		dominantShare7 = Math.round((topBucket.count / total7) * 10000) / 10000;
+	}
+
+	return {
+		days7,
+		days30,
+		total7,
+		total30,
+		dominantBucket7,
+		dominantShare7,
+	};
+}
+
 export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedHealthResponse> {
 	const days = Math.min(90, Math.max(7, Math.round(rawDays || 30)));
-	const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
+	const now = Math.floor(Date.now() / 1000);
+	const cutoff = now - days * 86400;
+	const cutoff7 = now - 7 * 86400;
+	const cutoff30 = now - 30 * 86400;
 
-	const [{ results: rows }, feedbackRow] = await Promise.all([
+	const [{ results: rows }, feedbackRow, { results: scoreRows7 }, { results: scoreRows30 }] = await Promise.all([
 		env.DB.prepare(
 			`SELECT
 				f.id AS feed_id,
@@ -230,6 +300,22 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 		)
 			.bind(cutoff, cutoff)
 			.first<{ starred_recent: number | null; disliked_recent: number | null }>(),
+		env.DB.prepare(
+			`SELECT ai_score AS score, COUNT(*) AS count
+			 FROM articles
+			 WHERE ai_score IS NOT NULL AND published_at >= ?
+			 GROUP BY ai_score`,
+		)
+			.bind(cutoff7)
+			.all<ScoreCountRow>(),
+		env.DB.prepare(
+			`SELECT ai_score AS score, COUNT(*) AS count
+			 FROM articles
+			 WHERE ai_score IS NOT NULL AND published_at >= ?
+			 GROUP BY ai_score`,
+		)
+			.bind(cutoff30)
+			.all<ScoreCountRow>(),
 	]);
 
 	const feeds: FeedHealthItem[] = rows.map((row) => {
@@ -309,5 +395,6 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 			disliked_recent: Number(feedbackRow?.disliked_recent ?? 0),
 		},
 		feeds,
+		score_distribution: buildScoreDistribution(scoreRows7, scoreRows30),
 	};
 }

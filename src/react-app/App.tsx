@@ -6,9 +6,20 @@ import {
 	useQuery,
 	useQueryClient,
 } from "@tanstack/react-query";
-import { PanelLeftOpen, X } from "lucide-react";
+import { ArrowLeft, PanelLeftOpen, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ArticleDetail, ArticleSummary, Feed, Folder } from "../shared/types";
+import type {
+	ArticleDetail,
+	ArticleSortMode,
+	ArticleSummarizeMode,
+	ArticleSummary,
+	DigestDetail,
+	DigestGenerateOptions,
+	DigestHydratedArticle,
+	DigestRecord,
+	Feed,
+	Folder,
+} from "../shared/types";
 import { ArticleList } from "./components/ArticleList";
 import { ArticleReader } from "./components/ArticleReader";
 import { DigestView } from "./components/DigestView";
@@ -52,6 +63,11 @@ type ArticlesInfiniteData = InfiniteData<ArticlesPage, number>;
 type FeedsCache = { feeds: Feed[]; counts: FeedCounts };
 type FoldersCache = { folders: Folder[] };
 type ArticleDetailCache = { article: ArticleDetail };
+type DigestsCache = { digests: DigestRecord[] };
+
+function isHighScoreArticle(article: { ai_score: number | null; is_boosted?: boolean }): boolean {
+	return Boolean(article.is_boosted || (article.ai_score !== null && article.ai_score >= 4));
+}
 
 interface ToastAction {
 	label: string;
@@ -61,7 +77,7 @@ interface ToastAction {
 interface ToastItem {
 	id: number;
 	msg: string;
-	tone: "info" | "error";
+	tone: "info" | "warning" | "error";
 	action?: ToastAction;
 	onDismiss?: () => void;
 	durationMs: number;
@@ -134,6 +150,7 @@ export function App() {
 	const searchDebounceTimerRef = useRef<number | null>(null);
 
 	const [unreadOnly, setUnreadOnly] = useState(true);
+	const [sortMode, setSortMode] = useState<ArticleSortMode>("latest");
 	const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadInitialSidebarCollapsed);
 	const [listWidth, setListWidth] = useState<number | undefined>(loadInitialListWidth);
 	const [isResizingList, setIsResizingList] = useState(false);
@@ -258,12 +275,13 @@ export function App() {
 	const notify = useCallback(
 		(
 			msg: string,
-			tone: "info" | "error" = "info",
+			tone: "info" | "warning" | "error" = "info",
 			options?: { action?: ToastAction; durationMs?: number; onDismiss?: () => void },
 		) => {
 			const prev = toastRef.current;
 			const id = ++toastSeqRef.current;
-			const durationMs = options?.durationMs ?? (options?.action ? 5000 : tone === "error" ? 4500 : 3500);
+			const durationMs =
+				options?.durationMs ?? (options?.action ? 5000 : tone === "error" || tone === "warning" ? 4500 : 3500);
 			const nextItem: ToastItem = {
 				id,
 				msg,
@@ -592,17 +610,30 @@ export function App() {
 	const isDigestMode = selection.kind === "view" && selection.view === "digest";
 	const isHealthMode = selection.kind === "view" && selection.view === "health";
 	const isFullWidthView = isDigestMode || isHealthMode;
+	const selectedDigestDate = isDigestMode ? (selection.digestDate ?? null) : null;
 	const isUnreadView = selection.kind === "view" && selection.view === "unread";
 	const isUnreadFiltered = isUnreadView || unreadOnly;
 	const trimmedDebouncedSearch = debouncedSearch.trim();
 	const listScopeKey = useMemo(
-		() => JSON.stringify({ selection, searchQuery: trimmedDebouncedSearch, unreadOnly }),
-		[selection, trimmedDebouncedSearch, unreadOnly],
+		() => JSON.stringify({ selection, searchQuery: trimmedDebouncedSearch, unreadOnly, sortMode }),
+		[selection, trimmedDebouncedSearch, unreadOnly, sortMode],
 	);
 
 	useEffect(() => {
 		setRetainedArticle(null);
 	}, [listScopeKey]);
+
+	const handleSortModeChange = useCallback((nextSort: ArticleSortMode) => {
+		setSortMode((prev) => {
+			if (prev === nextSort) return prev;
+			savedListScrollTopRef.current = 0;
+			if (listScrollRef.current) {
+				listScrollRef.current.scrollTop = 0;
+			}
+			setRetainedArticle(null);
+			return nextSort;
+		});
+	}, []);
 
 	const articlesQuery = useInfiniteQuery<
 		ArticlesPage,
@@ -611,7 +642,7 @@ export function App() {
 		readonly unknown[],
 		number
 	>({
-		queryKey: ["articles", selection, trimmedDebouncedSearch, unreadOnly],
+		queryKey: ["articles", selection, trimmedDebouncedSearch, unreadOnly, sortMode],
 		enabled: !isFullWidthView,
 		initialPageParam: 0,
 		placeholderData: keepPreviousData,
@@ -622,6 +653,7 @@ export function App() {
 				folderId: selection.kind === "folder" ? selection.folderId : null,
 				q: trimmedDebouncedSearch || undefined,
 				unreadOnly,
+				sort: sortMode,
 				limit: ARTICLES_PAGE_SIZE,
 				offset: pageParam,
 			}),
@@ -633,7 +665,7 @@ export function App() {
 
 	const articleDetailQuery = useQuery({
 		queryKey: ["article", selectedArticleId],
-		enabled: Boolean(selectedArticleId) && !isFullWidthView,
+		enabled: Boolean(selectedArticleId) && !isHealthMode,
 		queryFn: () => api.getArticle(selectedArticleId!),
 	});
 
@@ -655,19 +687,29 @@ export function App() {
 		[rawArticles, isUnreadFiltered, selectedArticleId, retainedArticle, listScopeKey, articleDetailQuery.data?.article],
 	);
 
-	const activeArticleFeedId = useMemo(() => {
-		if (!selectedArticleId || isFullWidthView) return null;
-		const detail = articleDetailQuery.data?.article;
-		if (detail && detail.id === selectedArticleId) return detail.feed_id;
-		const fromList = articles.find((a) => a.id === selectedArticleId);
-		return fromList?.feed_id ?? null;
-	}, [selectedArticleId, isFullWidthView, articleDetailQuery.data?.article, articles]);
-
 	const digestsQuery = useQuery({
 		queryKey: ["digests"],
 		enabled: isDigestMode,
 		queryFn: api.getDigests,
 	});
+
+	const activeDigestDate = selectedDigestDate ?? digestsQuery.data?.digests[0]?.digest_date ?? null;
+
+	const digestDetailQuery = useQuery({
+		queryKey: ["digest-detail", activeDigestDate],
+		enabled: isDigestMode && Boolean(activeDigestDate),
+		queryFn: () => api.getDigestDetail(activeDigestDate!),
+	});
+
+	const activeArticleFeedId = useMemo(() => {
+		if (!selectedArticleId || isHealthMode) return null;
+		const detail = articleDetailQuery.data?.article;
+		if (detail && detail.id === selectedArticleId) return detail.feed_id;
+		const fromList = articles.find((a) => a.id === selectedArticleId);
+		if (fromList) return fromList.feed_id;
+		const fromDigest = digestDetailQuery.data?.articles.find((a) => a.id === selectedArticleId);
+		return fromDigest?.feed_id ?? null;
+	}, [selectedArticleId, isHealthMode, articleDetailQuery.data?.article, articles, digestDetailQuery.data?.articles]);
 
 	const feedHealthQuery = useQuery({
 		queryKey: ["feed-health", healthDays],
@@ -714,12 +756,14 @@ export function App() {
 		queryClient.invalidateQueries({ queryKey: ["feeds"] });
 		queryClient.invalidateQueries({ queryKey: ["articles"] });
 		queryClient.invalidateQueries({ queryKey: ["feed-health"] });
+		queryClient.invalidateQueries({ queryKey: ["digests"] });
+		queryClient.invalidateQueries({ queryKey: ["digest-detail"] });
 		if (selectedArticleId) {
 			queryClient.invalidateQueries({ queryKey: ["article", selectedArticleId] });
 		}
 	}, [queryClient, selectedArticleId]);
 
-	// Helpers for optimistic cache updates across infinite article pages, detail, feeds, and folders
+	// Helpers for optimistic cache updates across infinite article pages, detail, digests, feeds, and folders
 	const patchArticlesInCaches = useCallback(
 		(updater: (article: ArticleSummary) => ArticleSummary) => {
 			queryClient.setQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] }, (old) => {
@@ -732,6 +776,55 @@ export function App() {
 					})),
 				};
 			});
+		},
+		[queryClient],
+	);
+
+	const patchArticleInDigestCaches = useCallback(
+		(articleId: string, patch: { is_read?: boolean; is_starred?: boolean }) => {
+			const affectedDateDeltas = new Map<string, number>();
+
+			queryClient.setQueriesData<DigestDetail>({ queryKey: ["digest-detail"] }, (old) => {
+				if (!old?.articles) return old;
+				let changed = false;
+				let unreadDelta = 0;
+				const nextArticles = old.articles.map((item) => {
+					if (item.id !== articleId) return item;
+					const nextRead = patch.is_read !== undefined ? patch.is_read : item.is_read;
+					const nextStarred = patch.is_starred !== undefined ? patch.is_starred : item.is_starred;
+					if (nextRead === item.is_read && nextStarred === item.is_starred) return item;
+					changed = true;
+					if (nextRead !== item.is_read) {
+						unreadDelta += nextRead ? -1 : 1;
+					}
+					return { ...item, is_read: nextRead, is_starred: nextStarred };
+				});
+				if (!changed) return old;
+				if (unreadDelta !== 0) {
+					affectedDateDeltas.set(old.digest_date, unreadDelta);
+				}
+				return {
+					...old,
+					articles: nextArticles,
+					unread_count: nextArticles.filter((a) => !a.is_read).length,
+				};
+			});
+
+			if (affectedDateDeltas.size > 0) {
+				queryClient.setQueryData<DigestsCache>(["digests"], (old) => {
+					if (!old) return old;
+					return {
+						digests: old.digests.map((d) => {
+							const delta = affectedDateDeltas.get(d.digest_date);
+							if (delta === undefined || typeof d.unread_count !== "number") return d;
+							return {
+								...d,
+								unread_count: Math.max(0, Math.min(d.article_count, d.unread_count + delta)),
+							};
+						}),
+					};
+				});
+			}
 		},
 		[queryClient],
 	);
@@ -908,13 +1001,171 @@ export function App() {
 	});
 
 	const generateDigestMutation = useMutation({
-		mutationFn: () => api.generateDigest(),
-		onSuccess: () => {
-			notify("今日简报已生成");
+		mutationFn: (options?: DigestGenerateOptions) => api.generateDigest(options),
+		onSuccess: ({ digest }) => {
+			queryClient.setQueryData<DigestDetail>(["digest-detail", digest.digest_date], digest);
+			queryClient.setQueryData<DigestsCache>(["digests"], (old) => {
+				const list = old?.digests ?? [];
+				const without = list.filter((d) => d.digest_date !== digest.digest_date);
+				return { digests: [digest, ...without] };
+			});
 			queryClient.invalidateQueries({ queryKey: ["digests"] });
+
+			const nextSelection: NavSelection = {
+				kind: "view",
+				view: "digest",
+				digestDate: digest.digest_date,
+			};
+			const nextPath = buildRoutePath(nextSelection, null, digest.digest_date);
+			setSelection(nextSelection);
+			setSelectedArticleId(null);
+			if (nextPath !== window.location.pathname) {
+				replaceHistoryEntry({ __cfRss: true, layer: "list", inApp: true }, nextPath);
+			}
+
+			if (digest.meta?.used_fallback) {
+				notify("简报已生成，但 AI 模型暂不可用，已切换为结构化保底汇总", "warning", { durationMs: 5500 });
+			} else if (digest.meta?.edition_type === "weekly") {
+				notify("本周信息周报已生成");
+			} else {
+				notify("今日简报已生成");
+			}
 		},
 		onError: (err) => notify(err instanceof Error ? err.message : "生成简报失败", "error"),
 	});
+
+	const markDigestReadMutation = useMutation({
+		mutationFn: (date: string) => api.markDigestRead(date),
+		onMutate: async (date: string) => {
+			const digestDetailSnapshot = queryClient.getQueryData<DigestDetail>(["digest-detail", date]);
+			const digestsSnapshot = queryClient.getQueryData<DigestsCache>(["digests"]);
+			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
+			const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
+			const foldersSnapshot = queryClient.getQueryData<FoldersCache>(["folders"]);
+
+			const unreadArticles = (digestDetailSnapshot?.articles ?? []).filter((a) => !a.is_read);
+			const unreadIds = new Set(unreadArticles.map((a) => a.id));
+			const nowSec = Math.floor(Date.now() / 1000);
+
+			if (digestDetailSnapshot) {
+				queryClient.setQueryData<DigestDetail>(["digest-detail", date], {
+					...digestDetailSnapshot,
+					unread_count: 0,
+					articles: digestDetailSnapshot.articles.map((a) => (a.is_read ? a : { ...a, is_read: true })),
+				});
+			}
+
+			queryClient.setQueryData<DigestsCache>(["digests"], (old) => {
+				if (!old) return old;
+				return {
+					digests: old.digests.map((d) => (d.digest_date === date ? { ...d, unread_count: 0 } : d)),
+				};
+			});
+
+			if (unreadIds.size > 0) {
+				patchArticlesInCaches((item) =>
+					unreadIds.has(item.id) ? { ...item, is_read: true, read_at: nowSec } : item,
+				);
+				for (const art of unreadArticles) {
+					queryClient.setQueryData<ArticleDetailCache>(["article", art.id], (old) =>
+						old ? { article: { ...old.article, is_read: true, read_at: nowSec } } : old,
+					);
+					const feedType = feedsRef.current.find((f) => f.id === art.feed_id)?.type;
+					adjustFeedAndFolderCounts({
+						feedId: art.feed_id,
+						unreadDelta: -1,
+						isHighScore: isHighScoreArticle(art),
+						isNewsletter: feedType === "newsletter",
+					});
+				}
+			}
+
+			return {
+				date,
+				digestDetailSnapshot,
+				digestsSnapshot,
+				articlesSnapshots,
+				feedsSnapshot,
+				foldersSnapshot,
+			};
+		},
+		onSuccess: ({ updated }, date) => {
+			notify(updated > 0 ? `已将本期简报中 ${updated} 篇未读文章标为已读` : "本期简报已全部读完");
+			queryClient.invalidateQueries({ queryKey: ["feeds"] });
+			queryClient.invalidateQueries({ queryKey: ["folders"] });
+			queryClient.invalidateQueries({ queryKey: ["articles"] });
+			queryClient.invalidateQueries({ queryKey: ["digests"] });
+			queryClient.invalidateQueries({ queryKey: ["digest-detail", date] });
+		},
+		onError: (err, _date, ctx) => {
+			if (ctx) {
+				queryClient.setQueryData(["digest-detail", ctx.date], ctx.digestDetailSnapshot);
+				queryClient.setQueryData(["digests"], ctx.digestsSnapshot);
+				for (const [key, data] of ctx.articlesSnapshots) {
+					queryClient.setQueryData(key, data);
+				}
+				queryClient.setQueryData(["feeds"], ctx.feedsSnapshot);
+				queryClient.setQueryData(["folders"], ctx.foldersSnapshot);
+			}
+			notify(err instanceof Error ? `标为已读失败：${err.message}` : "标为已读失败，已恢复状态", "error");
+		},
+	});
+
+	const markArticleReadOptimistically = useCallback(
+		async (target: {
+			id: string;
+			feed_id: string;
+			ai_score: number | null;
+			is_boosted?: boolean;
+			feed_type?: string;
+		}): Promise<boolean> => {
+			const nowSec = Math.floor(Date.now() / 1000);
+			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
+			const detailSnapshot = queryClient.getQueryData<ArticleDetailCache>(["article", target.id]);
+			const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
+			const foldersSnapshot = queryClient.getQueryData<FoldersCache>(["folders"]);
+			const digestDetailsSnapshots = queryClient.getQueriesData<DigestDetail>({ queryKey: ["digest-detail"] });
+			const digestsSnapshot = queryClient.getQueryData<DigestsCache>(["digests"]);
+
+			const feedType = target.feed_type ?? feedsRef.current.find((f) => f.id === target.feed_id)?.type;
+
+			// Optimistically update list, detail, digest, and sidebar unread counts immediately
+			patchArticlesInCaches((item) =>
+				item.id === target.id ? { ...item, is_read: true, read_at: nowSec } : item,
+			);
+			queryClient.setQueryData<ArticleDetailCache>(["article", target.id], (old) =>
+				old ? { article: { ...old.article, is_read: true, read_at: nowSec } } : old,
+			);
+			patchArticleInDigestCaches(target.id, { is_read: true });
+			adjustFeedAndFolderCounts({
+				feedId: target.feed_id,
+				unreadDelta: -1,
+				isHighScore: isHighScoreArticle(target),
+				isNewsletter: feedType === "newsletter",
+			});
+
+			try {
+				await api.updateArticle(target.id, { is_read: true });
+				queryClient.invalidateQueries({ queryKey: ["feeds"] });
+				queryClient.invalidateQueries({ queryKey: ["folders"] });
+				return true;
+			} catch (err) {
+				for (const [key, data] of articlesSnapshots) {
+					queryClient.setQueryData(key, data);
+				}
+				for (const [key, data] of digestDetailsSnapshots) {
+					queryClient.setQueryData(key, data);
+				}
+				queryClient.setQueryData(["digests"], digestsSnapshot);
+				queryClient.setQueryData(["article", target.id], detailSnapshot);
+				queryClient.setQueryData(["feeds"], feedsSnapshot);
+				queryClient.setQueryData(["folders"], foldersSnapshot);
+				notify(err instanceof Error ? `标记已读失败：${err.message}` : "标记已读失败，已恢复状态", "error");
+				return false;
+			}
+		},
+		[queryClient, patchArticlesInCaches, patchArticleInDigestCaches, adjustFeedAndFolderCounts, notify],
+	);
 
 	const handleSelectArticle = useCallback(
 		async (article: ArticleSummary, options?: { rapid?: boolean }) => {
@@ -957,61 +1208,24 @@ export function App() {
 			}
 
 			if (!article.is_read) {
-				const nowSec = Math.floor(Date.now() / 1000);
-				const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
-				const detailSnapshot = queryClient.getQueryData<ArticleDetailCache>(["article", article.id]);
-				const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
-				const foldersSnapshot = queryClient.getQueryData<FoldersCache>(["folders"]);
-
-				// Optimistically update list, detail, and sidebar unread counts immediately
-				patchArticlesInCaches((item) =>
-					item.id === article.id ? { ...item, is_read: true, read_at: nowSec } : item,
-				);
-				queryClient.setQueryData<ArticleDetailCache>(["article", article.id], (old) =>
-					old ? { article: { ...old.article, is_read: true, read_at: nowSec } } : old,
-				);
-				adjustFeedAndFolderCounts({
-					feedId: article.feed_id,
-					unreadDelta: -1,
-					isHighScore: (article.ai_score ?? 0) >= 4,
-					isNewsletter: article.feed_type === "newsletter",
-				});
-
-				try {
-					await api.updateArticle(article.id, { is_read: true });
-					queryClient.invalidateQueries({ queryKey: ["feeds"] });
-					queryClient.invalidateQueries({ queryKey: ["folders"] });
-
-					// Quietly load next page when remaining unread items run low
-					if (isUnreadFiltered && articlesQuery.hasNextPage && !articlesQuery.isFetchingNextPage) {
-						const remainingUnread = rawArticles.filter((a) => !a.is_read && a.id !== article.id).length;
-						if (remainingUnread < 15) {
-							void articlesQuery.fetchNextPage();
-						}
+				const ok = await markArticleReadOptimistically(article);
+				if (ok && isUnreadFiltered && articlesQuery.hasNextPage && !articlesQuery.isFetchingNextPage) {
+					const remainingUnread = rawArticles.filter((a) => !a.is_read && a.id !== article.id).length;
+					if (remainingUnread < 15) {
+						void articlesQuery.fetchNextPage();
 					}
-				} catch (err) {
-					for (const [key, data] of articlesSnapshots) {
-						queryClient.setQueryData(key, data);
-					}
-					queryClient.setQueryData(["article", article.id], detailSnapshot);
-					queryClient.setQueryData(["feeds"], feedsSnapshot);
-					queryClient.setQueryData(["folders"], foldersSnapshot);
-					notify(err instanceof Error ? `标记已读失败：${err.message}` : "标记已读失败，已恢复状态", "error");
 				}
 			}
 		},
 		[
 			selection,
 			selectedArticleId,
-			queryClient,
 			isUnreadFiltered,
 			articles,
 			listScopeKey,
 			articlesQuery,
 			rawArticles,
-			patchArticlesInCaches,
-			adjustFeedAndFolderCounts,
-			notify,
+			markArticleReadOptimistically,
 		],
 	);
 
@@ -1037,16 +1251,23 @@ export function App() {
 	}, [selection]);
 
 	const handleToggleRead = useCallback(
-		async (article: ArticleSummary | ArticleDetail) => {
+		async (article: ArticleSummary | ArticleDetail | DigestHydratedArticle) => {
 			const nextIsRead = !article.is_read;
 			const nowSec = nextIsRead ? Math.floor(Date.now() / 1000) : null;
 			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
 			const detailSnapshot = queryClient.getQueryData<ArticleDetailCache>(["article", article.id]);
 			const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
 			const foldersSnapshot = queryClient.getQueryData<FoldersCache>(["folders"]);
+			const digestDetailsSnapshots = queryClient.getQueriesData<DigestDetail>({ queryKey: ["digest-detail"] });
+			const digestsSnapshot = queryClient.getQueryData<DigestsCache>(["digests"]);
 			const prevRetained = retainedArticle;
 
-			if (isUnreadFiltered && selectedArticleId === article.id) {
+			const feedType =
+				"feed_type" in article && article.feed_type
+					? article.feed_type
+					: feedsRef.current.find((f) => f.id === article.feed_id)?.type;
+
+			if (isUnreadFiltered && !isDigestMode && selectedArticleId === article.id && "guid" in article) {
 				const idx = computeRetainedArticleIndex(articles, article.id, true);
 				setRetainedArticle({
 					scopeKey: listScopeKey,
@@ -1061,11 +1282,12 @@ export function App() {
 			queryClient.setQueryData<ArticleDetailCache>(["article", article.id], (old) =>
 				old ? { article: { ...old.article, is_read: nextIsRead, read_at: nowSec } } : old,
 			);
+			patchArticleInDigestCaches(article.id, { is_read: nextIsRead });
 			adjustFeedAndFolderCounts({
 				feedId: article.feed_id,
 				unreadDelta: nextIsRead ? -1 : 1,
-				isHighScore: (article.ai_score ?? 0) >= 4,
-				isNewsletter: article.feed_type === "newsletter",
+				isHighScore: isHighScoreArticle(article),
+				isNewsletter: feedType === "newsletter",
 			});
 
 			try {
@@ -1076,6 +1298,10 @@ export function App() {
 				for (const [key, data] of articlesSnapshots) {
 					queryClient.setQueryData(key, data);
 				}
+				for (const [key, data] of digestDetailsSnapshots) {
+					queryClient.setQueryData(key, data);
+				}
+				queryClient.setQueryData(["digests"], digestsSnapshot);
 				queryClient.setQueryData(["article", article.id], detailSnapshot);
 				queryClient.setQueryData(["feeds"], feedsSnapshot);
 				queryClient.setQueryData(["folders"], foldersSnapshot);
@@ -1087,26 +1313,30 @@ export function App() {
 			queryClient,
 			retainedArticle,
 			isUnreadFiltered,
+			isDigestMode,
 			selectedArticleId,
 			articles,
 			listScopeKey,
 			patchArticlesInCaches,
+			patchArticleInDigestCaches,
 			adjustFeedAndFolderCounts,
 			notify,
 		],
 	);
 
 	const handleToggleStar = useCallback(
-		async (article: ArticleSummary | ArticleDetail) => {
+		async (article: ArticleSummary | ArticleDetail | DigestHydratedArticle) => {
 			const nextStarred = !article.is_starred;
 			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
 			const detailSnapshot = queryClient.getQueryData<ArticleDetailCache>(["article", article.id]);
 			const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
+			const digestDetailsSnapshots = queryClient.getQueriesData<DigestDetail>({ queryKey: ["digest-detail"] });
 
 			patchArticlesInCaches((item) => (item.id === article.id ? { ...item, is_starred: nextStarred } : item));
 			queryClient.setQueryData<ArticleDetailCache>(["article", article.id], (old) =>
 				old ? { article: { ...old.article, is_starred: nextStarred } } : old,
 			);
+			patchArticleInDigestCaches(article.id, { is_starred: nextStarred });
 			adjustFeedAndFolderCounts({
 				feedId: article.feed_id,
 				starredDelta: nextStarred ? 1 : -1,
@@ -1123,12 +1353,91 @@ export function App() {
 				for (const [key, data] of articlesSnapshots) {
 					queryClient.setQueryData(key, data);
 				}
+				for (const [key, data] of digestDetailsSnapshots) {
+					queryClient.setQueryData(key, data);
+				}
 				queryClient.setQueryData(["article", article.id], detailSnapshot);
 				queryClient.setQueryData(["feeds"], feedsSnapshot);
 				notify(err instanceof Error ? `收藏操作失败：${err.message}` : "收藏操作失败，已恢复状态", "error");
 			}
 		},
-		[queryClient, patchArticlesInCaches, adjustFeedAndFolderCounts, notify, selection],
+		[queryClient, patchArticlesInCaches, patchArticleInDigestCaches, adjustFeedAndFolderCounts, notify, selection],
+	);
+
+	const handleSummarizeArticle = useCallback(
+		async (mode: ArticleSummarizeMode = "standard") => {
+			const targetId = selectedArticleId;
+			if (!targetId) return;
+			try {
+				const { summary } = await api.summarizeArticle(targetId, mode);
+				queryClient.setQueryData<ArticleDetailCache>(["article", targetId], (old) => {
+					if (!old) return old;
+					return {
+						article: {
+							...old.article,
+							title_zh: summary.title_zh ?? old.article.title_zh,
+							ai_tldr: summary.tldr,
+							ai_points: summary.points,
+							ai_tags: summary.tags,
+							ai_score: summary.score,
+							ai_score_100: summary.score_100 !== undefined ? summary.score_100 : old.article.ai_score_100,
+							ai_content_type:
+								summary.content_type !== undefined ? summary.content_type : old.article.ai_content_type,
+							ai_meta: summary.meta !== undefined ? summary.meta : old.article.ai_meta,
+							ai_status: "done",
+							ai_error: null,
+						},
+					};
+				});
+				patchArticlesInCaches((item) =>
+					item.id === targetId
+						? {
+								...item,
+								title_zh: summary.title_zh ?? item.title_zh,
+								ai_tldr: summary.tldr,
+								ai_points: summary.points,
+								ai_tags: summary.tags,
+								ai_score: summary.score,
+								ai_score_100: summary.score_100 !== undefined ? summary.score_100 : item.ai_score_100,
+								ai_content_type:
+									summary.content_type !== undefined ? summary.content_type : item.ai_content_type,
+								ai_meta: summary.meta !== undefined ? summary.meta : item.ai_meta,
+								ai_status: "done",
+								ai_error: null,
+							}
+						: item,
+				);
+				queryClient.setQueriesData<DigestDetail>({ queryKey: ["digest-detail"] }, (old) => {
+					if (!old?.articles) return old;
+					let changed = false;
+					const nextArticles = old.articles.map((a) => {
+						if (a.id !== targetId) return a;
+						changed = true;
+						return {
+							...a,
+							title_zh: summary.title_zh ?? a.title_zh,
+							ai_tldr: summary.tldr,
+							ai_tags: summary.tags,
+							ai_score: summary.score,
+							ai_score_100: summary.score_100 !== undefined ? summary.score_100 : a.ai_score_100,
+							ai_content_type: summary.content_type !== undefined ? summary.content_type : a.ai_content_type,
+							ai_meta: summary.meta !== undefined ? summary.meta : a.ai_meta,
+						};
+					});
+					return changed ? { ...old, articles: nextArticles } : old;
+				});
+				notify(mode === "deep" ? "深度拆解已生成" : "AI 摘要已更新");
+				queryClient.invalidateQueries({ queryKey: ["feeds"] });
+				queryClient.invalidateQueries({ queryKey: ["feed-health"] });
+				queryClient.invalidateQueries({ queryKey: ["settings"] });
+			} catch (err) {
+				notify(
+					err instanceof Error ? err.message : "AI 摘要失败（请检查 Workers AI 或外部密钥）",
+					"error",
+				);
+			}
+		},
+		[selectedArticleId, queryClient, patchArticlesInCaches, notify],
 	);
 
 	const handleToggleDislike = useCallback(
@@ -1241,7 +1550,7 @@ export function App() {
 
 		// Optimistically mark matching articles in current view as read
 		setRetainedArticle(null);
-		const currentKey = ["articles", selection, trimmedDebouncedSearch, unreadOnly];
+		const currentKey = ["articles", selection, trimmedDebouncedSearch, unreadOnly, sortMode];
 		queryClient.setQueryData<ArticlesInfiniteData>(currentKey, (old) => {
 			if (!old?.pages) return old;
 			return {
@@ -1375,6 +1684,7 @@ export function App() {
 		retainedArticle,
 		trimmedDebouncedSearch,
 		unreadOnly,
+		sortMode,
 		adjustFeedAndFolderCounts,
 		listTitle,
 		notify,
@@ -1410,23 +1720,85 @@ export function App() {
 		window.addEventListener("pointerup", onPointerUp);
 	}, [sidebarCollapsed]);
 
-	// Open an article directly from DigestView (in-app navigation)
+	const handleSelectDigestDate = useCallback((date: string) => {
+		const nextSelection: NavSelection = { kind: "view", view: "digest", digestDate: date };
+		const nextPath = buildRoutePath(nextSelection, null, date);
+		setSelection(nextSelection);
+		setSelectedArticleId(null);
+		if (nextPath !== window.location.pathname) {
+			pushHistoryEntry({ __cfRss: true, layer: "list", inApp: true }, nextPath);
+		}
+	}, []);
+
+	// Open an article directly from DigestView (preserves /digest/:date/articles/:id and auto-marks read)
 	const handleOpenDigestArticle = useCallback(
-		(articleId: string) => {
-			const targetSelection: NavSelection = { kind: "view", view: "all" };
-			const nextPath = buildRoutePath(targetSelection, articleId);
+		async (articleId: string, digestDate?: string, options?: { replace?: boolean }) => {
+			const targetDate = digestDate || activeDigestDate || undefined;
+			const targetSelection: NavSelection = {
+				kind: "view",
+				view: "digest",
+				...(targetDate ? { digestDate: targetDate } : {}),
+			};
+			const nextPath = buildRoutePath(targetSelection, articleId, targetDate);
+			const currentState = getCurrentHistoryState();
+			const isOpeningFromDigest = !selectedArticleId;
+			const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 768;
+
 			setSelection(targetSelection);
-			setUnreadOnly(true);
 			setRetainedArticle(null);
 			setInstantSwitch(false);
-			pushHistoryEntry({ __cfRss: true, layer: "article", inApp: true }, nextPath);
-			if (typeof window !== "undefined" && window.innerWidth < 768) {
+
+			if (isOpeningFromDigest && !options?.replace) {
+				pushHistoryEntry({ __cfRss: true, layer: "article", inApp: true }, nextPath);
+			} else {
+				replaceHistoryEntry(
+					{
+						__cfRss: true,
+						layer: "article",
+						...(currentState?.inApp ? { inApp: true as const } : {}),
+					},
+					nextPath,
+				);
+			}
+
+			if (isOpeningFromDigest && isMobileViewport) {
 				runViewTransition(() => setSelectedArticleId(articleId), "vt-forward");
 			} else {
 				setSelectedArticleId(articleId);
 			}
+
+			const digestArticle = digestDetailQuery.data?.articles.find((a) => a.id === articleId);
+			const cachedDetail = queryClient.getQueryData<ArticleDetailCache>(["article", articleId])?.article;
+			const known = digestArticle ?? cachedDetail;
+
+			if (known) {
+				if (!known.is_read) {
+					const feedType =
+						"feed_type" in known && known.feed_type
+							? known.feed_type
+							: feedsRef.current.find((f) => f.id === known.feed_id)?.type;
+					await markArticleReadOptimistically({
+						id: known.id,
+						feed_id: known.feed_id,
+						ai_score: known.ai_score,
+						is_boosted: known.is_boosted,
+						feed_type: feedType,
+					});
+				}
+			} else {
+				try {
+					await api.updateArticle(articleId, { is_read: true });
+					queryClient.invalidateQueries({ queryKey: ["feeds"] });
+					queryClient.invalidateQueries({ queryKey: ["folders"] });
+					queryClient.invalidateQueries({ queryKey: ["digests"] });
+					queryClient.invalidateQueries({ queryKey: ["digest-detail"] });
+					queryClient.invalidateQueries({ queryKey: ["article", articleId] });
+				} catch {
+					// Ignore non-blocking fallback error
+				}
+			}
 		},
-		[],
+		[activeDigestDate, selectedArticleId, digestDetailQuery.data?.articles, queryClient, markArticleReadOptimistically],
 	);
 
 	// Global keyboard triage shortcuts & rapid-switch rhythm gate
@@ -1491,7 +1863,7 @@ export function App() {
 					handleClearSearch();
 					return;
 				}
-				if (selectedArticleId && typeof window !== "undefined" && window.innerWidth < 768) {
+				if (selectedArticleId && (isDigestMode || (typeof window !== "undefined" && window.innerWidth < 768))) {
 					e.preventDefault();
 					handleBackToList();
 				}
@@ -1504,6 +1876,33 @@ export function App() {
 					refreshSingleMutation.mutate(selection.feedId);
 				} else {
 					void handleRefreshAll();
+				}
+				return;
+			}
+
+			// Support article reading shortcuts while reading an article opened from DigestView
+			if (isDigestMode && selectedArticleId) {
+				const activeDigestArticle = articleDetailQuery.data?.article ?? null;
+				const digestItems = digestDetailQuery.data?.articles ?? [];
+				const dIdx = digestItems.findIndex((a) => a.id === selectedArticleId);
+				if (e.key === "j" && !e.shiftKey && dIdx >= 0 && dIdx < digestItems.length - 1) {
+					e.preventDefault();
+					void handleOpenDigestArticle(digestItems[dIdx + 1].id, activeDigestDate ?? undefined, { replace: true });
+				} else if (e.key === "k" && !e.shiftKey && dIdx > 0) {
+					e.preventDefault();
+					void handleOpenDigestArticle(digestItems[dIdx - 1].id, activeDigestDate ?? undefined, { replace: true });
+				} else if (e.key === "m" && !e.shiftKey && activeDigestArticle) {
+					e.preventDefault();
+					void handleToggleRead(activeDigestArticle);
+				} else if (e.key === "s" && !e.shiftKey && activeDigestArticle) {
+					e.preventDefault();
+					void handleToggleStar(activeDigestArticle);
+				} else if (e.key === "x" && !e.shiftKey && activeDigestArticle) {
+					e.preventDefault();
+					void handleToggleDislike(activeDigestArticle);
+				} else if (e.key === "o" && !e.shiftKey && activeDigestArticle?.url) {
+					e.preventDefault();
+					window.open(activeDigestArticle.url, "_blank", "noopener,noreferrer");
 				}
 				return;
 			}
@@ -1563,15 +1962,19 @@ export function App() {
 		return () => window.removeEventListener("keydown", onKeyDown);
 	}, [
 		isFullWidthView,
+		isDigestMode,
 		isUnreadView,
 		articles,
 		selectedArticleId,
 		articleDetailQuery.data,
+		digestDetailQuery.data?.articles,
+		activeDigestDate,
 		selection,
 		searchInput,
 		handleClearSearch,
 		handleBackToList,
 		handleSelectArticle,
+		handleOpenDigestArticle,
 		handleToggleRead,
 		handleToggleStar,
 		handleToggleDislike,
@@ -1656,7 +2059,7 @@ export function App() {
 		<div className="flex h-full w-full overflow-hidden">
 			{/* Desktop Sidebar (collapsible) */}
 			{!sidebarCollapsed && <div className="hidden h-full md:block">{renderSidebar(false)}</div>}
-			{sidebarCollapsed && isFullWidthView && (
+			{sidebarCollapsed && isFullWidthView && !selectedArticleId && (
 				<div className="hidden h-full shrink-0 flex-col items-center border-r border-stone-200/80 bg-stone-100/80 pt-3 md:flex md:w-12 dark:border-stone-800/80 dark:bg-stone-900/90">
 					<button
 						type="button"
@@ -1706,14 +2109,161 @@ export function App() {
 
 			{/* Main Content Area */}
 			{isDigestMode ? (
-				<DigestView
-					digests={digestsQuery.data?.digests ?? []}
-					isLoading={digestsQuery.isLoading}
-					isGenerating={generateDigestMutation.isPending}
-					onGenerate={() => generateDigestMutation.mutate()}
-					onOpenMobileMenu={() => openOverlay("drawer")}
-					onOpenArticle={handleOpenDigestArticle}
-				/>
+				selectedArticleId ? (
+					<div
+						onTouchStart={(e) => {
+							const touch = e.touches[0];
+							if (touch && touch.clientX <= 28) {
+								readerTouchStartRef.current = { x: touch.clientX, y: touch.clientY };
+							} else {
+								readerTouchStartRef.current = null;
+							}
+						}}
+						onTouchEnd={(e) => {
+							const start = readerTouchStartRef.current;
+							readerTouchStartRef.current = null;
+							if (!start || !selectedArticleId) return;
+							if (typeof window !== "undefined" && window.innerWidth >= 768) return;
+							const touch = e.changedTouches[0];
+							if (!touch) return;
+							const dx = touch.clientX - start.x;
+							const dy = Math.abs(touch.clientY - start.y);
+							if (dx >= 64 && dy < 48) {
+								handleBackToList();
+							}
+						}}
+						className="flex min-w-0 flex-1 flex-col overflow-hidden"
+					>
+						{(() => {
+							const digestItems = digestDetailQuery.data?.articles ?? [];
+							const currentIndex = digestItems.findIndex((a) => a.id === selectedArticleId);
+							const hasPrev = currentIndex > 0;
+							const hasNext = currentIndex >= 0 && currentIndex < digestItems.length - 1;
+							const prevItem = hasPrev ? digestItems[currentIndex - 1] : null;
+							const nextItem = hasNext ? digestItems[currentIndex + 1] : null;
+							const digestArticleError =
+								selectedArticleId && articleDetailQuery.isError
+									? articleDetailQuery.error instanceof Error
+										? articleDetailQuery.error.message
+										: "文章加载失败或已不存在"
+									: null;
+							const digestHeading =
+								digestDetailQuery.data?.content_json?.headline ||
+								digestDetailQuery.data?.meta?.lead_headline ||
+								digestDetailQuery.data?.title ||
+								(activeDigestDate ? `${activeDigestDate} 每日简报` : "每日简报");
+
+							return (
+								<>
+									{/* Desktop Return-to-Digest Breadcrumb Bar */}
+									<div className="hidden h-11 shrink-0 items-center justify-between gap-3 border-b border-stone-200/80 bg-stone-50/90 px-4 md:flex dark:border-stone-800/80 dark:bg-stone-900/70">
+										<div className="flex min-w-0 items-center gap-2.5">
+											<button
+												type="button"
+												onClick={handleBackToList}
+												className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-stone-200/90 bg-white px-2.5 text-xs font-semibold text-stone-700 shadow-2xs transition hover:border-orange-300 hover:bg-orange-50/60 hover:text-orange-700 active:scale-[0.97] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:border-orange-500/40 dark:hover:bg-orange-950/30 dark:hover:text-orange-300"
+											>
+												<ArrowLeft className="h-3.5 w-3.5" />
+												<span>返回简报{activeDigestDate ? ` (${activeDigestDate})` : ""}</span>
+											</button>
+											<span className="truncate text-xs text-stone-500 dark:text-stone-400">{digestHeading}</span>
+										</div>
+										<div className="flex shrink-0 items-center gap-2 text-[11px] text-stone-400 tabular-nums dark:text-stone-500">
+											{currentIndex >= 0 && (
+												<span>
+													第 {currentIndex + 1} / {digestItems.length} 篇
+												</span>
+											)}
+											<kbd className="rounded border border-stone-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-400">
+												Esc
+											</kbd>
+										</div>
+									</div>
+
+									<div className="flex min-h-0 flex-1 overflow-hidden">
+										<ArticleReader
+											article={articleDetailQuery.data?.article ?? null}
+											isLoading={articleDetailQuery.isLoading && Boolean(selectedArticleId)}
+											error={digestArticleError}
+											instantSwitch={instantSwitch}
+											prevArticle={
+												prevItem ? { id: prevItem.id, title: prevItem.title_zh || prevItem.title } : null
+											}
+											nextArticle={
+												nextItem
+													? {
+															id: nextItem.id,
+															title: nextItem.title_zh || nextItem.title,
+															feed_title: nextItem.feed_title,
+														}
+													: null
+											}
+											onSelectArticle={(id) => {
+												void handleOpenDigestArticle(id, activeDigestDate ?? undefined, { replace: true });
+											}}
+											onMarkReadAndNext={() => {
+												const active = articleDetailQuery.data?.article;
+												if (active && !active.is_read) {
+													void handleToggleRead(active);
+												}
+												if (nextItem) {
+													void handleOpenDigestArticle(nextItem.id, activeDigestDate ?? undefined, {
+														replace: true,
+													});
+												} else {
+													notify("已经是本期简报最后一篇");
+												}
+											}}
+											onSearchTag={(tag) => {
+												navigateToSelection({ kind: "view", view: "all" });
+												setSearchInput(tag);
+												setDebouncedSearch(tag);
+											}}
+											sidebarCollapsed={sidebarCollapsed}
+											onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+											onBack={handleBackToList}
+											hasPrev={hasPrev}
+											hasNext={hasNext}
+											onPrev={() =>
+												prevItem &&
+												void handleOpenDigestArticle(prevItem.id, activeDigestDate ?? undefined, { replace: true })
+											}
+											onNext={() =>
+												nextItem &&
+												void handleOpenDigestArticle(nextItem.id, activeDigestDate ?? undefined, { replace: true })
+											}
+											onToggleRead={handleToggleRead}
+											onToggleStar={handleToggleStar}
+											onToggleDislike={handleToggleDislike}
+											onSummarize={handleSummarizeArticle}
+											onArticleUpdated={invalidateAll}
+											onNotify={notify}
+										/>
+									</div>
+								</>
+							);
+						})()}
+					</div>
+				) : (
+					<DigestView
+						digests={digestsQuery.data?.digests ?? []}
+						selectedDate={activeDigestDate}
+						onSelectDate={handleSelectDigestDate}
+						digestDetail={digestDetailQuery.data ?? null}
+						isLoading={digestsQuery.isLoading}
+						isLoadingDetail={digestDetailQuery.isLoading}
+						isGenerating={generateDigestMutation.isPending}
+						isMarkingAllRead={markDigestReadMutation.isPending}
+						folders={foldersQuery.data?.folders ?? []}
+						defaultMinScore={Number(settingsQuery.data?.settings.digest_min_score) || 4}
+						onGenerate={(options) => generateDigestMutation.mutate(options)}
+						onMarkDigestRead={(date) => markDigestReadMutation.mutate(date)}
+						onToggleArticleRead={(article) => void handleToggleRead(article)}
+						onToggleArticleStar={(article) => void handleToggleStar(article)}
+						onOpenMobileMenu={() => openOverlay("drawer")}
+						onOpenArticle={(articleId, date) => void handleOpenDigestArticle(articleId, date)}
+					/>
+				)
 			) : isHealthMode ? (
 				<FeedHealthView
 					report={feedHealthQuery.data}
@@ -1757,6 +2307,8 @@ export function App() {
 							isUnreadView={isUnreadView}
 							unreadOnly={unreadOnly}
 							onToggleUnreadOnly={() => setUnreadOnly((v) => !v)}
+							sortMode={sortMode}
+							onSortModeChange={handleSortModeChange}
 							onMarkAllRead={handleMarkAllRead}
 							onRefreshCurrent={
 								selection.kind === "feed" ? () => refreshSingleMutation.mutate(selection.feedId) : undefined
@@ -1890,6 +2442,7 @@ export function App() {
 									onToggleRead={handleToggleRead}
 									onToggleStar={handleToggleStar}
 									onToggleDislike={handleToggleDislike}
+									onSummarize={handleSummarizeArticle}
 									onArticleUpdated={invalidateAll}
 									onNotify={notify}
 								/>
@@ -1977,7 +2530,13 @@ export function App() {
 					onBlur={resumeToastTimer}
 					className={`fixed right-4 bottom-20 left-4 z-50 flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs font-medium text-white shadow-lg ring-1 ring-black/10 sm:right-6 sm:bottom-6 sm:left-auto sm:max-w-md ${
 						toastPresence.state === "exiting" ? "anim-toast-exit" : "anim-toast-enter"
-					} ${activeToast.tone === "error" ? "bg-red-600" : "bg-stone-900 dark:bg-stone-800 dark:ring-white/10"}`}
+					} ${
+						activeToast.tone === "error"
+							? "bg-red-600"
+							: activeToast.tone === "warning"
+								? "bg-amber-600"
+								: "bg-stone-900 dark:bg-stone-800 dark:ring-white/10"
+					}`}
 				>
 					<span className="min-w-0 flex-1 leading-snug">{activeToast.msg}</span>
 					<div className="flex shrink-0 items-center gap-1.5">

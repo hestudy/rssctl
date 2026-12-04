@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { parseHTML } from "linkedom";
 import { describe, expect, it } from "vitest";
 import {
@@ -13,20 +13,42 @@ import {
 	computeRetainedArticleIndex,
 	resolveVisibleArticles,
 } from "../src/react-app/lib/article-list";
+import { renderInline } from "../src/react-app/lib/markdown";
 import {
 	buildRoutePath,
 	isAppHistoryState,
 	isSameSelection,
 	parseRoutePath,
 } from "../src/react-app/lib/navigation";
-import type { ArticleSummary, Feed, FilterRule, Folder } from "../src/shared/types";
+import type {
+	ArticleDetail,
+	ArticleSummary,
+	DigestDetail,
+	DigestRecord,
+	Feed,
+	FeedHealthResponse,
+	FilterRule,
+	Folder,
+} from "../src/shared/types";
 import app from "../src/worker/app";
 import { isFastNewsFolderName, mergeFeedsWithUnreadCounts } from "../src/worker/routes/feeds";
-import { buildSummarySystemPrompt } from "../src/worker/services/ai";
+import {
+	buildDigestFallbackContent,
+	buildSummarySystemPrompt,
+	computeCalibratedScore,
+	curateDigestCandidates,
+	detectRecentDuplicateCoverage,
+	generateDailyDigest,
+	parseAiMeta,
+	parseDigestContent,
+	parseDigestMeta,
+	renderDigestMarkdownFromContent,
+	resolveDigestWindow,
+} from "../src/worker/services/ai";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
 import { evaluateFilterRules, splitKeywords, validateRulePattern } from "../src/worker/services/filter-rules";
 import { isBlockedOrErrorPage } from "../src/worker/services/fulltext";
-import { computeFeedHealthMetrics } from "../src/worker/services/maintenance";
+import { buildScoreDistribution, computeFeedHealthMetrics } from "../src/worker/services/maintenance";
 import {
 	clampFetchIntervalMin,
 	computeErrorBackoffMin,
@@ -39,11 +61,20 @@ import {
 import {
 	countEffectiveWords,
 	createExcerpt,
+	decodeHtmlEntities,
 	extractTranslatableParagraphs,
+	htmlToLlmContext,
 	needsTitleTranslation,
 	sanitizeHtml,
 } from "../src/worker/services/sanitizer";
-import { parseBoundedInt, parseNonNegativeInt } from "../src/worker/services/settings";
+import {
+	getDateKeyInTimeZone,
+	normalizeDigestTimezone,
+	normalizeSummaryFocus,
+	normalizeSummaryStyle,
+	parseBoundedInt,
+	parseNonNegativeInt,
+} from "../src/worker/services/settings";
 
 describe("RSS / Atom / JSON Feed parser", () => {
 	it("parses RSS 2.0 feed", () => {
@@ -903,6 +934,9 @@ describe("Feed and folder unread aggregation", () => {
 				ai_points_json TEXT,
 				ai_tags_json TEXT,
 				ai_score INTEGER,
+				ai_score_100 INTEGER,
+				ai_content_type TEXT,
+				ai_meta_json TEXT,
 				ai_status TEXT NOT NULL DEFAULT 'pending',
 				ai_error TEXT,
 				is_read INTEGER NOT NULL DEFAULT 0,
@@ -1112,5 +1146,885 @@ describe("Feed and folder unread aggregation", () => {
 		expect(await fetchIds("view=high-score&unreadOnly=true")).toEqual(["hs-boosted", "hs-unread"]);
 		expect(await fetchIds("view=newsletters&unreadOnly=true")).toEqual(["nl-unread"]);
 		expect(await fetchIds("view=starred&unreadOnly=true")).toEqual(["st-unread"]);
+	});
+});
+
+describe("LLM context preprocessing (htmlToLlmContext & decodeHtmlEntities)", () => {
+	it("preserves headings, blockquotes, lists, decodes named & numeric entities, and collapses >300-char code blocks", () => {
+		const longCode = Array.from({ length: 18 }, (_, i) => `const workerStep${i} = await step.do("step-${i}", run);`).join(
+			"\n",
+		);
+		expect(longCode.length).toBeGreaterThan(300);
+
+		const html = `
+			<article>
+				<h1>Cloudflare Workers &amp; D1 &mdash; Latency Report &#8217;26 &#x2014; Deep Dive</h1>
+				<p>Short intro with &ldquo;quoted&rdquo; text &hellip; and &nbsp; spaces.</p>
+				<blockquote><p>Tail latency dropped by 42% after moving hot indexes to covering scans.</p></blockquote>
+				<h3>Short Code Example</h3>
+				<pre><code class="language-ts">const x = 1 &lt; 2 &amp;&amp; 3 &gt; 2;</code></pre>
+				<h3>Long Benchmark Script</h3>
+				<pre><code class="language-typescript">${longCode}</code></pre>
+				<ul><li>First concrete finding</li><li>Second concrete finding</li></ul>
+				<footer><p>You are receiving this email because you subscribed. Click here to unsubscribe at any time.</p></footer>
+			</article>
+		`;
+
+		const ctx = htmlToLlmContext(html, 9000);
+		expect(ctx).toContain("## Cloudflare Workers & D1 — Latency Report ’26 — Deep Dive");
+		expect(ctx).toContain("> Tail latency dropped by 42% after moving hot indexes to covering scans.");
+		expect(ctx).toContain("```ts\nconst x = 1 < 2 && 3 > 2;\n```");
+		expect(ctx).toContain("[Code: typescript, ~18 lines]");
+		expect(ctx).not.toContain("workerStep10");
+		expect(ctx).toContain("- First concrete finding");
+		expect(ctx).toContain("“quoted” text …");
+		expect(ctx).not.toContain("unsubscribe");
+
+		// Single-pass decoding: &amp;lt; decodes to &lt;, never double-decoded into <
+		expect(decodeHtmlEntities("&amp;lt;script&amp;gt; &#8217; &#x2014; &mdash;")).toBe("&lt;script&gt; ’ — —");
+	});
+
+	it("applies Head + omitted Heading Outline + Tail budgeting when content exceeds maxChars", () => {
+		const intro = `<p>INTRODUCTION_ANCHOR: ${"Opening benchmark context and architecture summary. ".repeat(18)}</p>`;
+		const middle = `
+			<h2>Middle Section One: Storage Engine Internals</h2>
+			<p>${"Detailed middle body paragraph about B-tree page layouts and write amplification. ".repeat(22)}</p>
+			<h3>Middle Section Two: Query Planner Tradeoffs</h3>
+			<p>${"More middle body details about covering indexes and lock contention. ".repeat(22)}</p>
+		`;
+		const conclusion = `<h2>Final Conclusion</h2><p>CONCLUSION_ANCHOR: Production p99 dropped from 180ms to 24ms with zero downtime.</p>`;
+
+		const ctx = htmlToLlmContext(`${intro}${middle}${conclusion}`, 1200);
+		expect(ctx.length).toBeLessThanOrEqual(1200);
+		expect(ctx).toContain("INTRODUCTION_ANCHOR");
+		expect(ctx).toContain("CONCLUSION_ANCHOR");
+		expect(ctx).toContain("Middle Section");
+	});
+});
+
+describe("Calibrated AI scoring, prompt craft & 48h novelty deduplication", () => {
+	it("computes calibrated score_100 and 1-5 tiers from 3-axis subscores and hard-caps promotional/avoid topics", () => {
+		// Baseline ordinary tech post (no profile): depth=1, novelty=1 -> 20 + 20 + 11 = 51 -> 3★ (breaks score-4 collapse!)
+		const baseline = computeCalibratedScore({ subscores: { depth: 1, novelty: 1 }, hasProfile: false });
+		expect(baseline.score_100).toBe(51);
+		expect(baseline.score).toBe(3);
+
+		// Strong engineering piece: depth=2, novelty=1 -> 20 + 40 + 11 = 71 -> 4★
+		const solid = computeCalibratedScore({ subscores: { depth: 2, novelty: 1 }, hasProfile: false });
+		expect(solid.score_100).toBe(71);
+		expect(solid.score).toBe(4);
+
+		// Landmark primary-source deep dive: depth=3, novelty=2 -> 20 + 60 + 22 = 100 -> 5★
+		const landmark = computeCalibratedScore({ subscores: { depth: 3, novelty: 2 }, hasProfile: false });
+		expect(landmark.score_100).toBe(100);
+		expect(landmark.score).toBe(5);
+
+		// With user profile (3-axis): depth=2, novelty=2, relevance=3 -> 14 + 34 + 20 + 27 = 95 -> 5★
+		const aligned = computeCalibratedScore({
+			subscores: { depth: 2, novelty: 2, relevance: 3 },
+			hasProfile: true,
+		});
+		expect(aligned.score_100).toBe(95);
+		expect(aligned.score).toBe(5);
+		expect(aligned.subscores).toEqual({ depth: 2, novelty: 2, relevance: 3 });
+
+		// Hard cap <= 2★ when promotional flag is present, even with max subscores
+		const promo = computeCalibratedScore({
+			subscores: { depth: 3, novelty: 2, relevance: 3 },
+			flags: ["promotional"],
+			hasProfile: true,
+		});
+		expect(promo.score).toBeLessThanOrEqual(2);
+		expect(promo.score_100).toBeLessThanOrEqual(45);
+
+		// Hard cap <= 2★ when avoidTopicHit is triggered, even with max subscores
+		const avoided = computeCalibratedScore({
+			subscores: { depth: 3, novelty: 2, relevance: 3 },
+			avoidTopicHit: true,
+			hasProfile: true,
+		});
+		expect(avoided.score).toBeLessThanOrEqual(2);
+		expect(avoided.score_100).toBeLessThanOrEqual(45);
+
+		// Novelty penalty adds duplicate_coverage flag and lowers score
+		const dup = computeCalibratedScore({
+			subscores: { depth: 2, novelty: 1 },
+			noveltyPenalty: 22,
+			hasProfile: false,
+		});
+		expect(dup.flags).toContain("duplicate_coverage");
+		expect(dup.score_100).toBe(49);
+		expect(dup.score).toBe(2);
+	});
+
+	it("omits literal score-4 anchor and injects summary_style, summary_focus, deep lens, and few-shot anchors", () => {
+		const defaultPrompt = buildSummarySystemPrompt("zh-CN", "", "");
+		expect(defaultPrompt).not.toMatch(/"score"\s*:\s*4/);
+		expect(defaultPrompt).not.toContain("Personal Reader Profile");
+		expect(defaultPrompt).toContain("Style = sharp");
+		expect(defaultPrompt).toContain("本文介绍了");
+
+		const customizedPrompt = buildSummarySystemPrompt("zh-CN", "Rust, Cloudflare Workers", "加密货币", {
+			summaryStyle: "deep",
+			summaryFocus: "关注性能基准与架构权衡",
+			mode: "deep",
+			starredExamples: ["How Cloudflare Built D1 Read Replication"],
+			dislikedExamples: ["10 Shocking AI Tools You Need Today"],
+		});
+		expect(customizedPrompt).toContain("Personal Reader Profile");
+		expect(customizedPrompt).toContain("Style = deep");
+		expect(customizedPrompt).toContain("关注性能基准与架构权衡");
+		expect(customizedPrompt).toContain("Deep Critique Lens");
+		expect(customizedPrompt).toContain("How Cloudflare Built D1 Read Replication");
+		expect(customizedPrompt).toContain("10 Shocking AI Tools You Need Today");
+		expect(customizedPrompt).not.toMatch(/"score"\s*:\s*4/);
+	});
+
+	it("detects 48h duplicate coverage across Chinese and English titles/entities while sparing deeper primary pieces", () => {
+		const recentArticles = [
+			{
+				id: "r-zh",
+				title: "OpenAI 正式发布 GPT-5 模型，大幅降低推理延迟",
+				entities: ["OpenAI", "GPT-5"],
+				ai_score: 4,
+				ai_score_100: 76,
+				fetched_at: 1_700_000_000,
+			},
+			{
+				id: "r-en",
+				title: "Cloudflare launches D1 global read replication in open beta",
+				url: "https://blog.cloudflare.com/d1-read-replication",
+				entities: ["Cloudflare", "D1"],
+				ai_score: 4,
+				ai_score_100: 80,
+				fetched_at: 1_700_000_100,
+			},
+		];
+
+		// Chinese rehash of the same story
+		const zhDup = detectRecentDuplicateCoverage(
+			{
+				id: "cand-zh",
+				title: "重磅：OpenAI 正式发布 GPT-5 模型，推理延迟大幅下降",
+				entities: ["OpenAI", "GPT-5"],
+				fetched_at: 1_700_003_600,
+				baseScore100: 68,
+				noveltySubscore: 1,
+			},
+			recentArticles,
+		);
+		expect(zhDup.isDuplicate).toBe(true);
+		expect(zhDup.matchedArticleId).toBe("r-zh");
+		expect(zhDup.penalty).toBeGreaterThanOrEqual(12);
+
+		// English rehash of the same story
+		const enDup = detectRecentDuplicateCoverage(
+			{
+				id: "cand-en",
+				title: "Cloudflare announces D1 global read replication beta",
+				entities: ["Cloudflare", "D1"],
+				fetched_at: 1_700_004_000,
+				baseScore100: 70,
+				noveltySubscore: 1,
+			},
+			recentArticles,
+		);
+		expect(enDup.isDuplicate).toBe(true);
+		expect(enDup.matchedArticleId).toBe("r-en");
+		expect(enDup.penalty).toBeGreaterThanOrEqual(12);
+
+		// Canonical URL match with utm query params -> max penalty
+		const urlDup = detectRecentDuplicateCoverage(
+			{
+				id: "cand-url",
+				title: "Completely Rewritten Headline",
+				url: "https://blog.cloudflare.com/d1-read-replication/?utm_source=hn&ref=rss",
+				fetched_at: 1_700_005_000,
+				baseScore100: 72,
+			},
+			recentArticles,
+		);
+		expect(urlDup.isDuplicate).toBe(true);
+		expect(urlDup.penalty).toBe(22);
+
+		// Strictly deeper primary-source piece (novelty=2, base >= recent + 12) is NOT penalized over shallow blurb
+		const primaryPiece = detectRecentDuplicateCoverage(
+			{
+				id: "cand-primary",
+				title: "OpenAI 正式发布 GPT-5 模型：系统架构与基准测试深度解析",
+				entities: ["OpenAI", "GPT-5"],
+				fetched_at: 1_700_006_000,
+				baseScore100: 92,
+				noveltySubscore: 2,
+			},
+			recentArticles,
+		);
+		expect(primaryPiece.isDuplicate).toBe(false);
+		expect(primaryPiece.penalty).toBe(0);
+
+		// Unrelated story is unaffected
+		const unrelated = detectRecentDuplicateCoverage(
+			{
+				id: "cand-other",
+				title: "SQLite 3.50 introduces new query optimizer hints",
+				entities: ["SQLite"],
+				fetched_at: 1_700_006_000,
+				baseScore100: 74,
+			},
+			recentArticles,
+		);
+		expect(unrelated.isDuplicate).toBe(false);
+	});
+});
+
+describe("Digest curation, windowing, structured rendering & deterministic fallback", () => {
+	it("enforces per-feed cap, deduplicates overlapping stories, and prioritizes core/boosted/focus items", () => {
+		const noisyTitles = [
+			"Kubernetes Horizontal Pod Autoscaler v3 Architecture",
+			"PostgreSQL Vacuum Freeze Memory Tuning Guide",
+			"WebAssembly Garbage Collection Spec Reaches Milestone",
+			"Linux Kernel eBPF Zero-Copy Socket Routing",
+			"Rust Async Trait Stabilization Roadmap Overview",
+		];
+		const candidates = [
+			// 5 distinct articles from a single noisy feed (daily cap = 3)
+			...noisyTitles.map((title, idx) => ({
+				id: `noisy-${idx}`,
+				feed_id: "feed-noisy",
+				title,
+				title_zh: null,
+				url: `https://noisy.example.com/post-${idx}`,
+				published_at: 1_700_000_000 + idx * 60,
+				excerpt: "excerpt",
+				ai_tldr: `TLDR ${idx}`,
+				ai_tags_json: JSON.stringify(["Systems"]),
+				ai_score: 4,
+				ai_score_100: 78 - idx,
+				ai_content_type: "engineering",
+				feed_title: "Noisy Tech",
+				feed_tier: "normal",
+				feed_type: "rss",
+			})),
+			// Core-tier high-score primary piece
+			{
+				id: "core-1",
+				feed_id: "feed-core",
+				title: "Cloudflare Workers RPC Benchmarks",
+				title_zh: "Cloudflare Workers RPC 性能基准测试",
+				url: "https://core.example.com/workers-rpc",
+				published_at: 1_700_000_200,
+				excerpt: "excerpt",
+				ai_tldr: "实测 RPC 延迟下降 40%",
+				ai_tags_json: JSON.stringify(["Cloudflare", "Workers"]),
+				ai_score: 5,
+				ai_score_100: 88,
+				ai_content_type: "engineering",
+				ai_meta_json: JSON.stringify({ entities: ["Cloudflare", "Workers"] }),
+				feed_title: "Core Blog",
+				feed_tier: "core",
+				feed_type: "rss",
+			},
+			// Near-duplicate coverage of core-1 from another feed -> should merge into core-1.merged_siblings
+			{
+				id: "dup-1",
+				feed_id: "feed-other",
+				title: "Cloudflare Workers RPC 性能基准测试解读",
+				title_zh: null,
+				url: "https://other.example.com/workers-rpc-recap",
+				published_at: 1_700_000_300,
+				excerpt: "excerpt",
+				ai_tldr: "转载解读 Workers RPC 测试",
+				ai_tags_json: JSON.stringify(["Cloudflare"]),
+				ai_score: 4,
+				ai_score_100: 72,
+				ai_content_type: "news",
+				ai_meta_json: JSON.stringify({ entities: ["Cloudflare", "Workers"] }),
+				feed_title: "Other News",
+				feed_tier: "normal",
+				feed_type: "rss",
+			},
+		];
+
+		const daily = curateDigestCandidates(candidates, { editionType: "daily", focusTopic: "Workers" });
+		expect(daily.droppedByFeedCap).toBe(2);
+		expect(daily.mergedDuplicates).toBe(1);
+		expect(daily.items[0].id).toBe("core-1");
+		expect(daily.items[0].ref).toBe("A1");
+		expect(daily.items[0].merged_siblings).toHaveLength(1);
+		expect(daily.items[0].merged_siblings[0].id).toBe("dup-1");
+		expect(daily.items.filter((i) => i.feed_id === "feed-noisy")).toHaveLength(3);
+
+		// Weekly edition allows perFeedCap=5
+		const weekly = curateDigestCandidates(candidates, { editionType: "weekly" });
+		expect(weekly.items.filter((i) => i.feed_id === "feed-noisy")).toHaveLength(5);
+	});
+
+	it("resolves timezone-aware daily and ISO-week weekly digest windows accurately", () => {
+		// 2026-12-03T20:00:00Z == 2026-12-04 04:00:00 Asia/Shanghai
+		const nowMs = Date.UTC(2026, 11, 3, 20, 0, 0);
+		expect(getDateKeyInTimeZone("Asia/Shanghai", nowMs)).toBe("2026-12-04");
+		expect(getDateKeyInTimeZone("UTC", nowMs)).toBe("2026-12-03");
+
+		// Explicit past date in Asia/Shanghai: 2026-12-01 00:00:00..23:59:59 CST
+		// = 2026-11-30T16:00:00Z .. 2026-12-01T15:59:59Z
+		const pastDaily = resolveDigestWindow({ date: "2026-12-01", timeZone: "Asia/Shanghai" }, nowMs);
+		expect(pastDaily.digestDate).toBe("2026-12-01");
+		expect(pastDaily.editionType).toBe("daily");
+		expect(pastDaily.windowHours).toBe(24);
+		expect(pastDaily.windowStartSec).toBe(Math.floor(Date.UTC(2026, 10, 30, 16, 0, 0) / 1000));
+		expect(pastDaily.windowEndSec).toBe(Math.floor(Date.UTC(2026, 11, 1, 15, 59, 59) / 1000));
+
+		// Weekly edition produces ISO week key YYYY-Www and 168h window
+		const weekly = resolveDigestWindow({ editionType: "weekly", timeZone: "Asia/Shanghai" }, nowMs);
+		expect(weekly.digestDate).toBe("2026-W49");
+		expect(weekly.editionType).toBe("weekly");
+		expect(weekly.windowHours).toBe(168);
+		expect(weekly.windowEndSec - weekly.windowStartSec).toBeGreaterThanOrEqual(168 * 3600);
+	});
+
+	it("builds structured fallback content and renders H1-free Markdown with internal links", () => {
+		const items = [
+			{
+				ref: "A1",
+				id: "art-1",
+				title: "Deep Dive on D1",
+				title_zh: "D1 深入解析",
+				url: "https://blog.cloudflare.com/d1",
+				feed_title: "Cloudflare Blog",
+				ai_score: 5,
+				ai_score_100: 91,
+				ai_content_type: "engineering" as const,
+				ai_tldr: "D1 读副本上线，延迟降低 60%",
+				ai_points: ["**架构**：全球边缘只读副本"],
+				ai_tags: ["Cloudflare"],
+			},
+			{
+				ref: "A2",
+				id: "art-2",
+				title: "Vite 8 Release",
+				title_zh: "Vite 8 发布",
+				url: "https://vite.dev/blog/8",
+				feed_title: "Vite Blog",
+				ai_score: 4,
+				ai_score_100: 78,
+				ai_content_type: "release" as const,
+				ai_tldr: "Rolldown 默认启用，构建提速 4 倍",
+				ai_points: ["**性能**：冷构建耗时减少 75%"],
+				ai_tags: ["前端"],
+			},
+		];
+
+		const fallback = buildDigestFallbackContent(items, { digestDate: "2026-12-04", editionType: "daily" });
+		expect(fallback.headline).toContain("D1 深入解析");
+		expect(fallback.must_reads).toHaveLength(2);
+		expect(fallback.must_reads[0].article_id).toBe("art-1");
+
+		const articleMap = new Map(items.map((item) => [item.ref, item]));
+		const md = renderDigestMarkdownFromContent(fallback, articleMap, {
+			digestDate: "2026-12-04",
+			editionType: "daily",
+		});
+		// H1-free so DigestView never renders duplicate H1
+		expect(md).not.toMatch(/^#\s+/m);
+		expect(md).toContain("## 今日概览");
+		expect(md).toContain("## 今日必读");
+		expect(md).toContain("/digest/2026-12-04/articles/art-1");
+
+		// Round-trip parsers handle valid and malformed payloads safely
+		expect(parseDigestContent(JSON.stringify(fallback))?.headline).toBe(fallback.headline);
+		expect(parseDigestContent("not-json")).toBeNull();
+		expect(parseAiMeta(JSON.stringify({ subscores: { depth: 2, novelty: 1 }, verdict: "Solid" }))?.verdict).toBe("Solid");
+		expect(parseDigestMeta(JSON.stringify({ scanned_count: 10, feed_count: 3, curated_count: 2, window_hours: 24 }))?.scanned_count).toBe(10);
+	});
+});
+
+describe("Inline Markdown XSS/URL safety & dated digest navigation routes", () => {
+	it("formats bold/code/safe links and neutralizes raw HTML and unsafe URL schemes", () => {
+		const html = renderInline(
+			'**性能**：使用 `wrangler dev` 查看 [文章](/digest/2026-12-04/articles/a1) 和 [官网](https://example.com) <script>alert(1)</script> [恶意](javascript:alert(1)) [伪协议](data:text/html,xss)',
+		);
+		expect(html).toContain("<strong>性能</strong>");
+		expect(html).toContain("<code>wrangler dev</code>");
+		expect(html).toContain('<a href="/digest/2026-12-04/articles/a1">文章</a>');
+		expect(html).toContain('<a href="https://example.com" target="_blank" rel="noopener noreferrer">官网</a>');
+		expect(html).not.toContain("<script>");
+		expect(html).not.toContain("javascript:");
+		expect(html).not.toContain("data:text/html");
+	});
+
+	it("round-trips /digest/:date and /digest/:date/articles/:id routes cleanly", () => {
+		expect(parseRoutePath("/digest/2026-12-04")).toEqual({
+			selection: { kind: "view", view: "digest", digestDate: "2026-12-04" },
+			articleId: null,
+			digestDate: "2026-12-04",
+		});
+		expect(parseRoutePath("/digest/2026-W49/articles/art-7")).toEqual({
+			selection: { kind: "view", view: "digest", digestDate: "2026-W49" },
+			articleId: "art-7",
+			digestDate: "2026-W49",
+		});
+		expect(buildRoutePath({ kind: "view", view: "digest", digestDate: "2026-12-04" }, null)).toBe("/digest/2026-12-04");
+		expect(buildRoutePath({ kind: "view", view: "digest", digestDate: "2026-12-04" }, "art-7")).toBe(
+			"/digest/2026-12-04/articles/art-7",
+		);
+		expect(
+			isSameSelection(
+				{ kind: "view", view: "digest", digestDate: "2026-12-04" },
+				{ kind: "view", view: "digest", digestDate: "2026-12-03" },
+			),
+		).toBe(false);
+	});
+});
+
+describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=score, settings & feed health", () => {
+	async function resetFullV2Schema() {
+		const statements = [
+			`CREATE TABLE IF NOT EXISTS folders (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL UNIQUE,
+				sort_order INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch())
+			)`,
+			`CREATE TABLE IF NOT EXISTS feeds (
+				id TEXT PRIMARY KEY,
+				folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+				type TEXT NOT NULL DEFAULT 'rss' CHECK (type IN ('rss', 'newsletter')),
+				title TEXT NOT NULL,
+				feed_url TEXT NOT NULL UNIQUE,
+				site_url TEXT,
+				description TEXT,
+				icon_url TEXT,
+				etag TEXT,
+				last_modified TEXT,
+				fetch_interval_min INTEGER NOT NULL DEFAULT 30,
+				next_fetch_at INTEGER NOT NULL DEFAULT 0,
+				last_fetched_at INTEGER,
+				error_count INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT,
+				is_paused INTEGER NOT NULL DEFAULT 0,
+				fulltext_mode TEXT NOT NULL DEFAULT 'auto' CHECK (fulltext_mode IN ('auto', 'always', 'browser', 'off')),
+				ai_summary_enabled INTEGER NOT NULL DEFAULT 1,
+				auto_translate INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				tier TEXT NOT NULL DEFAULT 'normal' CHECK (tier IN ('core', 'normal', 'filter'))
+			)`,
+			`CREATE TABLE IF NOT EXISTS articles (
+				id TEXT PRIMARY KEY,
+				feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+				guid TEXT NOT NULL,
+				url TEXT,
+				title TEXT NOT NULL,
+				title_zh TEXT,
+				author TEXT,
+				published_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				fetched_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				excerpt TEXT NOT NULL DEFAULT '',
+				content_r2_key TEXT,
+				translation_r2_key TEXT,
+				raw_email_r2_key TEXT,
+				fulltext_status TEXT NOT NULL DEFAULT 'rss',
+				ai_tldr TEXT,
+				ai_points_json TEXT,
+				ai_tags_json TEXT,
+				ai_score INTEGER,
+				ai_score_100 INTEGER,
+				ai_content_type TEXT,
+				ai_meta_json TEXT,
+				ai_status TEXT NOT NULL DEFAULT 'pending',
+				ai_error TEXT,
+				is_read INTEGER NOT NULL DEFAULT 0,
+				is_starred INTEGER NOT NULL DEFAULT 0,
+				read_at INTEGER,
+				is_muted INTEGER NOT NULL DEFAULT 0,
+				is_boosted INTEGER NOT NULL DEFAULT 0,
+				is_disliked INTEGER NOT NULL DEFAULT 0,
+				matched_rule_id TEXT,
+				opened_at INTEGER,
+				UNIQUE (feed_id, guid)
+			)`,
+			`CREATE TABLE IF NOT EXISTS digests (
+				id TEXT PRIMARY KEY,
+				digest_date TEXT NOT NULL UNIQUE,
+				title TEXT NOT NULL,
+				content_md TEXT NOT NULL,
+				content_json TEXT,
+				meta_json TEXT,
+				article_ids_json TEXT NOT NULL DEFAULT '[]',
+				article_count INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch())
+			)`,
+			`CREATE TABLE IF NOT EXISTS settings (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL,
+				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_score100_pub ON articles (ai_score_100 DESC, published_at DESC)`,
+			`DELETE FROM digests`,
+			`DELETE FROM articles`,
+			`DELETE FROM feeds`,
+			`DELETE FROM folders`,
+			`DELETE FROM settings`,
+			`INSERT OR IGNORE INTO settings (key, value) VALUES
+				('ai_enabled', 'true'),
+				('ai_provider', 'workers-ai'),
+				('ai_model', '@cf/zai-org/glm-4.7-flash'),
+				('target_language', 'zh-CN'),
+				('digest_min_score', '4'),
+				('summary_style', 'sharp'),
+				('summary_focus', ''),
+				('digest_timezone', 'Asia/Shanghai')`,
+		];
+		await env.DB.batch(statements.map((sql) => env.DB.prepare(sql)));
+	}
+
+	function makeMockAiEnv(
+		handler: (model: string, payload: Record<string, unknown>) => Promise<unknown> | unknown,
+	): Env {
+		return {
+			...env,
+			AI: {
+				run: async (model: string, payload: Record<string, unknown>) => handler(model, payload),
+			} as unknown as Ai,
+		};
+	}
+
+	it("persists and validates new settings fields (summary_style, summary_focus, digest_timezone)", async () => {
+		await resetFullV2Schema();
+
+		expect(normalizeSummaryStyle("deep")).toBe("deep");
+		expect(normalizeSummaryStyle("invalid")).toBe("sharp");
+		expect(normalizeSummaryFocus("  关注架构权衡  ")).toBe("关注架构权衡");
+		expect(normalizeDigestTimezone("America/New_York")).toBe("America/New_York");
+		expect(normalizeDigestTimezone("Mars/Olympus_Mons")).toBe("Asia/Shanghai");
+
+		const patchRes = await app.request(
+			"/api/settings",
+			{
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					summary_style: "plain",
+					summary_focus: "重点提炼量化基准与迁移成本",
+					digest_timezone: "Asia/Tokyo",
+				}),
+			},
+			env,
+		);
+		expect(patchRes.status).toBe(200);
+		const patched = (await patchRes.json()) as {
+			settings: { summary_style: string; summary_focus: string; digest_timezone: string };
+		};
+		expect(patched.settings.summary_style).toBe("plain");
+		expect(patched.settings.summary_focus).toBe("重点提炼量化基准与迁移成本");
+		expect(patched.settings.digest_timezone).toBe("Asia/Tokyo");
+
+		const getRes = await app.request("/api/settings", {}, env);
+		expect(getRes.status).toBe(200);
+		const loaded = (await getRes.json()) as {
+			settings: { summary_style: string; summary_focus: string; digest_timezone: string };
+		};
+		expect(loaded.settings.summary_style).toBe("plain");
+		expect(loaded.settings.summary_focus).toBe("重点提炼量化基准与迁移成本");
+		expect(loaded.settings.digest_timezone).toBe("Asia/Tokyo");
+	});
+
+	it("supports GET /api/articles?sort=score and POST /api/articles/:id/summarize?mode=deep", async () => {
+		await resetFullV2Schema();
+		const now = Math.floor(Date.now() / 1000);
+		await env.DB.batch([
+			env.DB.prepare("INSERT INTO folders (id, name, sort_order) VALUES ('fld-ai', 'AI 与前沿', 10)"),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-1', 'fld-ai', 'rss', 'Deep Tech', 'https://deeptech.example.com/rss', 'core')",
+			),
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, excerpt, fulltext_status, ai_score, ai_score_100, ai_content_type, ai_meta_json, ai_status)
+				 VALUES
+				 ('a-low', 'f-1', 'g-low', 'https://deeptech.example.com/low', 'Newest Low Score', ?, ?, 'Low excerpt', 'rss', 3, 55, 'news', '{"verdict":"常规快讯","summary_source":"rss"}', 'done'),
+				 ('a-high', 'f-1', 'g-high', 'https://deeptech.example.com/high', 'Older High Score', ?, ?, 'High excerpt with concrete architecture details and benchmarks.', 'fetched', 5, 92, 'engineering', '{"subscores":{"depth":3,"novelty":2},"verdict":"一线实测深度文","summary_source":"fulltext"}', 'done')`,
+			).bind(now, now, now - 3600, now - 3600),
+		]);
+
+		// sort=latest returns newest first; sort=score returns highest score_100 first
+		const latestRes = await app.request("/api/articles?sort=latest", {}, env);
+		expect(latestRes.status).toBe(200);
+		const latestJson = (await latestRes.json()) as { articles: ArticleSummary[] };
+		expect(latestJson.articles.map((a) => a.id)).toEqual(["a-low", "a-high"]);
+
+		const scoreRes = await app.request("/api/articles?sort=score", {}, env);
+		expect(scoreRes.status).toBe(200);
+		const scoreJson = (await scoreRes.json()) as { articles: ArticleSummary[] };
+		expect(scoreJson.articles.map((a) => a.id)).toEqual(["a-high", "a-low"]);
+		expect(scoreJson.articles[0].ai_score_100).toBe(92);
+		expect(scoreJson.articles[0].ai_content_type).toBe("engineering");
+		expect(scoreJson.articles[0].ai_meta?.verdict).toBe("一线实测深度文");
+
+		// Detail endpoint also returns ai_score_100, ai_content_type, ai_meta
+		const detailCtx = createExecutionContext();
+		const detailRes = await app.request("/api/articles/a-high", {}, env, detailCtx);
+		await waitOnExecutionContext(detailCtx);
+		expect(detailRes.status).toBe(200);
+		const detailJson = (await detailRes.json()) as { article: ArticleDetail };
+		expect(detailJson.article.ai_score_100).toBe(92);
+		expect(detailJson.article.ai_content_type).toBe("engineering");
+		expect(detailJson.article.ai_meta?.subscores?.depth).toBe(3);
+
+		// POST /api/articles/:id/summarize?mode=deep invokes LLM with deep mode + thinking enabled and persists calibrated score
+		let capturedPayload: Record<string, unknown> | null = null;
+		const aiEnv = makeMockAiEnv((_model, payload) => {
+			capturedPayload = payload;
+			return {
+				response: JSON.stringify({
+					title_zh: "旧文高分架构深度拆解",
+					content_type: "engineering",
+					tldr: "通过覆盖索引和边缘缓存将 p99 延迟从 180ms 压降至 24ms。",
+					points: [
+						"**瓶颈**：全表回表扫描引发高尾延迟",
+						"**机制**：六列复合覆盖索引消除临时 B-Tree",
+						"**权衡**：写入放大约 8%，需控制索引宽度",
+					],
+					tags: ["D1", "性能"],
+					entities: ["Cloudflare D1"],
+					subscores: { depth: 3, novelty: 2 },
+					flags: [],
+					verdict: "一手生产实测数据充分，工程团队必读",
+				}),
+			};
+		});
+
+		const sumRes = await app.request("/api/articles/a-high/summarize?mode=deep", { method: "POST" }, aiEnv);
+		expect(sumRes.status).toBe(200);
+		const sumJson = (await sumRes.json()) as {
+			summary: {
+				score: number;
+				score_100: number;
+				content_type: string;
+				meta: { mode?: string; summary_source?: string; verdict?: string };
+			};
+		};
+		expect(sumJson.summary.score).toBe(5);
+		expect(sumJson.summary.score_100).toBe(100);
+		expect(sumJson.summary.content_type).toBe("engineering");
+		expect(sumJson.summary.meta.mode).toBe("deep");
+		expect(sumJson.summary.meta.summary_source).toBe("fulltext");
+		expect(capturedPayload?.max_tokens).toBe(1800);
+		expect(capturedPayload?.chat_template_kwargs).toEqual({ enable_thinking: true });
+	});
+
+	it("generates structured digests with date window isolation, unscored exclusion, ref validation, fallback, empty ON CONFLICT, weekly edition, hydration & mark-read", async () => {
+		await resetFullV2Schema();
+		// Fixed past date: 2026-11-15 in Asia/Shanghai -> [2026-11-14T16:00:00Z .. 2026-11-15T15:59:59Z]
+		const targetDayTs = Math.floor(Date.UTC(2026, 10, 15, 2, 0, 0) / 1000); // 2026-11-15 10:00 CST
+		const otherDayTs = Math.floor(Date.UTC(2026, 10, 20, 2, 0, 0) / 1000); // 5 days later
+
+		await env.DB.batch([
+			env.DB.prepare("INSERT INTO folders (id, name, sort_order) VALUES ('fld-1', '工程', 10)"),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-core', 'fld-1', 'rss', 'Core Eng', 'https://core.example.com/rss', 'core')",
+			),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-norm', 'fld-1', 'rss', 'Norm News', 'https://norm.example.com/rss', 'normal')",
+			),
+			// Qualifying scored articles on 2026-11-15
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, url, title, title_zh, published_at, fetched_at, excerpt, ai_tldr, ai_points_json, ai_tags_json, ai_score, ai_score_100, ai_content_type, ai_status, is_read)
+				 VALUES
+				 ('d-a1', 'f-core', 'g1', 'https://core.example.com/1', 'Workers Runtime Update', 'Workers 运行时升级', ?, ?, 'e1', '冷启动降至 2ms', '["**延迟**：冷启动降至 2ms"]', '["Workers"]', 5, 90, 'release', 'done', 0),
+				 ('d-a2', 'f-norm', 'g2', 'https://norm.example.com/2', 'SQLite Query Plans', 'SQLite 查询计划实践', ?, ?, 'e2', '覆盖索引减少 80% IO', '["**索引**：避免回表"]', '["SQLite"]', 4, 76, 'engineering', 'done', 0),
+				 ('d-a3', 'f-norm', 'g3', 'https://norm.example.com/3', 'TypeScript 6 Preview', 'TypeScript 6 预览', ?, ?, 'e3', '类型检查提速 3 倍', '["**编译器**：原生提速"]', '["TypeScript"]', 4, 74, 'release', 'done', 1)`,
+			).bind(targetDayTs, targetDayTs, targetDayTs - 600, targetDayTs - 600, targetDayTs - 1200, targetDayTs - 1200),
+			// Unscored article on 2026-11-15 (must NOT leak in even when min_score=3!)
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, excerpt, ai_score, ai_status, is_boosted)
+				 VALUES ('d-unscored', 'f-norm', 'g-unscored', 'https://norm.example.com/unscored', 'Unscored Snippet', ?, ?, 'short', NULL, 'skipped', 0)`,
+			).bind(targetDayTs - 100, targetDayTs - 100),
+			// Article on a DIFFERENT date (must NOT leak into 2026-11-15!)
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, excerpt, ai_tldr, ai_score, ai_score_100, ai_status)
+				 VALUES ('d-other-day', 'f-core', 'g-other', 'https://core.example.com/other', 'Future Day Story', ?, ?, 'future', '其他日期文章', 5, 95, 'done')`,
+			).bind(otherDayTs, otherDayTs),
+		]);
+
+		// 1. Structured JSON synthesis with hallucinated ref A999 -> server must validate & drop A999, hydrate real article_ids
+		const goodAiEnv = makeMockAiEnv(() => ({
+			response: JSON.stringify({
+				headline: "Workers 冷启动压至 2ms，SQLite 与 TS6 同步提速",
+				overview: [{ text: "边缘运行时与工具链性能全面突破", article_refs: ["A1", "A999"] }],
+				must_reads: [
+					{
+						article_ref: "A1",
+						why_it_matters: "边缘冷启动再创新低",
+						key_takeaways: ["冷启动 2ms"],
+						reading_angle: "后端架构师必读",
+					},
+					{
+						article_ref: "A999",
+						why_it_matters: "幻觉条目应被丢弃",
+						key_takeaways: ["无效"],
+					},
+				],
+				clusters: [
+					{
+						theme: "存储与语言工具链",
+						summary: "SQLite 索引与 TS 编译器双双加速",
+						items: [{ article_refs: ["A2", "A3", "A999"], one_liner: "覆盖索引与原生编译显著降低延迟" }],
+					},
+				],
+				quick_hits: [],
+			}),
+		}));
+
+		const genRes = await app.request(
+			"/api/digests/generate",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ date: "2026-11-15", min_score: 3, scope: "all" }),
+			},
+			goodAiEnv,
+		);
+		expect(genRes.status).toBe(200);
+		const genJson = (await genRes.json()) as { digest: DigestDetail };
+		expect(genJson.digest.digest_date).toBe("2026-11-15");
+		expect(genJson.digest.article_ids).toEqual(["d-a1", "d-a2", "d-a3"]);
+		expect(genJson.digest.article_ids).not.toContain("d-unscored");
+		expect(genJson.digest.article_ids).not.toContain("d-other-day");
+		expect(genJson.digest.meta?.used_fallback).toBe(false);
+		expect(genJson.digest.content_json?.overview[0].article_refs).toEqual(["A1"]);
+		expect(genJson.digest.content_json?.overview[0].article_ids).toEqual(["d-a1"]);
+		expect(genJson.digest.content_json?.must_reads).toHaveLength(1);
+		expect(genJson.digest.content_json?.must_reads[0].article_id).toBe("d-a1");
+		expect(genJson.digest.content_json?.clusters[0].items[0].article_refs).toEqual(["A2", "A3"]);
+		expect(genJson.digest.content_md).not.toMatch(/^#\s+/m);
+		expect(genJson.digest.articles.map((a) => a.id)).toEqual(["d-a1", "d-a2", "d-a3"]);
+		expect(genJson.digest.unread_count).toBe(2);
+
+		// 2. GET /api/digests/:date hydrates articles in exact order and returns 404 for unknown date
+		const detailRes = await app.request("/api/digests/2026-11-15", {}, env);
+		expect(detailRes.status).toBe(200);
+		const detailJson = (await detailRes.json()) as { digest: DigestDetail };
+		expect(detailJson.digest.articles.map((a) => a.id)).toEqual(["d-a1", "d-a2", "d-a3"]);
+		expect(detailJson.digest.articles[0].feed_title).toBe("Core Eng");
+		expect(detailJson.digest.unread_count).toBe(2);
+
+		const missingRes = await app.request("/api/digests/2099-01-01", {}, env);
+		expect(missingRes.status).toBe(404);
+
+		// 3. GET /api/digests list returns meta + unread_count
+		const listRes = await app.request("/api/digests", {}, env);
+		expect(listRes.status).toBe(200);
+		const listJson = (await listRes.json()) as { digests: DigestRecord[] };
+		expect(listJson.digests[0].digest_date).toBe("2026-11-15");
+		expect(listJson.digests[0].unread_count).toBe(2);
+
+		// 4. POST /api/digests/:date/mark-read marks only unread articles in this digest read
+		const markRes = await app.request("/api/digests/2026-11-15/mark-read", { method: "POST" }, env);
+		expect(markRes.status).toBe(200);
+		const markJson = (await markRes.json()) as { updated: number };
+		expect(markJson.updated).toBe(2);
+
+		const afterMarkRes = await app.request("/api/digests/2026-11-15", {}, env);
+		const afterMarkJson = (await afterMarkRes.json()) as { digest: DigestDetail };
+		expect(afterMarkJson.digest.unread_count).toBe(0);
+
+		// 5. Fallback when LLM fails: produces deterministic structured content_json and sets used_fallback = true
+		const failingAiEnv = makeMockAiEnv(() => {
+			throw new Error("Simulated Workers AI 503");
+		});
+		const fallbackDigest = await generateDailyDigest(failingAiEnv, { date: "2026-11-15", min_score: 4 });
+		expect(fallbackDigest.meta?.used_fallback).toBe(true);
+		expect(fallbackDigest.content_json?.must_reads.length).toBeGreaterThan(0);
+		expect(fallbackDigest.article_count).toBe(3);
+
+		// 6. Empty-digest ON CONFLICT(digest_date) DO UPDATE clears stale article_ids_json, article_count, content_json
+		// Using scope='unread' now that all 2026-11-15 articles are read yields 0 articles on the SAME date!
+		const emptyOverwrite = await generateDailyDigest(goodAiEnv, {
+			date: "2026-11-15",
+			scope: "unread",
+			min_score: 4,
+		});
+		expect(emptyOverwrite.article_count).toBe(0);
+		expect(emptyOverwrite.article_ids).toEqual([]);
+		expect(emptyOverwrite.content_json).toBeNull();
+
+		const dbRowAfterEmpty = await env.DB.prepare(
+			"SELECT article_ids_json, article_count, content_json FROM digests WHERE digest_date = '2026-11-15'",
+		).first<{ article_ids_json: string; article_count: number; content_json: string | null }>();
+		expect(dbRowAfterEmpty).toEqual({
+			article_ids_json: "[]",
+			article_count: 0,
+			content_json: null,
+		});
+
+		// 7. Weekly edition generation (edition_type: 'weekly')
+		const weeklyDigest = await generateDailyDigest(failingAiEnv, {
+			date: "2026-11-15",
+			edition_type: "weekly",
+			window_hours: 168,
+		});
+		expect(weeklyDigest.digest_date).toMatch(/^\d{4}-W\d{2}$/);
+		expect(weeklyDigest.meta?.edition_type).toBe("weekly");
+		expect(weeklyDigest.meta?.window_hours).toBe(168);
+
+		// 8. Validation errors on POST /api/digests/generate return 400
+		const badScopeRes = await app.request(
+			"/api/digests/generate",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ scope: "folder" }),
+			},
+			env,
+		);
+		expect(badScopeRes.status).toBe(400);
+
+		const badDateRes = await app.request(
+			"/api/digests/generate",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ date: "2026-99-99" }),
+			},
+			env,
+		);
+		expect(badDateRes.status).toBe(400);
+	});
+
+	it("returns 7d/30d score_distribution histogram in GET /api/feeds/health", async () => {
+		await resetFullV2Schema();
+		const now = Math.floor(Date.now() / 1000);
+		const day3 = now - 3 * 86400;
+		const day15 = now - 15 * 86400;
+
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('fh-1', NULL, 'rss', 'Health Blog', 'https://health.example.com/rss', 'normal')",
+			),
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, ai_status) VALUES
+				 ('h1', 'fh-1', 'g1', 'S4-a', ?, ?, 4, 'done'),
+				 ('h2', 'fh-1', 'g2', 'S4-b', ?, ?, 4, 'done'),
+				 ('h3', 'fh-1', 'g3', 'S4-c', ?, ?, 4, 'done'),
+				 ('h4', 'fh-1', 'g4', 'S3-a', ?, ?, 3, 'done'),
+				 ('h5', 'fh-1', 'g5', 'S5-old', ?, ?, 5, 'done'),
+				 ('h6', 'fh-1', 'g6', 'Unscored', ?, ?, NULL, 'skipped')`,
+			).bind(day3, day3, day3, day3, day3, day3, day3, day3, day15, day15, day3, day3),
+		]);
+
+		const res = await app.request("/api/feeds/health?days=30", {}, env);
+		expect(res.status).toBe(200);
+		const report = (await res.json()) as FeedHealthResponse;
+		expect(report.score_distribution).toBeDefined();
+		expect(report.score_distribution?.total7).toBe(4);
+		expect(report.score_distribution?.total30).toBe(5);
+		expect(report.score_distribution?.dominantBucket7).toBe(4);
+		expect(report.score_distribution?.dominantShare7).toBe(0.75);
+		expect(report.score_distribution?.days7.find((b) => b.score === 4)?.count).toBe(3);
+		expect(report.score_distribution?.days30.find((b) => b.score === 5)?.count).toBe(1);
+
+		const emptyDist = buildScoreDistribution([], []);
+		expect(emptyDist.total7).toBe(0);
+		expect(emptyDist.dominantBucket7).toBeNull();
+		expect(emptyDist.dominantShare7).toBe(0);
 	});
 });

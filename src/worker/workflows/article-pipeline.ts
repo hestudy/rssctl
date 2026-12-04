@@ -63,6 +63,8 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 					return {
 						skipped: false,
 						score: result.summary.score,
+						score100: result.summary.score_100,
+						contentType: result.summary.content_type,
 						hasTitleZh: Boolean(result.summary.title_zh),
 						wordCount: result.wordCount,
 					};

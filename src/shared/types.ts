@@ -8,6 +8,43 @@ export type FilterRuleScope = "global" | "folder" | "feed";
 export type FilterRuleField = "title" | "content" | "author" | "url" | "any";
 export type FilterRuleMatchType = "keyword" | "regex";
 export type FeedHealthRecommendation = "healthy" | "suggest_filter" | "suggest_unsubscribe" | "quiet";
+export type AiContentType =
+	| "news"
+	| "release"
+	| "engineering"
+	| "tutorial"
+	| "opinion"
+	| "research"
+	| "roundup"
+	| "other";
+export type AiScoreFlag =
+	| "rehashed_news"
+	| "promotional"
+	| "thin_evidence"
+	| "clickbait"
+	| "truncated_snippet"
+	| "duplicate_coverage";
+export type SummaryStyle = "sharp" | "deep" | "plain";
+export type ArticleSummarizeMode = "standard" | "deep";
+export type ArticleSortMode = "latest" | "score";
+export type DigestEditionType = "daily" | "weekly";
+export type DigestScope = "all" | "unread" | "folder";
+
+export interface AiSubscores {
+	depth: number;
+	novelty: number;
+	relevance?: number;
+}
+
+export interface AiMeta {
+	subscores?: AiSubscores;
+	flags?: AiScoreFlag[];
+	verdict?: string;
+	entities?: string[];
+	summary_source?: "fulltext" | "rss";
+	mode?: ArticleSummarizeMode;
+	novelty_penalty?: number;
+}
 
 export interface Folder {
 	id: string;
@@ -63,6 +100,9 @@ export interface ArticleSummary {
 	ai_points: string[];
 	ai_tags: string[];
 	ai_score: number | null;
+	ai_score_100?: number | null;
+	ai_content_type?: AiContentType | null;
+	ai_meta?: AiMeta | null;
 	ai_status: AiStatus;
 	ai_error: string | null;
 	is_read: boolean;
@@ -97,14 +137,111 @@ export interface ArticleDetail extends ArticleSummary {
 	translation: ArticleTranslation | null;
 }
 
+export interface DigestGenerateOptions {
+	date?: string;
+	window_hours?: 24 | 48 | 168;
+	scope?: DigestScope;
+	folder_id?: string;
+	focus_topic?: string;
+	min_score?: number;
+	edition_type?: DigestEditionType;
+}
+
+export interface DigestOverviewItem {
+	text: string;
+	article_refs: string[];
+	article_ids?: string[];
+}
+
+export interface DigestMustRead {
+	article_ref: string;
+	article_id?: string;
+	why_it_matters: string;
+	key_takeaways: string[];
+	reading_angle?: string;
+}
+
+export interface DigestClusterItem {
+	article_refs: string[];
+	article_ids?: string[];
+	one_liner: string;
+}
+
+export interface DigestCluster {
+	theme: string;
+	summary: string;
+	items: DigestClusterItem[];
+}
+
+export interface DigestQuickHit {
+	article_ref: string;
+	article_id?: string;
+	tag: string;
+	one_liner: string;
+}
+
+export interface DigestContent {
+	headline: string;
+	overview: DigestOverviewItem[];
+	must_reads: DigestMustRead[];
+	clusters: DigestCluster[];
+	quick_hits: DigestQuickHit[];
+}
+
+export interface DigestMeta {
+	scanned_count: number;
+	feed_count: number;
+	curated_count: number;
+	window_hours: number;
+	edition_type?: DigestEditionType;
+	scope?: DigestScope;
+	folder_id?: string;
+	focus_topic?: string;
+	model?: string;
+	used_fallback?: boolean;
+	lead_headline?: string;
+	top_tags?: string[];
+	timezone?: string;
+}
+
+export interface DigestHydratedArticle {
+	id: string;
+	title: string;
+	title_zh: string | null;
+	url: string | null;
+	feed_id: string;
+	feed_title: string;
+	feed_icon_url: string | null;
+	ai_score: number | null;
+	ai_score_100: number | null;
+	ai_content_type: AiContentType | null;
+	ai_tags: string[];
+	ai_tldr: string | null;
+	ai_meta: AiMeta | null;
+	is_read: boolean;
+	is_starred: boolean;
+	is_boosted: boolean;
+	published_at: number;
+}
+
 export interface DigestRecord {
 	id: string;
 	digest_date: string;
 	title: string;
 	content_md: string;
+	content_json?: DigestContent | null;
+	meta?: DigestMeta | null;
 	article_ids: string[];
 	article_count: number;
+	unread_count?: number;
 	created_at: number;
+}
+
+export interface DigestDetail extends DigestRecord {
+	content_json: DigestContent | null;
+	meta: DigestMeta | null;
+	articles: DigestHydratedArticle[];
+	unread_count?: number;
 }
 
 export interface AppSettings {
@@ -125,7 +262,12 @@ export interface AppSettings {
 	auto_decay_enabled: string;
 	auto_decay_hours: string;
 	auto_decay_max_score: string;
+	summary_style: SummaryStyle;
+	summary_focus: string;
+	digest_timezone: string;
 }
+
+export type SettingsUpdate = Partial<Record<keyof AppSettings, string>>;
 
 export interface FilterRule {
 	id: string;
@@ -171,6 +313,20 @@ export interface FeedHealthItem {
 	recommendation_reason: string;
 }
 
+export interface ScoreDistributionBucket {
+	score: 1 | 2 | 3 | 4 | 5;
+	count: number;
+}
+
+export interface ScoreDistribution {
+	days7: ScoreDistributionBucket[];
+	days30: ScoreDistributionBucket[];
+	total7: number;
+	total30: number;
+	dominantBucket7: number | null;
+	dominantShare7: number;
+}
+
 export interface FeedHealthResponse {
 	days: number;
 	summary: {
@@ -184,7 +340,10 @@ export interface FeedHealthResponse {
 		disliked_recent: number;
 	};
 	feeds: FeedHealthItem[];
+	score_distribution?: ScoreDistribution;
 }
+
+export type FeedHealthReport = FeedHealthResponse;
 
 export interface ProfileEvolutionSuggestion {
 	suggested_interest_topics: string;

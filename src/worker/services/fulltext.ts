@@ -274,7 +274,10 @@ export async function extractFulltextForArticle(
 	});
 
 	const excerpt = createExcerpt(extractedHtml);
-	// Invalidate stale translation_r2_key since article body HTML has changed
+	// Invalidate stale translation_r2_key since article body HTML has changed.
+	// Intentionally preserve existing ai_tldr / ai_points_json / ai_meta_json so the UI can detect
+	// stale snippet-based summaries (`fulltext_status` in ['fetched','browser'] && `ai_meta.summary_source === 'rss'`)
+	// and offer an explicit refresh CTA.
 	await env.DB.prepare(
 		"UPDATE articles SET content_r2_key = ?, fulltext_status = ?, excerpt = ?, translation_r2_key = NULL WHERE id = ?",
 	)

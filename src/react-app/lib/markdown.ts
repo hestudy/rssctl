@@ -4,6 +4,7 @@
  */
 
 const SAFE_URL_PATTERN = /^(https?:\/\/|mailto:)/i;
+const SAFE_INTERNAL_ARTICLE_PATH = /^\/(?:digest\/[A-Za-z0-9._~%-]+\/)?articles\/[A-Za-z0-9._~%-]+$/;
 
 function escapeHtml(text: string): string {
 	return text
@@ -19,7 +20,7 @@ function sanitizeUrl(raw: string): string | null {
 	if (!trimmed) return null;
 	// Reject control characters or embedded whitespace that could smuggle schemes/attributes
 	if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
-	if (!SAFE_URL_PATTERN.test(trimmed)) return null;
+	if (!SAFE_URL_PATTERN.test(trimmed) && !SAFE_INTERNAL_ARTICLE_PATH.test(trimmed)) return null;
 	return escapeHtml(trimmed);
 }
 
@@ -38,7 +39,13 @@ function applyEmphasis(escapedText: string): string {
 	return out;
 }
 
-function renderInline(raw: string): string {
+/**
+ * Safely renders inline Markdown (**bold**, *italic*, `code`, ~~del~~, and safe links) to HTML.
+ * Escapes all raw HTML and restricts links to http://, https://, mailto:, and internal /articles/:id paths.
+ */
+export function renderInline(raw: string): string {
+	if (!raw) return "";
+	const sanitizedRaw = raw.replace(/\u0000/g, "");
 	const placeholders: string[] = [];
 	const pushPlaceholder = (html: string): string => {
 		const id = placeholders.length;
@@ -60,7 +67,7 @@ function renderInline(raw: string): string {
 	};
 
 	// 1. Extract inline code spans first so inner markdown characters are preserved verbatim
-	let text = raw.replace(
+	let text = sanitizedRaw.replace(
 		/(``+)([\s\S]+?)\1|`([^`]+)`/g,
 		(_, multiTicks: string | undefined, multiCode: string | undefined, singleCode: string | undefined) => {
 			const code = multiTicks ? (multiCode ?? "").trim() : (singleCode ?? "");
@@ -77,8 +84,10 @@ function renderInline(raw: string): string {
 			if (!safeUrl) {
 				return pushPlaceholder(renderedLabel);
 			}
-			const isMailto = /^mailto:/i.test(url.trim());
-			const attrs = isMailto ? `href="${safeUrl}"` : `href="${safeUrl}" target="_blank" rel="noopener noreferrer"`;
+			const isExternal = /^https?:\/\//i.test(url.trim());
+			const attrs = isExternal
+				? `href="${safeUrl}" target="_blank" rel="noopener noreferrer"`
+				: `href="${safeUrl}"`;
 			return pushPlaceholder(`<a ${attrs}>${renderedLabel}</a>`);
 		},
 	);

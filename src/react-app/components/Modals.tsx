@@ -43,6 +43,8 @@ import type {
 	Folder,
 	FulltextMode,
 	ProfileEvolutionSuggestion,
+	SettingsUpdate,
+	SummaryStyle,
 } from "../../shared/types";
 import { api, type Capabilities, formatRelativeTime } from "../lib/api";
 import { prefersReducedMotion, usePresence } from "../lib/motion";
@@ -1369,6 +1371,38 @@ const RULE_FIELD_LABELS: Record<FilterRuleField, string> = {
 	any: "全部字段",
 };
 
+const SUMMARY_STYLE_OPTIONS: ReadonlyArray<{ value: SummaryStyle; label: string; title: string }> = [
+	{ value: "sharp", label: "犀利精炼", title: "结论先行，直击数据与核心差异，拒绝模板套话" },
+	{ value: "deep", label: "深度拆解", title: "侧重原理机制、架构权衡与潜在局限" },
+	{ value: "plain", label: "通俗直白", title: "去术语化表达，适合快速跨领域理解" },
+];
+
+const SUMMARY_STYLE_HINTS: Record<SummaryStyle, string> = {
+	sharp: "结论先行，提取关键数据、版本变化与核心差异，去除「本文介绍了」等模板套话。",
+	deep: "偏重原理解析、技术/商业权衡与隐藏假设，适合深度阅读与长文精读。",
+	plain: "用通俗自然的语言解释复杂概念，减少行话，适合跨领域快速浏览。",
+};
+
+const DIGEST_TIMEZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+	{ value: "Asia/Shanghai", label: "Asia/Shanghai（北京时间 UTC+8）" },
+	{ value: "Asia/Tokyo", label: "Asia/Tokyo（东京 UTC+9）" },
+	{ value: "Asia/Singapore", label: "Asia/Singapore（新加坡 UTC+8）" },
+	{ value: "UTC", label: "UTC（协调世界时）" },
+	{ value: "America/New_York", label: "America/New_York（美东时间）" },
+	{ value: "America/Los_Angeles", label: "America/Los_Angeles（美西时间）" },
+	{ value: "Europe/London", label: "Europe/London（伦敦时间）" },
+	{ value: "Europe/Berlin", label: "Europe/Berlin（中欧时间）" },
+];
+
+function normalizeSettingsForm(settings: AppSettings): AppSettings {
+	return {
+		...settings,
+		summary_style: settings.summary_style || "sharp",
+		summary_focus: settings.summary_focus ?? "",
+		digest_timezone: settings.digest_timezone || "Asia/Shanghai",
+	};
+}
+
 const instantBadgeClass =
 	"inline-flex items-center rounded-full border border-emerald-200/90 bg-emerald-50/90 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/40 dark:text-emerald-300";
 const saveRequiredBadgeClass =
@@ -1398,7 +1432,8 @@ export function SettingsModal({
 	const { open, closeAnimated } = useSelfAnimatedModal(onClose);
 	const queryClient = useQueryClient();
 	const [activeTab, setActiveTab] = useState<SettingsTab>("noise");
-	const [form, setForm] = useState<AppSettings>(settings);
+	const initialForm = useMemo(() => normalizeSettingsForm(settings), [settings]);
+	const [form, setForm] = useState<AppSettings>(initialForm);
 	const [saving, setSaving] = useState(false);
 	const [simulating, setSimulating] = useState(false);
 	const [copied, setCopied] = useState(false);
@@ -1438,12 +1473,12 @@ export function SettingsModal({
 	}, []);
 
 	const isDirty = useMemo(
-		() => (Object.keys(settings) as Array<keyof AppSettings>).some((key) => form[key] !== settings[key]),
-		[form, settings],
+		() => (Object.keys(initialForm) as Array<keyof AppSettings>).some((key) => form[key] !== initialForm[key]),
+		[form, initialForm],
 	);
 
 	const handleResetForm = () => {
-		setForm(settings);
+		setForm(initialForm);
 		onNotify("已还原未保存的配置变更");
 	};
 
@@ -1451,7 +1486,13 @@ export function SettingsModal({
 		e.preventDefault();
 		setSaving(true);
 		try {
-			await api.updateSettings(form);
+			const payload: SettingsUpdate = {
+				...form,
+				summary_style: form.summary_style,
+				summary_focus: form.summary_focus.slice(0, 200),
+				digest_timezone: form.digest_timezone,
+			};
+			await api.updateSettings(payload);
 			onNotify("全局设置已保存");
 			onSaved();
 			closeAnimated();
@@ -2228,6 +2269,47 @@ export function SettingsModal({
 								</div>
 							)}
 
+							{/* Summary Style & Focus Preferences */}
+							<div className="space-y-3.5 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
+								<div>
+									<label className={labelClass}>AI 摘要风格</label>
+									<SegmentedControl<SummaryStyle>
+										options={SUMMARY_STYLE_OPTIONS}
+										value={form.summary_style}
+										onChange={(summary_style) => setForm({ ...form, summary_style })}
+										size="sm"
+										ariaLabel="AI 摘要风格"
+										className="w-full"
+									/>
+									<p className="mt-1.5 text-[11px] leading-snug text-stone-500 dark:text-stone-400">
+										{SUMMARY_STYLE_HINTS[form.summary_style]}
+									</p>
+								</div>
+
+								<div>
+									<div className="mb-1.5 flex items-center justify-between gap-2">
+										<label htmlFor="settings-summary-focus" className="text-xs font-medium text-stone-600 dark:text-stone-300">
+											摘要侧重指令（可选）
+										</label>
+										<span className="text-[11px] tabular-nums text-stone-400 dark:text-stone-500">
+											{form.summary_focus.length} / 200
+										</span>
+									</div>
+									<input
+										id="settings-summary-focus"
+										type="text"
+										maxLength={200}
+										placeholder="例如：关注架构权衡、性能基准与可落地实践"
+										value={form.summary_focus}
+										onChange={(e) => setForm({ ...form, summary_focus: e.target.value.slice(0, 200) })}
+										className={inputClass}
+									/>
+									<p className="mt-1 text-[11px] leading-snug text-stone-400 dark:text-stone-500">
+										附加给每篇自动/手动摘要的提取关注点（最多 200 字，留空则仅按文章体裁与兴趣画像自适应）
+									</p>
+								</div>
+							</div>
+
 							<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
 								<div>
 									<label className={labelClass}>每日简报最低评分</label>
@@ -2242,18 +2324,37 @@ export function SettingsModal({
 									</select>
 								</div>
 								<div>
-									<label className={labelClass}>新订阅默认全文模式</label>
+									<label className={labelClass}>简报日期时区</label>
 									<select
-										value={form.default_fulltext_mode}
-										onChange={(e) => setForm({ ...form, default_fulltext_mode: e.target.value as FulltextMode })}
+										value={form.digest_timezone}
+										onChange={(e) => setForm({ ...form, digest_timezone: e.target.value })}
 										className={inputClass}
 									>
-										<option value="auto">智能判断</option>
-										<option value="always">总是抓全文</option>
-										<option value="browser">Browser Run</option>
-										<option value="off">关闭</option>
+										{DIGEST_TIMEZONE_OPTIONS.map((opt) => (
+											<option key={opt.value} value={opt.value}>
+												{opt.label}
+											</option>
+										))}
+										{form.digest_timezone &&
+											!DIGEST_TIMEZONE_OPTIONS.some((opt) => opt.value === form.digest_timezone) && (
+												<option value={form.digest_timezone}>{form.digest_timezone}（自定义）</option>
+											)}
 									</select>
 								</div>
+							</div>
+
+							<div>
+								<label className={labelClass}>新订阅默认全文模式</label>
+								<select
+									value={form.default_fulltext_mode}
+									onChange={(e) => setForm({ ...form, default_fulltext_mode: e.target.value as FulltextMode })}
+									className={inputClass}
+								>
+									<option value="auto">智能判断</option>
+									<option value="always">总是抓全文</option>
+									<option value="browser">Browser Run</option>
+									<option value="off">关闭</option>
+								</select>
 							</div>
 
 							{/* Runtime Capabilities */}

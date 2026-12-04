@@ -1,9 +1,48 @@
-import type { AppSettings, DailyAiUsage, FulltextMode } from "../../shared/types";
+import type { AppSettings, DailyAiUsage, FulltextMode, SettingsUpdate, SummaryStyle } from "../../shared/types";
 
 export const DEFAULT_AI_MIN_WORDS = 300;
 export const DEFAULT_AI_DAILY_LIMIT = 150;
 export const DEFAULT_AUTO_DECAY_HOURS = 72;
 export const DEFAULT_AUTO_DECAY_MAX_SCORE = 3;
+export const DEFAULT_SUMMARY_STYLE: SummaryStyle = "sharp";
+export const DEFAULT_DIGEST_TIMEZONE = "Asia/Shanghai";
+export const MAX_SUMMARY_FOCUS_LENGTH = 200;
+
+const VALID_SUMMARY_STYLES = new Set<string>(["sharp", "deep", "plain"]);
+
+export function normalizeSummaryStyle(raw: string | undefined): SummaryStyle {
+	const trimmed = raw?.trim().toLowerCase() ?? "";
+	return VALID_SUMMARY_STYLES.has(trimmed) ? (trimmed as SummaryStyle) : DEFAULT_SUMMARY_STYLE;
+}
+
+export function normalizeSummaryFocus(raw: string | undefined): string {
+	return (raw ?? "").trim().slice(0, MAX_SUMMARY_FOCUS_LENGTH);
+}
+
+export function normalizeDigestTimezone(raw: string | undefined): string {
+	const candidate = raw?.trim() ?? "";
+	if (!candidate || candidate.length > 64) return DEFAULT_DIGEST_TIMEZONE;
+	try {
+		new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+		return candidate;
+	} catch {
+		return DEFAULT_DIGEST_TIMEZONE;
+	}
+}
+
+export function getDateKeyInTimeZone(timeZone: string, nowMs = Date.now()): string {
+	const tz = normalizeDigestTimezone(timeZone);
+	const parts = new Intl.DateTimeFormat("en-CA", {
+		timeZone: tz,
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+	}).formatToParts(new Date(nowMs));
+	const year = parts.find((p) => p.type === "year")?.value ?? "1970";
+	const month = parts.find((p) => p.type === "month")?.value ?? "01";
+	const day = parts.find((p) => p.type === "day")?.value ?? "01";
+	return `${year}-${month}-${day}`;
+}
 
 export function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
 	if (raw === undefined || raw.trim() === "") return fallback;
@@ -59,6 +98,9 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 		auto_decay_max_score: String(
 			parseBoundedInt(map.get("auto_decay_max_score"), DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3),
 		),
+		summary_style: normalizeSummaryStyle(map.get("summary_style")),
+		summary_focus: normalizeSummaryFocus(map.get("summary_focus")),
+		digest_timezone: normalizeDigestTimezone(map.get("digest_timezone")),
 	};
 }
 
@@ -100,7 +142,7 @@ export async function incrementDailyAutoAiUsage(env: Env, delta = 1): Promise<nu
 
 export async function updateAppSettings(
 	env: Env,
-	updates: Partial<Record<keyof AppSettings, string>>,
+	updates: SettingsUpdate,
 ): Promise<AppSettings> {
 	const allowedKeys = new Set<string>([
 		"ai_enabled",
@@ -120,6 +162,9 @@ export async function updateAppSettings(
 		"auto_decay_enabled",
 		"auto_decay_hours",
 		"auto_decay_max_score",
+		"summary_style",
+		"summary_focus",
+		"digest_timezone",
 	]);
 
 	const statements: D1PreparedStatement[] = [];
@@ -139,6 +184,12 @@ export async function updateAppSettings(
 			normalized = String(parseBoundedInt(normalized, DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3));
 		} else if (key === "interest_topics" || key === "avoid_topics") {
 			normalized = normalized.slice(0, 2000);
+		} else if (key === "summary_style") {
+			normalized = normalizeSummaryStyle(normalized);
+		} else if (key === "summary_focus") {
+			normalized = normalizeSummaryFocus(normalized);
+		} else if (key === "digest_timezone") {
+			normalized = normalizeDigestTimezone(normalized);
 		}
 		statements.push(
 			env.DB.prepare(

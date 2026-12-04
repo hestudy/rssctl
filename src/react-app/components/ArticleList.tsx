@@ -23,13 +23,43 @@ import {
 } from "lucide-react";
 import type { CSSProperties, RefObject } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ArticleSummary } from "../../shared/types";
+import type { AiContentType, ArticleSortMode, ArticleSummary } from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
 import { prefersReducedMotion } from "../lib/motion";
+import { SegmentedControl } from "./ui";
 
 type ListDensity = "comfortable" | "compact";
 
 const LIST_DENSITY_KEY = "cf-rss-list-density";
+
+const SORT_MODE_OPTIONS: ReadonlyArray<{ value: ArticleSortMode; label: string }> = [
+	{ value: "latest", label: "最新" },
+	{ value: "score", label: "评分优先" },
+];
+
+const CONTENT_TYPE_LABELS: Record<AiContentType, string> = {
+	news: "快讯",
+	release: "发布",
+	engineering: "工程",
+	tutorial: "教程",
+	opinion: "观点",
+	research: "研究",
+	roundup: "汇总",
+	other: "综合",
+};
+
+function getListScoreBadgeClass(score: number): string {
+	if (score >= 5) {
+		return "bg-amber-100 text-amber-800 ring-1 ring-amber-300/75 dark:bg-amber-500/22 dark:text-amber-300 dark:ring-amber-400/35";
+	}
+	if (score === 4) {
+		return "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300";
+	}
+	if (score === 3) {
+		return "bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-400";
+	}
+	return "bg-stone-100/65 text-stone-400 dark:bg-stone-800/55 dark:text-stone-500";
+}
 
 function loadListDensity(): ListDensity {
 	if (typeof window === "undefined") return "comfortable";
@@ -59,6 +89,8 @@ interface ArticleListProps {
 	isUnreadView?: boolean;
 	unreadOnly: boolean;
 	onToggleUnreadOnly: () => void;
+	sortMode?: ArticleSortMode;
+	onSortModeChange?: (mode: ArticleSortMode) => void;
 	onMarkAllRead: () => void;
 	onRefreshCurrent?: () => void;
 	isRefreshing?: boolean;
@@ -99,6 +131,8 @@ export function ArticleList({
 	isUnreadView = false,
 	unreadOnly,
 	onToggleUnreadOnly,
+	sortMode = "latest",
+	onSortModeChange,
 	onMarkAllRead,
 	onRefreshCurrent,
 	isRefreshing,
@@ -320,36 +354,49 @@ export function ArticleList({
 					)}
 				</div>
 
-				{(hasActiveSearch || showUnreadFilterBadge) && (
-					<div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-						{hasActiveSearch && (
-							<span className="inline-flex items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 font-medium text-orange-700 dark:bg-orange-500/20 dark:text-orange-300">
-								<span className="max-w-[140px] truncate">搜索：{searchQuery.trim()}</span>
-								<button
-									type="button"
-									onClick={() => (onClearSearch ? onClearSearch() : onSearchChange(""))}
-									aria-label="清除搜索条件"
-									className="rounded-full p-0.5 hover:bg-orange-500/20"
-								>
-									<X className="h-2.5 w-2.5" />
-								</button>
-							</span>
-						)}
-						{showUnreadFilterBadge && (
-							<span className="inline-flex items-center gap-1 rounded-full bg-stone-200/80 px-2 py-0.5 font-medium text-stone-700 dark:bg-stone-800 dark:text-stone-300">
-								<span>仅看未读</span>
-								<button
-									type="button"
-									onClick={onToggleUnreadOnly}
-									aria-label="取消仅看未读"
-									className="rounded-full p-0.5 hover:bg-stone-300/80 dark:hover:bg-stone-700"
-								>
-									<X className="h-2.5 w-2.5" />
-								</button>
-							</span>
-						)}
-						{isFetching && !isLoading && (
-							<Loader2 className="ml-auto h-3 w-3 animate-spin text-stone-400" aria-label="更新中" />
+				{(hasActiveSearch || showUnreadFilterBadge || onSortModeChange) && (
+					<div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+						<div className="flex min-w-0 flex-wrap items-center gap-1.5">
+							{hasActiveSearch && (
+								<span className="inline-flex items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 font-medium text-orange-700 dark:bg-orange-500/20 dark:text-orange-300">
+									<span className="max-w-[140px] truncate">搜索：{searchQuery.trim()}</span>
+									<button
+										type="button"
+										onClick={() => (onClearSearch ? onClearSearch() : onSearchChange(""))}
+										aria-label="清除搜索条件"
+										className="rounded-full p-0.5 hover:bg-orange-500/20"
+									>
+										<X className="h-2.5 w-2.5" />
+									</button>
+								</span>
+							)}
+							{showUnreadFilterBadge && (
+								<span className="inline-flex items-center gap-1 rounded-full bg-stone-200/80 px-2 py-0.5 font-medium text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+									<span>仅看未读</span>
+									<button
+										type="button"
+										onClick={onToggleUnreadOnly}
+										aria-label="取消仅看未读"
+										className="rounded-full p-0.5 hover:bg-stone-300/80 dark:hover:bg-stone-700"
+									>
+										<X className="h-2.5 w-2.5" />
+									</button>
+								</span>
+							)}
+							{isFetching && !isLoading && (
+								<Loader2 className="h-3 w-3 animate-spin text-stone-400" aria-label="更新中" />
+							)}
+						</div>
+
+						{onSortModeChange && (
+							<SegmentedControl<ArticleSortMode>
+								options={SORT_MODE_OPTIONS}
+								value={sortMode}
+								onChange={onSortModeChange}
+								size="xs"
+								ariaLabel="文章排序方式"
+								className="ml-auto shrink-0"
+							/>
 						)}
 					</div>
 				)}
@@ -590,13 +637,21 @@ export function ArticleList({
 														静默
 													</span>
 												) : null}
+												{article.ai_content_type && article.ai_content_type !== "other" && (
+													<span className="rounded-md bg-stone-100/90 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-500 dark:bg-stone-800/90 dark:text-stone-400">
+														{CONTENT_TYPE_LABELS[article.ai_content_type]}
+													</span>
+												)}
 												{article.ai_score !== null && (
 													<span
-														className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${
-															article.ai_score >= 4
-																? "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
-																: "bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-400"
-														}`}
+														title={
+															typeof article.ai_score_100 === "number"
+																? `AI 评分 ${article.ai_score}★ (${article.ai_score_100}/100)`
+																: `AI 评分 ${article.ai_score}★`
+														}
+														className={`rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${getListScoreBadgeClass(
+															article.ai_score,
+														)}`}
 													>
 														{article.ai_score}★
 													</span>

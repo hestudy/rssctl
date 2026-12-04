@@ -1,6 +1,15 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import type { ArticleDetail, ArticleSummary, ArticleTranslation, FeedTier } from "../../shared/types";
+import type {
+	AiContentType,
+	AiMeta,
+	ArticleDetail,
+	ArticleSortMode,
+	ArticleSummarizeMode,
+	ArticleSummary,
+	ArticleTranslation,
+	FeedTier,
+} from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
 import { refreshSingleArticle } from "../services/rss-fetcher";
@@ -34,6 +43,9 @@ interface ArticleRow {
 	ai_points_json: string | null;
 	ai_tags_json: string | null;
 	ai_score: number | null;
+	ai_score_100?: number | null;
+	ai_content_type?: string | null;
+	ai_meta_json?: string | null;
 	ai_status: ArticleSummary["ai_status"];
 	ai_error: string | null;
 	is_read: number;
@@ -46,6 +58,17 @@ interface ArticleRow {
 	read_at: number | null;
 }
 
+const VALID_AI_CONTENT_TYPES = new Set<string>([
+	"news",
+	"release",
+	"engineering",
+	"tutorial",
+	"opinion",
+	"research",
+	"roundup",
+	"other",
+]);
+
 function safeParseArray(raw: string | null): string[] {
 	if (!raw) return [];
 	try {
@@ -53,6 +76,23 @@ function safeParseArray(raw: string | null): string[] {
 		return Array.isArray(val) ? val.map(String) : [];
 	} catch {
 		return [];
+	}
+}
+
+function safeParseAiContentType(raw: string | null | undefined): AiContentType | null {
+	if (!raw) return null;
+	const normalized = raw.trim().toLowerCase();
+	return VALID_AI_CONTENT_TYPES.has(normalized) ? (normalized as AiContentType) : null;
+}
+
+function safeParseAiMeta(raw: string | null | undefined): AiMeta | null {
+	if (!raw) return null;
+	try {
+		const val = JSON.parse(raw);
+		if (!val || typeof val !== "object" || Array.isArray(val)) return null;
+		return val as AiMeta;
+	} catch {
+		return null;
 	}
 }
 
@@ -77,6 +117,9 @@ function mapArticleRow(row: ArticleRow): ArticleSummary {
 		ai_points: safeParseArray(row.ai_points_json),
 		ai_tags: safeParseArray(row.ai_tags_json),
 		ai_score: row.ai_score,
+		ai_score_100: typeof row.ai_score_100 === "number" ? row.ai_score_100 : null,
+		ai_content_type: safeParseAiContentType(row.ai_content_type),
+		ai_meta: safeParseAiMeta(row.ai_meta_json),
 		ai_status: row.ai_status,
 		ai_error: row.ai_error,
 		is_read: row.is_read === 1,
@@ -170,19 +213,24 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const q = c.req.query("q")?.trim() || "";
 		const unreadOnly = c.req.query("unreadOnly") === "true";
 		const includeMuted = c.req.query("includeMuted") === "true";
+		const sort: ArticleSortMode = c.req.query("sort") === "score" ? "score" : "latest";
 		const limit = Math.min(100, Math.max(1, Number(c.req.query("limit")) || 40));
 		const offset = Math.max(0, Number(c.req.query("offset")) || 0);
 
 		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly, includeMuted });
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+		const orderBySql =
+			sort === "score"
+				? "ORDER BY COALESCE(a.ai_score_100, COALESCE(a.ai_score, 0) * 18) DESC, a.published_at DESC, a.id DESC"
+				: "ORDER BY a.published_at DESC, a.fetched_at DESC";
 		const sql = `
 			SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.tier AS feed_tier, f.icon_url AS feed_icon_url
 			FROM articles a
 			JOIN feeds f ON f.id = a.feed_id
 			${joinFts}
 			${whereSql}
-			ORDER BY a.published_at DESC, a.fetched_at DESC
+			${orderBySql}
 			LIMIT ? OFFSET ?
 		`;
 
@@ -367,8 +415,14 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 	})
 	.post("/articles/:id/summarize", async (c) => {
 		const id = c.req.param("id");
+		const queryMode = c.req.query("mode")?.trim().toLowerCase();
+		const body = await c.req
+			.json<{ mode?: unknown }>()
+			.catch(() => ({} as { mode?: unknown }));
+		const rawMode = queryMode || (typeof body.mode === "string" ? body.mode.trim().toLowerCase() : "");
+		const mode: ArticleSummarizeMode = rawMode === "deep" ? "deep" : "standard";
 		try {
-			const summary = await enrichArticleWithAi(c.env, id);
+			const summary = await enrichArticleWithAi(c.env, id, { mode });
 			return c.json({ summary });
 		} catch (err) {
 			return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);

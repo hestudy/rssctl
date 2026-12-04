@@ -8,18 +8,42 @@ import {
 	type TranslatableBlock,
 } from "../../shared/article-dom";
 import type {
+	AiContentType,
+	AiMeta,
+	AiScoreFlag,
+	AiSubscores,
 	AppSettings,
+	ArticleSummarizeMode,
 	ArticleTranslation,
+	DigestCluster,
+	DigestClusterItem,
+	DigestContent,
+	DigestEditionType,
+	DigestGenerateOptions,
+	DigestMeta,
+	DigestMustRead,
+	DigestOverviewItem,
+	DigestQuickHit,
 	DigestRecord,
+	DigestScope,
+	FeedTier,
+	FeedType,
+	FulltextStatus,
 	ProfileEvolutionSuggestion,
+	SummaryStyle,
 	TranslationSegment,
 } from "../../shared/types";
-import { countEffectiveWords, htmlToPlainText, needsTitleTranslation } from "./sanitizer";
+import { countEffectiveWords, htmlToLlmContext, needsTitleTranslation } from "./sanitizer";
 import {
 	DEFAULT_AI_MIN_WORDS,
+	DEFAULT_SUMMARY_STYLE,
 	getAppSettings,
 	getDailyAutoAiUsage,
+	getDateKeyInTimeZone,
 	incrementDailyAutoAiUsage,
+	normalizeDigestTimezone,
+	normalizeSummaryFocus,
+	normalizeSummaryStyle,
 	parseNonNegativeInt,
 } from "./settings";
 
@@ -34,16 +58,501 @@ export interface ArticleSummaryOutput {
 	points: string[];
 	tags: string[];
 	score: number;
+	score_100: number;
+	content_type: AiContentType;
+	meta: AiMeta;
+}
+
+export interface SummaryPromptOptions {
+	summaryStyle?: SummaryStyle;
+	summaryFocus?: string;
+	mode?: ArticleSummarizeMode;
+	starredExamples?: string[];
+	dislikedExamples?: string[];
+}
+
+export interface CalibratedScoreInput {
+	subscores?: Partial<AiSubscores> | null;
+	flags?: Array<AiScoreFlag | string> | null;
+	hasProfile?: boolean;
+	avoidTopicHit?: boolean;
+	interestTopicHit?: boolean;
+	noveltyPenalty?: number;
+	fallbackRawScore?: number;
+}
+
+export interface CalibratedScoreResult {
+	score: number;
+	score_100: number;
+	subscores: AiSubscores;
+	flags: AiScoreFlag[];
+	novelty_penalty: number;
+}
+
+export interface DuplicateCoverageCandidate {
+	id: string;
+	title: string;
+	title_zh?: string | null;
+	url?: string | null;
+	entities?: string[];
+	fetched_at?: number;
+	published_at?: number;
+	baseScore100?: number;
+	noveltySubscore?: number;
+}
+
+export interface RecentCoverageArticle {
+	id: string;
+	title: string;
+	title_zh?: string | null;
+	url?: string | null;
+	entities?: string[];
+	ai_meta_json?: string | null;
+	ai_score?: number | null;
+	ai_score_100?: number | null;
+	fetched_at?: number;
+	published_at?: number;
+}
+
+export interface DuplicateCoverageResult {
+	isDuplicate: boolean;
+	penalty: number;
+	matchedArticleId: string | null;
+	matchedTitle: string | null;
+	similarity: number;
+}
+
+export interface DigestCandidateRow {
+	id: string;
+	feed_id: string;
+	title: string;
+	title_zh: string | null;
+	url: string | null;
+	author?: string | null;
+	published_at: number;
+	fetched_at?: number;
+	excerpt: string;
+	ai_tldr: string | null;
+	ai_points_json?: string | null;
+	ai_tags_json?: string | null;
+	ai_score: number | null;
+	ai_score_100?: number | null;
+	ai_content_type?: AiContentType | string | null;
+	ai_meta_json?: string | null;
+	is_boosted?: number;
+	is_starred?: number;
+	is_read?: number;
+	feed_title: string;
+	feed_tier?: FeedTier | string | null;
+	feed_type?: FeedType | string | null;
+	feed_icon_url?: string | null;
+	folder_name?: string | null;
+}
+
+export interface CuratedDigestSibling {
+	id: string;
+	title: string;
+	feed_title: string;
+	url: string | null;
+}
+
+export interface CuratedDigestItem {
+	ref: string;
+	id: string;
+	feed_id: string;
+	title: string;
+	title_zh: string | null;
+	url: string | null;
+	feed_title: string;
+	feed_tier: FeedTier;
+	feed_type: FeedType;
+	folder_name: string | null;
+	published_at: number;
+	excerpt: string;
+	ai_tldr: string | null;
+	ai_points: string[];
+	ai_tags: string[];
+	ai_score: number | null;
+	ai_score_100: number | null;
+	ai_content_type: AiContentType;
+	ai_meta: AiMeta | null;
+	is_boosted: boolean;
+	is_starred: boolean;
+	is_read: boolean;
+	rank_score: number;
+	merged_siblings: CuratedDigestSibling[];
+}
+
+export interface CurateDigestOptions {
+	editionType?: DigestEditionType;
+	perFeedCap?: number;
+	maxItems?: number;
+	focusTopic?: string;
+	interestTopics?: string;
+}
+
+export interface CuratedDigestSelection {
+	items: CuratedDigestItem[];
+	topTags: string[];
+	droppedByFeedCap: number;
+	mergedDuplicates: number;
+}
+
+export interface DigestArticleMetaForRender {
+	ref: string;
+	id: string;
+	title: string;
+	title_zh?: string | null;
+	url?: string | null;
+	feed_title: string;
+	folder_name?: string | null;
+	ai_score?: number | null;
+	ai_score_100?: number | null;
+	ai_content_type?: AiContentType | null;
+	ai_tldr?: string | null;
+	ai_points?: string[];
+	ai_tags?: string[];
+	ai_meta?: AiMeta | null;
+	excerpt?: string;
+	merged_siblings?: CuratedDigestSibling[];
+}
+
+const VALID_CONTENT_TYPES = new Set<AiContentType>([
+	"news",
+	"release",
+	"engineering",
+	"tutorial",
+	"opinion",
+	"research",
+	"roundup",
+	"other",
+]);
+
+const CONTENT_TYPE_SYNONYMS: Record<string, AiContentType> = {
+	changelog: "release",
+	launch: "release",
+	announcement: "release",
+	essay: "opinion",
+	editorial: "opinion",
+	commentary: "opinion",
+	analysis: "engineering",
+	postmortem: "engineering",
+	architecture: "engineering",
+	guide: "tutorial",
+	howto: "tutorial",
+	"how-to": "tutorial",
+	paper: "research",
+	study: "research",
+	benchmark: "research",
+	newsletter: "roundup",
+	digest: "roundup",
+	weekly: "roundup",
+};
+
+const VALID_SCORE_FLAGS = new Set<AiScoreFlag>([
+	"rehashed_news",
+	"promotional",
+	"thin_evidence",
+	"clickbait",
+	"truncated_snippet",
+	"duplicate_coverage",
+]);
+
+const LATIN_STOPWORDS = new Set<string>([
+	"the",
+	"and",
+	"for",
+	"with",
+	"from",
+	"that",
+	"this",
+	"into",
+	"your",
+	"our",
+	"are",
+	"was",
+	"were",
+	"have",
+	"has",
+	"had",
+	"not",
+	"but",
+	"you",
+	"all",
+	"can",
+	"how",
+	"why",
+	"what",
+	"when",
+	"where",
+	"who",
+	"new",
+	"now",
+	"about",
+	"over",
+	"more",
+	"after",
+	"before",
+	"using",
+	"via",
+]);
+
+const CONTENT_TYPE_LABELS_ZH: Record<AiContentType, string> = {
+	news: "快讯",
+	release: "版本发布",
+	engineering: "工程实践",
+	tutorial: "教程指南",
+	opinion: "观点评论",
+	research: "研究论文",
+	roundup: "资讯汇总",
+	other: "综合",
+};
+
+function normalizeContentType(raw: unknown): AiContentType {
+	if (typeof raw !== "string") return "other";
+	const cleaned = raw.trim().toLowerCase();
+	if (VALID_CONTENT_TYPES.has(cleaned as AiContentType)) {
+		return cleaned as AiContentType;
+	}
+	return CONTENT_TYPE_SYNONYMS[cleaned] ?? "other";
+}
+
+function normalizeScoreFlags(raw: unknown): AiScoreFlag[] {
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set<AiScoreFlag>();
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const cleaned = item.trim().toLowerCase() as AiScoreFlag;
+		if (VALID_SCORE_FLAGS.has(cleaned)) {
+			seen.add(cleaned);
+		}
+	}
+	return Array.from(seen);
+}
+
+function parseJsonStringArray(raw: string | null | undefined): string[] {
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		return parsed.map((v) => String(v).trim()).filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
+export function parseAiMeta(raw: string | null | undefined): AiMeta | null {
+	if (!raw || !raw.trim()) return null;
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const obj = parsed as Record<string, unknown>;
+		const meta: AiMeta = {};
+
+		if (obj.subscores && typeof obj.subscores === "object" && !Array.isArray(obj.subscores)) {
+			const sub = obj.subscores as Record<string, unknown>;
+			const depth = Number(sub.depth);
+			const novelty = Number(sub.novelty);
+			if (Number.isFinite(depth) && Number.isFinite(novelty)) {
+				const subscores: AiSubscores = {
+					depth: Math.min(3, Math.max(0, Math.round(depth))),
+					novelty: Math.min(2, Math.max(0, Math.round(novelty))),
+				};
+				if (sub.relevance !== undefined && sub.relevance !== null && Number.isFinite(Number(sub.relevance))) {
+					subscores.relevance = Math.min(3, Math.max(0, Math.round(Number(sub.relevance))));
+				}
+				meta.subscores = subscores;
+			}
+		}
+
+		const flags = normalizeScoreFlags(obj.flags);
+		if (flags.length > 0) meta.flags = flags;
+
+		if (typeof obj.verdict === "string" && obj.verdict.trim()) {
+			meta.verdict = obj.verdict.trim().slice(0, 240);
+		}
+
+		if (Array.isArray(obj.entities)) {
+			const entities = Array.from(
+				new Set(obj.entities.map((e) => String(e).trim()).filter(Boolean)),
+			).slice(0, 6);
+			if (entities.length > 0) meta.entities = entities;
+		}
+
+		if (obj.summary_source === "fulltext" || obj.summary_source === "rss") {
+			meta.summary_source = obj.summary_source;
+		}
+
+		if (obj.mode === "standard" || obj.mode === "deep") {
+			meta.mode = obj.mode;
+		}
+
+		if (typeof obj.novelty_penalty === "number" && Number.isFinite(obj.novelty_penalty) && obj.novelty_penalty > 0) {
+			meta.novelty_penalty = Math.round(obj.novelty_penalty);
+		}
+
+		return Object.keys(meta).length > 0 ? meta : null;
+	} catch {
+		return null;
+	}
+}
+
+export function parseDigestContent(raw: string | null | undefined): DigestContent | null {
+	if (!raw || !raw.trim()) return null;
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const obj = parsed as Record<string, unknown>;
+		const headline = typeof obj.headline === "string" ? obj.headline.trim() : "";
+		if (!headline) return null;
+
+		const overview: DigestOverviewItem[] = Array.isArray(obj.overview)
+			? obj.overview
+					.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+					.map((item) => ({
+						text: typeof item.text === "string" ? item.text.trim() : "",
+						article_refs: Array.isArray(item.article_refs)
+							? item.article_refs.map((r) => String(r).trim()).filter(Boolean)
+							: [],
+						...(Array.isArray(item.article_ids)
+							? { article_ids: item.article_ids.map((id) => String(id).trim()).filter(Boolean) }
+							: {}),
+					}))
+					.filter((item) => Boolean(item.text))
+			: [];
+
+		const must_reads: DigestMustRead[] = Array.isArray(obj.must_reads)
+			? obj.must_reads
+					.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+					.map((item) => ({
+						article_ref: typeof item.article_ref === "string" ? item.article_ref.trim() : "",
+						...(typeof item.article_id === "string" && item.article_id.trim()
+							? { article_id: item.article_id.trim() }
+							: {}),
+						why_it_matters: typeof item.why_it_matters === "string" ? item.why_it_matters.trim() : "",
+						key_takeaways: Array.isArray(item.key_takeaways)
+							? item.key_takeaways.map((t) => String(t).trim()).filter(Boolean)
+							: [],
+						...(typeof item.reading_angle === "string" && item.reading_angle.trim()
+							? { reading_angle: item.reading_angle.trim() }
+							: {}),
+					}))
+					.filter((item) => Boolean(item.article_ref && item.why_it_matters))
+			: [];
+
+		const clusters: DigestCluster[] = Array.isArray(obj.clusters)
+			? obj.clusters
+					.filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+					.map((c) => {
+						const items: DigestClusterItem[] = Array.isArray(c.items)
+							? c.items
+									.filter((it): it is Record<string, unknown> => Boolean(it && typeof it === "object"))
+									.map((it) => ({
+										article_refs: Array.isArray(it.article_refs)
+											? it.article_refs.map((r) => String(r).trim()).filter(Boolean)
+											: [],
+										...(Array.isArray(it.article_ids)
+											? { article_ids: it.article_ids.map((id) => String(id).trim()).filter(Boolean) }
+											: {}),
+										one_liner: typeof it.one_liner === "string" ? it.one_liner.trim() : "",
+									}))
+									.filter((it) => Boolean(it.one_liner && it.article_refs.length > 0))
+							: [];
+						return {
+							theme: typeof c.theme === "string" ? c.theme.trim() : "",
+							summary: typeof c.summary === "string" ? c.summary.trim() : "",
+							items,
+						};
+					})
+					.filter((c) => Boolean(c.theme && c.items.length > 0))
+			: [];
+
+		const quick_hits: DigestQuickHit[] = Array.isArray(obj.quick_hits)
+			? obj.quick_hits
+					.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+					.map((q) => ({
+						article_ref: typeof q.article_ref === "string" ? q.article_ref.trim() : "",
+						...(typeof q.article_id === "string" && q.article_id.trim()
+							? { article_id: q.article_id.trim() }
+							: {}),
+						tag: typeof q.tag === "string" && q.tag.trim() ? q.tag.trim() : "动态",
+						one_liner: typeof q.one_liner === "string" ? q.one_liner.trim() : "",
+					}))
+					.filter((q) => Boolean(q.article_ref && q.one_liner))
+			: [];
+
+		return { headline, overview, must_reads, clusters, quick_hits };
+	} catch {
+		return null;
+	}
+}
+
+export function parseDigestMeta(raw: string | null | undefined): DigestMeta | null {
+	if (!raw || !raw.trim()) return null;
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const obj = parsed as Record<string, unknown>;
+		const scanned_count = Number(obj.scanned_count);
+		const feed_count = Number(obj.feed_count);
+		const curated_count = Number(obj.curated_count);
+		const window_hours = Number(obj.window_hours);
+
+		const meta: DigestMeta = {
+			scanned_count: Number.isFinite(scanned_count) && scanned_count >= 0 ? Math.round(scanned_count) : 0,
+			feed_count: Number.isFinite(feed_count) && feed_count >= 0 ? Math.round(feed_count) : 0,
+			curated_count: Number.isFinite(curated_count) && curated_count >= 0 ? Math.round(curated_count) : 0,
+			window_hours: Number.isFinite(window_hours) && window_hours > 0 ? Math.round(window_hours) : 24,
+		};
+
+		if (obj.edition_type === "daily" || obj.edition_type === "weekly") {
+			meta.edition_type = obj.edition_type;
+		}
+		if (obj.scope === "all" || obj.scope === "unread" || obj.scope === "folder") {
+			meta.scope = obj.scope;
+		}
+		if (typeof obj.folder_id === "string" && obj.folder_id.trim()) {
+			meta.folder_id = obj.folder_id.trim();
+		}
+		if (typeof obj.focus_topic === "string" && obj.focus_topic.trim()) {
+			meta.focus_topic = obj.focus_topic.trim();
+		}
+		if (typeof obj.model === "string" && obj.model.trim()) {
+			meta.model = obj.model.trim();
+		}
+		if (typeof obj.used_fallback === "boolean") {
+			meta.used_fallback = obj.used_fallback;
+		}
+		if (typeof obj.lead_headline === "string" && obj.lead_headline.trim()) {
+			meta.lead_headline = obj.lead_headline.trim();
+		}
+		if (Array.isArray(obj.top_tags)) {
+			meta.top_tags = obj.top_tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 6);
+		}
+		if (typeof obj.timezone === "string" && obj.timezone.trim()) {
+			meta.timezone = obj.timezone.trim();
+		}
+
+		return meta;
+	} catch {
+		return null;
+	}
 }
 
 async function runLlmCompletion(
 	env: Env,
 	settings: AppSettings,
 	messages: ChatMessage[],
-	options: { maxTokens?: number; temperature?: number; jsonMode?: boolean } = {},
+	options: {
+		maxTokens?: number;
+		temperature?: number;
+		jsonMode?: boolean;
+		enableThinking?: boolean;
+		timeoutMs?: number;
+	} = {},
 ): Promise<{ text: string; model: string }> {
-	const maxTokens = options.maxTokens ?? 700;
-	const temperature = options.temperature ?? 0.2;
+	const maxTokens = options.maxTokens ?? 1000;
+	const temperature = options.temperature ?? 0.28;
 
 	// Provider 1: External OpenAI-compatible API (DeepSeek / Gemini / OpenAI / Cloudflare AI Gateway)
 	if (settings.ai_provider === "openai-compatible" && settings.external_ai_base_url && env.EXTERNAL_AI_API_KEY) {
@@ -65,7 +574,7 @@ async function runLlmCompletion(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: AbortSignal.timeout(45_000),
+			signal: AbortSignal.timeout(options.timeoutMs ?? 45_000),
 		});
 
 		if (!res.ok) {
@@ -91,11 +600,11 @@ async function runLlmCompletion(
 		temperature,
 	};
 
-	// Disable reasoning chain-of-thought on thinking-capable flash models to keep latency & token cost minimal
+	// Keep background ingestion fast/cheap with thinking off; enable thinking on demand in deep mode
 	if (/glm-4\.7|glm-5/i.test(model)) {
-		payload.chat_template_kwargs = { enable_thinking: false };
+		payload.chat_template_kwargs = { enable_thinking: Boolean(options.enableThinking) };
 	} else if (/deepseek-v4|qwen3/i.test(model)) {
-		payload.reasoning_effort = "none";
+		payload.reasoning_effort = options.enableThinking ? "medium" : "none";
 	}
 	if (options.jsonMode) {
 		payload.response_format = { type: "json_object" };
@@ -114,17 +623,358 @@ async function runLlmCompletion(
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
-	const cleaned = raw
+	const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+	const cleaned = withoutThink
 		.replace(/^```(?:json)?\s*/i, "")
 		.replace(/\s*```\s*$/i, "")
 		.trim();
+	try {
+		const direct = JSON.parse(cleaned) as unknown;
+		if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+			return direct as Record<string, unknown>;
+		}
+	} catch {
+		// Fall through to bracket slicing
+	}
 	const start = cleaned.indexOf("{");
 	const end = cleaned.lastIndexOf("}");
 	if (start === -1 || end === -1 || end <= start) return null;
 	try {
-		return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+		const sliced = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+		if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) {
+			return sliced as Record<string, unknown>;
+		}
+		return null;
 	} catch {
 		return null;
+	}
+}
+
+function splitTopicKeywords(raw: string): string[] {
+	return raw
+		.split(/[,，、;；\n|]+/)
+		.map((s) => s.trim().toLowerCase())
+		.filter((s) => s.length >= 2);
+}
+
+function matchesTopicKeywords(haystack: string, rawTopics: string): boolean {
+	const keywords = splitTopicKeywords(rawTopics);
+	if (keywords.length === 0) return false;
+	const lower = haystack.toLowerCase();
+	return keywords.some((kw) => lower.includes(kw));
+}
+
+function canonicalizeUrlForDedup(rawUrl: string | null | undefined): string {
+	if (!rawUrl) return "";
+	try {
+		const u = new URL(rawUrl.trim());
+		const dropParams = new Set([
+			"utm_source",
+			"utm_medium",
+			"utm_campaign",
+			"utm_term",
+			"utm_content",
+			"ref",
+			"source",
+			"fbclid",
+			"gclid",
+		]);
+		for (const key of Array.from(u.searchParams.keys())) {
+			if (dropParams.has(key.toLowerCase())) {
+				u.searchParams.delete(key);
+			}
+		}
+		const host = u.hostname.toLowerCase().replace(/^www\./, "");
+		const path = u.pathname.replace(/\/+$/, "") || "/";
+		const qs = u.searchParams.toString();
+		return `${host}${path}${qs ? `?${qs}` : ""}`;
+	} catch {
+		return "";
+	}
+}
+
+function extractTitleBigrams(text: string): Set<string> {
+	const result = new Set<string>();
+	if (!text) return result;
+	const normalized = text.normalize("NFKC").toLowerCase();
+
+	// CJK / Kana / Hangul character 2-grams (works accurately for Chinese/Japanese/Korean without FTS5 unicode61)
+	const cjkRuns = normalized.match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) || [];
+	for (const run of cjkRuns) {
+		if (run.length === 1) {
+			result.add(`c:${run}`);
+		} else {
+			for (let i = 0; i < run.length - 1; i++) {
+				result.add(`c:${run.slice(i, i + 2)}`);
+			}
+		}
+	}
+
+	// Latin + numeric tokens and word bigrams (collapse hyphenated product names like GPT-5 -> gpt5)
+	const latinWords = (normalized.match(/[a-z0-9]+(?:[-.][a-z0-9]+)*/g) || [])
+		.map((w) => w.replace(/[-.]/g, ""))
+		.filter((w) => w.length >= 2 && !LATIN_STOPWORDS.has(w));
+
+	for (let i = 0; i < latinWords.length; i++) {
+		result.add(`w:${latinWords[i]}`);
+		if (i + 1 < latinWords.length) {
+			result.add(`wb:${latinWords[i]}_${latinWords[i + 1]}`);
+		}
+	}
+
+	return result;
+}
+
+function normalizeEntityTokens(entities: string[] | undefined): Set<string> {
+	const out = new Set<string>();
+	if (!entities || entities.length === 0) return out;
+	for (const raw of entities) {
+		const cleaned = raw
+			.normalize("NFKC")
+			.toLowerCase()
+			.replace(/[\s\-_.·]+/g, "")
+			.trim();
+		if (cleaned.length >= 2) {
+			out.add(cleaned);
+		}
+	}
+	return out;
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+	if (a.size === 0 || b.size === 0) return 0;
+	let intersection = 0;
+	const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+	for (const item of smaller) {
+		if (larger.has(item)) intersection++;
+	}
+	const union = a.size + b.size - intersection;
+	return union === 0 ? 0 : intersection / union;
+}
+
+function computePairStorySimilarity(
+	a: { title: string; title_zh?: string | null; url?: string | null; entities?: string[] },
+	b: { title: string; title_zh?: string | null; url?: string | null; entities?: string[] },
+): { similarity: number; titleSim: number; entityOverlap: number; exactUrl: boolean } {
+	const urlA = canonicalizeUrlForDedup(a.url);
+	const urlB = canonicalizeUrlForDedup(b.url);
+	if (urlA && urlB && urlA === urlB) {
+		return { similarity: 1, titleSim: 1, entityOverlap: 0, exactUrl: true };
+	}
+
+	const aTitles = [a.title, a.title_zh].filter((t): t is string => Boolean(t && t.trim()));
+	const bTitles = [b.title, b.title_zh].filter((t): t is string => Boolean(t && t.trim()));
+	const aSets = aTitles.map(extractTitleBigrams);
+	const bSets = bTitles.map(extractTitleBigrams);
+
+	let titleSim = 0;
+	for (const sA of aSets) {
+		for (const sB of bSets) {
+			const sim = jaccardSimilarity(sA, sB);
+			if (sim > titleSim) titleSim = sim;
+		}
+	}
+
+	const entA = normalizeEntityTokens(a.entities);
+	const entB = normalizeEntityTokens(b.entities);
+	let entityOverlap = 0;
+	for (const e of entA) {
+		if (entB.has(e)) entityOverlap++;
+	}
+	const entitySim = jaccardSimilarity(entA, entB);
+	const combined = Math.min(1, titleSim * 0.72 + entitySim * 0.28 + (entityOverlap >= 2 ? 0.12 : 0));
+
+	return { similarity: combined, titleSim, entityOverlap, exactUrl: false };
+}
+
+export function detectRecentDuplicateCoverage(
+	candidate: DuplicateCoverageCandidate,
+	recentArticles: RecentCoverageArticle[],
+): DuplicateCoverageResult {
+	let bestMatch: {
+		id: string;
+		title: string;
+		similarity: number;
+		penalty: number;
+	} | null = null;
+
+	const candidateBase = candidate.baseScore100 ?? 55;
+	const candidateFetched = candidate.fetched_at ?? Math.floor(Date.now() / 1000);
+
+	for (const recent of recentArticles) {
+		if (!recent || recent.id === candidate.id) continue;
+
+		const recentEntities = recent.entities ?? parseAiMeta(recent.ai_meta_json)?.entities ?? [];
+		const pair = computePairStorySimilarity(
+			{
+				title: candidate.title,
+				title_zh: candidate.title_zh,
+				url: candidate.url,
+				entities: candidate.entities,
+			},
+			{
+				title: recent.title,
+				title_zh: recent.title_zh,
+				url: recent.url,
+				entities: recentEntities,
+			},
+		);
+
+		const isStrongOverlap =
+			pair.exactUrl ||
+			pair.titleSim >= 0.42 ||
+			(pair.entityOverlap >= 2 && pair.titleSim >= 0.2) ||
+			(pair.entityOverlap >= 1 && pair.titleSim >= 0.28) ||
+			(pair.entityOverlap >= 2 && pair.similarity >= 0.5);
+
+		if (!isStrongOverlap) continue;
+
+		const recentScore100 =
+			recent.ai_score_100 ?? (recent.ai_score !== null && recent.ai_score !== undefined ? recent.ai_score * 18 : 54);
+		const recentIsEarlier =
+			recent.fetched_at !== undefined
+				? recent.fetched_at <= candidateFetched
+				: recent.published_at !== undefined && candidate.published_at !== undefined
+					? recent.published_at <= candidate.published_at
+					: true;
+		const recentIsHigherOrComparable = recentScore100 >= candidateBase - 8;
+
+		// Do not heavily penalize a strictly deeper primary-source piece over an earlier shallow news blurb
+		if (
+			!pair.exactUrl &&
+			candidate.noveltySubscore === 2 &&
+			candidateBase >= recentScore100 + 12
+		) {
+			continue;
+		}
+		if (!recentIsEarlier && !recentIsHigherOrComparable) {
+			continue;
+		}
+
+		let penalty = 12;
+		if (pair.exactUrl || pair.titleSim >= 0.65) {
+			penalty = 22;
+		} else if (pair.titleSim >= 0.42 || (pair.entityOverlap >= 2 && pair.titleSim >= 0.25)) {
+			penalty = 16;
+		}
+
+		if (!bestMatch || penalty > bestMatch.penalty || (penalty === bestMatch.penalty && pair.similarity > bestMatch.similarity)) {
+			bestMatch = {
+				id: recent.id,
+				title: recent.title_zh || recent.title,
+				similarity: Number(pair.similarity.toFixed(3)),
+				penalty,
+			};
+		}
+	}
+
+	if (!bestMatch) {
+		return {
+			isDuplicate: false,
+			penalty: 0,
+			matchedArticleId: null,
+			matchedTitle: null,
+			similarity: 0,
+		};
+	}
+
+	return {
+		isDuplicate: true,
+		penalty: bestMatch.penalty,
+		matchedArticleId: bestMatch.id,
+		matchedTitle: bestMatch.title,
+		similarity: bestMatch.similarity,
+	};
+}
+
+export function computeCalibratedScore(input: CalibratedScoreInput): CalibratedScoreResult {
+	const hasProfile = Boolean(input.hasProfile);
+	const rawSub = input.subscores ?? null;
+	const hasDepth = rawSub !== null && rawSub.depth !== undefined && Number.isFinite(Number(rawSub.depth));
+	const hasNovelty = rawSub !== null && rawSub.novelty !== undefined && Number.isFinite(Number(rawSub.novelty));
+
+	// Fallback estimation if a weaker model omitted subscores entirely
+	const fallbackStar = Number.isFinite(Number(input.fallbackRawScore))
+		? Math.min(5, Math.max(1, Math.round(Number(input.fallbackRawScore))))
+		: 3;
+	const defaultDepth = fallbackStar >= 5 ? 3 : fallbackStar === 4 ? 2 : fallbackStar <= 1 ? 0 : 1;
+	const defaultNovelty = fallbackStar >= 4 ? 1 : fallbackStar <= 2 ? 0 : 1;
+
+	const depth = hasDepth ? Math.min(3, Math.max(0, Math.round(Number(rawSub!.depth)))) : defaultDepth;
+	const novelty = hasNovelty ? Math.min(2, Math.max(0, Math.round(Number(rawSub!.novelty)))) : defaultNovelty;
+
+	let relevance: number | undefined;
+	if (hasProfile) {
+		if (rawSub && rawSub.relevance !== undefined && rawSub.relevance !== null && Number.isFinite(Number(rawSub.relevance))) {
+			relevance = Math.min(3, Math.max(0, Math.round(Number(rawSub.relevance))));
+		} else {
+			relevance = input.avoidTopicHit ? 0 : input.interestTopicHit ? 2 : 1;
+		}
+	}
+
+	const flags = normalizeScoreFlags(input.flags);
+	const flagSet = new Set<AiScoreFlag>(flags);
+
+	let noveltyPenalty = Math.max(0, Math.min(35, Math.round(input.noveltyPenalty ?? 0)));
+	if (noveltyPenalty > 0) {
+		flagSet.add("duplicate_coverage");
+	} else if (flagSet.has("duplicate_coverage")) {
+		noveltyPenalty = 15;
+	}
+
+	let score100 = hasProfile
+		? 14 + depth * 17 + novelty * 10 + (relevance ?? 1) * 9
+		: 20 + depth * 20 + novelty * 11;
+
+	if (flagSet.has("promotional")) score100 -= 28;
+	if (flagSet.has("clickbait")) score100 -= 16;
+	if (flagSet.has("rehashed_news")) score100 -= 14;
+	if (flagSet.has("thin_evidence")) score100 -= 10;
+	if (flagSet.has("truncated_snippet")) score100 -= 8;
+	if (noveltyPenalty > 0) score100 -= noveltyPenalty;
+	if (input.avoidTopicHit) score100 -= 25;
+
+	// Hard cap <= 2★ (<50) whenever promotional or avoid_topics is triggered
+	if (flagSet.has("promotional") || input.avoidTopicHit) {
+		score100 = Math.min(score100, 45);
+	}
+
+	score100 = Math.min(100, Math.max(0, Math.round(score100)));
+
+	let score: number;
+	if (score100 >= 85) score = 5;
+	else if (score100 >= 70) score = 4;
+	else if (score100 >= 50) score = 3;
+	else if (score100 >= 30) score = 2;
+	else score = 1;
+
+	if (flagSet.has("promotional") || input.avoidTopicHit) {
+		score = Math.min(score, 2);
+	}
+
+	const subscores: AiSubscores = { depth, novelty };
+	if (relevance !== undefined) {
+		subscores.relevance = relevance;
+	}
+
+	return {
+		score,
+		score_100: score100,
+		subscores,
+		flags: Array.from(flagSet),
+		novelty_penalty: noveltyPenalty,
+	};
+}
+
+function describeSummaryStyle(style: SummaryStyle): string {
+	switch (style) {
+		case "deep":
+			return "Style = deep (深度拆解): Unpack underlying mechanisms, architecture decisions, quantitative evidence, assumptions, and concrete trade-offs.";
+		case "plain":
+			return "Style = plain (通俗直白): Write clearly with minimal jargon, explain technical concepts intuitively, while preserving exact numbers and key facts.";
+		case "sharp":
+		default:
+			return "Style = sharp (犀利精炼): High information density, direct conclusions, zero filler, and candidly call out hype, fluff, or missing evidence.";
 	}
 }
 
@@ -132,50 +982,149 @@ export function buildSummarySystemPrompt(
 	targetLang: string,
 	interestTopics = "",
 	avoidTopics = "",
+	options: SummaryPromptOptions = {},
 ): string {
 	const interest = interestTopics.trim();
 	const avoid = avoidTopics.trim();
+	const style = normalizeSummaryStyle(options.summaryStyle ?? DEFAULT_SUMMARY_STYLE);
+	const focus = normalizeSummaryFocus(options.summaryFocus);
+	const mode: ArticleSummarizeMode = options.mode === "deep" ? "deep" : "standard";
 
 	let profileBlock = "";
 	if (interest || avoid) {
-		profileBlock = `\n\nPersonal Reader Profile (MUST heavily influence "score"):`;
+		profileBlock = `\n\nPersonal Reader Profile (guides "subscores.relevance" and lightly prioritizes relevant angles in the summary without inventing facts):`;
 		if (interest) {
-			profileBlock += `\n- High-interest topics (boost to 4-5 if substantive): ${interest}`;
+			profileBlock += `\n- High-interest topics (foreground relevant details; score relevance=2-3 when directly aligned): ${interest}`;
 		}
 		if (avoid) {
-			profileBlock += `\n- Avoid / low-interest topics (cap score at 1-2 even if well-written): ${avoid}`;
+			profileBlock += `\n- Avoid / low-interest topics (set relevance=0 and add "promotional" if ad-like; these will be capped low): ${avoid}`;
 		}
-		profileBlock += `\n- Topics outside the reader's high-interest list should only receive 4-5 if they are truly landmark or universally insightful; otherwise score 2-3.`;
+		profileBlock += `\n- Off-interest articles should receive relevance=1 (general) unless they hit avoid topics (relevance=0).`;
 	}
 
-	return `You are a concise, high-signal tech & news reading assistant.
+	const starred = (options.starredExamples || []).map((t) => t.replace(/\s+/g, " ").trim().slice(0, 64)).filter(Boolean).slice(0, 3);
+	const disliked = (options.dislikedExamples || []).map((t) => t.replace(/\s+/g, " ").trim().slice(0, 64)).filter(Boolean).slice(0, 3);
+	let anchorBlock = "";
+	if (starred.length > 0 || disliked.length > 0) {
+		anchorBlock = `\n\nReader Calibration Anchors (concrete examples of taste):`;
+		if (starred.length > 0) {
+			anchorBlock += `\n- Reader considers 5★ (starred): ${starred.map((t) => `"${t}"`).join(" | ")}`;
+		}
+		if (disliked.length > 0) {
+			anchorBlock += `\n- Reader considers 1★ (disliked): ${disliked.map((t) => `"${t}"`).join(" | ")}`;
+		}
+	}
+
+	const focusBlock = focus ? `\n- Reader Summary Focus: ${focus}` : "";
+
+	const deepModeBlock =
+		mode === "deep"
+			? `\n\nDeep Critique Lens (mode=deep):
+- Go beyond surface summary: dissect the core argument structure, hidden assumptions, measured vs unverified claims, concrete engineering/product trade-offs, and key limitations.
+- Provide 3 to 5 dense "points" covering: mechanism/thesis, hard evidence or numbers, trade-offs/limitations, and practical applicability.
+- Make "verdict" an explicit critical judgment on whether the evidence holds up and who should act on it.`
+			: "";
+
+	const pointsLimitHint = mode === "deep" ? "3 to 5" : "0 to 4";
+	const relevanceHint = interest || avoid ? "<integer 0-3>" : "<null>";
+
+	return `You are a high-signal technical & editorial reading analyst.
 Analyze the article and return ONLY a valid JSON object (no markdown fences, no extra prose) with this exact schema:
 {
-  "title_zh": "Translate title into ${targetLang} if original is not already in ${targetLang}, otherwise null",
-  "tldr": "1-2 sentence sharp summary in ${targetLang}",
-  "points": ["key takeaway 1 in ${targetLang}", "key takeaway 2", "key takeaway 3"],
-  "tags": ["1 to 3 concise tags"],
-  "score": 4
+  "title_zh": "<translate title into ${targetLang} if original is not already in ${targetLang}, otherwise null>",
+  "content_type": "<news|release|engineering|tutorial|opinion|research|roundup|other>",
+  "tldr": "<1-2 sentence conclusion-first summary in ${targetLang}: actor + concrete fact, delta, numbers, or claim>",
+  "points": ["**<短标签>**：<concrete detail with ZERO overlap with tldr> (${pointsLimitHint} items)"],
+  "tags": ["<1 to 3 concise normalized tags>"],
+  "entities": ["<0 to 4 specific projects, products, models, or organizations>"],
+  "subscores": {
+    "depth": "<integer 0-3>",
+    "novelty": "<integer 0-2>",
+    "relevance": ${relevanceHint}
+  },
+  "flags": ["<0+ from: rehashed_news, promotional, thin_evidence, clickbait, truncated_snippet>"],
+  "verdict": "<concise 1-line reading triage rationale in ${targetLang}: why read or why skip>"
 }
-Scoring rubric (integer 1-5):
-5 = Must-read deep insight, original research, or major release strongly matching the reader's interests
-4 = High-value practical engineering, thoughtful analysis, or strong interest match
-3 = Standard news or useful update
-2 = Brief link post, routine announcement, off-topic piece, or thin commentary
-1 = Promotional, clickbait, avoided topic, or subscription confirmation${profileBlock}`;
+
+Summary Craft Rules:
+- ${describeSummaryStyle(style)}${focusBlock}
+- STRICTLY BAN meta-talk openers and filler: never start with "本文介绍了", "文章探讨了", "作者指出", "这篇文章", "综上所述", "具有重要意义", "值得关注", "This article discusses", "The author explains", or "In conclusion". Start directly with the subject/actor and the concrete fact, version, metric, or thesis.
+- Preserve concrete anchors: exact version numbers, latency/cost/benchmark figures, named trade-offs, and root causes.
+- Content-type adaptive extraction:
+  * release -> version numbers, concrete delta/features, breaking changes, migration impact.
+  * engineering -> problem/bottleneck -> mechanism/architecture -> measured result or trade-off.
+  * tutorial -> goal, core steps/prerequisites, key pitfalls.
+  * opinion -> core thesis, strongest evidence, main counter-argument or blind spot.
+  * research -> question, method/dataset, headline quantitative finding & limitation.
+  * roundup -> top 3-4 distinct stories/links instead of a vague umbrella summary.
+  * news -> who did what, key numbers/timeline, direct impact.
+- Dynamic "points" (${pointsLimitHint} items): use "**短标签**：具体内容" format (or "**Label**: detail" if not Chinese). Never repeat "tldr". If the piece is thin press copy or lacks evidence, output 0-1 points, add "thin_evidence" to "flags", and state it honestly in "verdict" instead of padding.
+
+Calibration & Sub-Score Rubric (CRITICAL):
+- Prior: Articles reaching you ALREADY passed spam filters and minimum word-count gates. Treat an ordinary, readable, competent tech blog or news post as BASELINE (depth=1, novelty=1). Writing a clean summary does NOT mean the article deserves high sub-scores.
+- Reserve depth=3 and novelty=2 for the top ~10% genuinely original, primary-source, or deeply measured pieces.
+- depth (0-3): 0 = fluff, PR press release, thin recap, or clickbait; 1 = routine news, standard overview, or basic tutorial; 2 = solid original engineering/analysis with concrete architecture, benchmarks, or trade-offs; 3 = rare landmark deep-dive, primary research, or rigorous postmortem.
+- novelty (0-2): 0 = second-hand rewrite, news rehash, or generic listicle; 1 = informed synthesis, notable product update, or fresh perspective; 2 = first-hand primary source (author built/measured/shipped it) or major ecosystem shift.
+- flags (optional array, include only when genuinely applicable): "rehashed_news", "promotional", "thin_evidence", "clickbait", "truncated_snippet" (when source is an incomplete RSS snippet).${profileBlock}${anchorBlock}${deepModeBlock}`;
+}
+
+export interface SummarizeArticleInput {
+	id: string;
+	title: string;
+	contentHtml: string;
+	url?: string | null;
+	author?: string | null;
+	publishedAt?: number | null;
+	fulltextStatus?: FulltextStatus;
+	feedTitle?: string | null;
+	feedType?: FeedType | null;
+	folderName?: string | null;
+	wordCount?: number;
+	mode?: ArticleSummarizeMode;
+	starredExamples?: string[];
+	dislikedExamples?: string[];
+	recentArticles?: RecentCoverageArticle[];
+	fetchedAt?: number;
 }
 
 export async function summarizeArticleContent(
 	env: Env,
-	article: { id: string; title: string; contentHtml: string; url?: string | null },
+	article: SummarizeArticleInput,
 ): Promise<ArticleSummaryOutput> {
 	const settings = await getAppSettings(env);
-	const plain = htmlToPlainText(article.contentHtml).slice(0, 8000);
+	const mode: ArticleSummarizeMode = article.mode === "deep" ? "deep" : "standard";
+	const wordCount = article.wordCount ?? countEffectiveWords(article.contentHtml);
+	const llmContext = htmlToLlmContext(article.contentHtml, 9000);
 	const targetLang = settings.target_language || "zh-CN";
+	const fulltextStatus: FulltextStatus = article.fulltextStatus ?? "rss";
+	const summarySource: "fulltext" | "rss" =
+		fulltextStatus === "fetched" || fulltextStatus === "browser" || fulltextStatus === "email"
+			? "fulltext"
+			: "rss";
 
-	const systemPrompt = buildSummarySystemPrompt(targetLang, settings.interest_topics, settings.avoid_topics);
+	const hasProfile = Boolean(settings.interest_topics.trim() || settings.avoid_topics.trim());
+	const systemPrompt = buildSummarySystemPrompt(targetLang, settings.interest_topics, settings.avoid_topics, {
+		summaryStyle: settings.summary_style,
+		summaryFocus: settings.summary_focus,
+		mode,
+		starredExamples: article.starredExamples,
+		dislikedExamples: article.dislikedExamples,
+	});
 
-	const userPrompt = `Title: ${article.title}\nURL: ${article.url || "N/A"}\n\nContent:\n${plain || article.title}`;
+	const publishedIso = article.publishedAt
+		? new Date(article.publishedAt * 1000).toISOString().slice(0, 10)
+		: "Unknown";
+	const metadataLines = [
+		`Title: ${article.title}`,
+		`Source: ${article.feedTitle || "Unknown"}${article.feedType ? ` (${article.feedType})` : ""}`,
+		`Folder: ${article.folderName || "Uncategorized"}`,
+		`Author: ${article.author || "Unknown"}`,
+		`Published: ${publishedIso}`,
+		`Completeness: ${summarySource === "fulltext" ? "fulltext" : "rss_snippet"} (~${wordCount} words, status=${fulltextStatus})`,
+		`URL: ${article.url || "N/A"}`,
+	];
+
+	const userPrompt = `${metadataLines.join("\n")}\n\nContent:\n${llmContext || article.title}`;
 
 	const { text } = await runLlmCompletion(
 		env,
@@ -184,7 +1133,12 @@ export async function summarizeArticleContent(
 			{ role: "system", content: systemPrompt },
 			{ role: "user", content: userPrompt },
 		],
-		{ maxTokens: 700, temperature: 0.2, jsonMode: true },
+		{
+			maxTokens: mode === "deep" ? 1800 : 1000,
+			temperature: mode === "deep" ? 0.32 : 0.28,
+			jsonMode: true,
+			enableThinking: mode === "deep",
+		},
 	);
 
 	const parsed = extractJsonObject(text);
@@ -192,39 +1146,127 @@ export async function summarizeArticleContent(
 		throw new Error("Model returned malformed JSON summary");
 	}
 
-	const rawScore = Number(parsed.score);
-	const score = Number.isFinite(rawScore) ? Math.min(5, Math.max(1, Math.round(rawScore))) : 3;
+	const maxPoints = mode === "deep" ? 5 : 4;
 	const points = Array.isArray(parsed.points)
-		? parsed.points.map((p) => String(p).trim()).filter(Boolean).slice(0, 5)
+		? Array.from(new Set(parsed.points.map((p) => String(p).trim()).filter(Boolean))).slice(0, maxPoints)
 		: [];
 	const tags = Array.isArray(parsed.tags)
-		? parsed.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 4)
+		? Array.from(new Set(parsed.tags.map((t) => String(t).trim()).filter(Boolean))).slice(0, 4)
+		: [];
+	const entities = Array.isArray(parsed.entities)
+		? Array.from(new Set(parsed.entities.map((e) => String(e).trim()).filter(Boolean))).slice(0, 4)
 		: [];
 	const titleZh =
 		typeof parsed.title_zh === "string" && parsed.title_zh.trim() && parsed.title_zh.trim() !== article.title.trim()
 			? parsed.title_zh.trim()
 			: null;
+	const tldr =
+		typeof parsed.tldr === "string" && parsed.tldr.trim() ? parsed.tldr.trim() : text.slice(0, 300);
+	const contentType = normalizeContentType(parsed.content_type);
+	const verdict =
+		typeof parsed.verdict === "string" && parsed.verdict.trim() ? parsed.verdict.trim().slice(0, 240) : undefined;
+
+	const rawSubscores =
+		parsed.subscores && typeof parsed.subscores === "object" && !Array.isArray(parsed.subscores)
+			? (parsed.subscores as Partial<AiSubscores>)
+			: null;
+	const rawFlags = normalizeScoreFlags(parsed.flags);
+
+	const matchHaystack = [article.title, titleZh || "", tldr, ...tags, ...entities].join(" ");
+	const avoidTopicHit = matchesTopicKeywords(matchHaystack, settings.avoid_topics);
+	const interestTopicHit = matchesTopicKeywords(matchHaystack, settings.interest_topics);
+
+	// First pass base score for novelty comparison
+	const preliminary = computeCalibratedScore({
+		subscores: rawSubscores,
+		flags: rawFlags,
+		hasProfile,
+		avoidTopicHit,
+		interestTopicHit,
+		fallbackRawScore: Number(parsed.score),
+	});
+
+	// P2: 48h cross-article novelty dedup check
+	const duplicateCheck =
+		article.recentArticles && article.recentArticles.length > 0
+			? detectRecentDuplicateCoverage(
+					{
+						id: article.id,
+						title: article.title,
+						title_zh: titleZh,
+						url: article.url,
+						entities,
+						fetched_at: article.fetchedAt,
+						published_at: article.publishedAt ?? undefined,
+						baseScore100: preliminary.score_100,
+						noveltySubscore: preliminary.subscores.novelty,
+					},
+					article.recentArticles,
+				)
+			: { isDuplicate: false, penalty: 0, matchedArticleId: null, matchedTitle: null, similarity: 0 };
+
+	const finalCalibration = computeCalibratedScore({
+		subscores: rawSubscores,
+		flags: duplicateCheck.isDuplicate ? [...rawFlags, "duplicate_coverage"] : rawFlags,
+		hasProfile,
+		avoidTopicHit,
+		interestTopicHit,
+		noveltyPenalty: duplicateCheck.penalty,
+		fallbackRawScore: Number(parsed.score),
+	});
+
+	const meta: AiMeta = {
+		subscores: finalCalibration.subscores,
+		...(finalCalibration.flags.length > 0 ? { flags: finalCalibration.flags } : {}),
+		...(verdict ? { verdict } : {}),
+		...(entities.length > 0 ? { entities } : {}),
+		summary_source: summarySource,
+		mode,
+		...(finalCalibration.novelty_penalty > 0 ? { novelty_penalty: finalCalibration.novelty_penalty } : {}),
+	};
 
 	return {
 		title_zh: titleZh,
-		tldr: typeof parsed.tldr === "string" && parsed.tldr.trim() ? parsed.tldr.trim() : text.slice(0, 300),
+		tldr,
 		points,
 		tags,
-		score,
+		score: finalCalibration.score,
+		score_100: finalCalibration.score_100,
+		content_type: contentType,
+		meta,
 	};
 }
 
-export async function enrichArticleWithAi(env: Env, articleId: string): Promise<ArticleSummaryOutput> {
+export async function enrichArticleWithAi(
+	env: Env,
+	articleId: string,
+	options: { preloadedHtml?: string; mode?: ArticleSummarizeMode } = {},
+): Promise<ArticleSummaryOutput> {
 	const article = await env.DB.prepare(
-		"SELECT id, title, url, content_r2_key, excerpt FROM articles WHERE id = ?",
+		`SELECT a.id, a.feed_id, a.title, a.url, a.author, a.published_at, a.fetched_at,
+		        a.content_r2_key, a.excerpt, a.fulltext_status,
+		        f.title AS feed_title, f.type AS feed_type,
+		        fl.name AS folder_name
+		 FROM articles a
+		 JOIN feeds f ON f.id = a.feed_id
+		 LEFT JOIN folders fl ON fl.id = f.folder_id
+		 WHERE a.id = ?`,
 	)
 		.bind(articleId)
 		.first<{
 			id: string;
+			feed_id: string;
 			title: string;
 			url: string | null;
+			author: string | null;
+			published_at: number;
+			fetched_at: number;
 			content_r2_key: string | null;
 			excerpt: string;
+			fulltext_status: FulltextStatus;
+			feed_title: string;
+			feed_type: FeedType;
+			folder_name: string | null;
 		}>();
 
 	if (!article) throw new Error(`Article ${articleId} not found`);
@@ -234,14 +1276,72 @@ export async function enrichArticleWithAi(env: Env, articleId: string): Promise<
 		.run();
 
 	try {
-		const obj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
-		const contentHtml = obj ? await obj.text() : `<p>${article.excerpt}</p>`;
+		const contentHtml =
+			options.preloadedHtml !== undefined
+				? options.preloadedHtml
+				: article.content_r2_key
+					? (await (await env.BUCKET.get(article.content_r2_key))?.text()) || `<p>${article.excerpt}</p>`
+					: `<p>${article.excerpt}</p>`;
+
+		const wordCount = countEffectiveWords(contentHtml);
+		const nowSec = Math.floor(Date.now() / 1000);
+		const cutoff48h = Math.max(0, (article.fetched_at || nowSec) - 48 * 3600);
+
+		// Parallel lightweight D1 reads: P2 few-shot user anchors + 48h novelty dedup window (uses idx_articles_fetched_at)
+		const [starredRes, dislikedRes, recentRes] = await Promise.all([
+			env.DB.prepare(
+				`SELECT title, title_zh FROM articles
+				 WHERE is_starred = 1 AND id != ?
+				 ORDER BY COALESCE(read_at, published_at) DESC
+				 LIMIT 3`,
+			)
+				.bind(articleId)
+				.all<{ title: string; title_zh: string | null }>()
+				.catch(() => ({ results: [] as Array<{ title: string; title_zh: string | null }> })),
+			env.DB.prepare(
+				`SELECT title, title_zh FROM articles
+				 WHERE is_disliked = 1 AND id != ?
+				 ORDER BY COALESCE(read_at, published_at) DESC
+				 LIMIT 3`,
+			)
+				.bind(articleId)
+				.all<{ title: string; title_zh: string | null }>()
+				.catch(() => ({ results: [] as Array<{ title: string; title_zh: string | null }> })),
+			env.DB.prepare(
+				`SELECT id, title, title_zh, url, ai_score, ai_score_100, ai_meta_json, published_at, fetched_at
+				 FROM articles
+				 WHERE fetched_at >= ?
+				   AND id != ?
+				   AND is_muted = 0
+				   AND ai_status = 'done'
+				 ORDER BY fetched_at DESC
+				 LIMIT 80`,
+			)
+				.bind(cutoff48h, articleId)
+				.all<RecentCoverageArticle>()
+				.catch(() => ({ results: [] as RecentCoverageArticle[] })),
+		]);
+
+		const starredExamples = starredRes.results.map((r) => r.title_zh || r.title);
+		const dislikedExamples = dislikedRes.results.map((r) => r.title_zh || r.title);
 
 		const result = await summarizeArticleContent(env, {
 			id: article.id,
 			title: article.title,
 			url: article.url,
+			author: article.author,
+			publishedAt: article.published_at,
+			fetchedAt: article.fetched_at,
+			fulltextStatus: article.fulltext_status,
+			feedTitle: article.feed_title,
+			feedType: article.feed_type,
+			folderName: article.folder_name,
+			wordCount,
 			contentHtml,
+			mode: options.mode ?? "standard",
+			starredExamples,
+			dislikedExamples,
+			recentArticles: recentRes.results,
 		});
 
 		await env.DB.prepare(
@@ -251,6 +1351,9 @@ export async function enrichArticleWithAi(env: Env, articleId: string): Promise<
 				ai_points_json = ?,
 				ai_tags_json = ?,
 				ai_score = ?,
+				ai_score_100 = ?,
+				ai_content_type = ?,
+				ai_meta_json = ?,
 				ai_status = 'done',
 				ai_error = NULL
 			WHERE id = ?`,
@@ -261,6 +1364,9 @@ export async function enrichArticleWithAi(env: Env, articleId: string): Promise<
 				JSON.stringify(result.points),
 				JSON.stringify(result.tags),
 				result.score,
+				result.score_100,
+				result.content_type,
+				JSON.stringify(result.meta),
 				articleId,
 			)
 			.run();
@@ -282,10 +1388,10 @@ export type AutoAiEnrichResult =
 export async function enrichArticleIfEligible(
 	env: Env,
 	articleId: string,
-	options: { force?: boolean } = {},
+	options: { force?: boolean; mode?: ArticleSummarizeMode } = {},
 ): Promise<AutoAiEnrichResult> {
 	if (options.force) {
-		const summary = await enrichArticleWithAi(env, articleId);
+		const summary = await enrichArticleWithAi(env, articleId, { mode: options.mode });
 		return { skipped: false, summary, wordCount: 0 };
 	}
 
@@ -322,7 +1428,11 @@ export async function enrichArticleIfEligible(
 		return { skipped: true, reason: "too_short", wordCount };
 	}
 
-	const summary = await enrichArticleWithAi(env, articleId);
+	// Pass preloadedHtml to eliminate duplicate R2 read inside enrichArticleWithAi
+	const summary = await enrichArticleWithAi(env, articleId, {
+		preloadedHtml: contentHtml,
+		mode: options.mode,
+	});
 	await incrementDailyAutoAiUsage(env, 1).catch(() => {});
 	return { skipped: false, summary, wordCount };
 }
@@ -550,7 +1660,7 @@ export async function translateArticleBilingual(
 			: "";
 
 		const systemPrompt = `You are a professional technical & editorial translator.
-Translate each block labeled [bN] into natural, accurate ${targetLanguage}.
+Translate each block labeled [bN] into natural, accurate ${targetLangSafe(targetLanguage)}.
 Return ONLY a valid JSON object mapping each block ID to its translated text (no markdown fences, no extra prose):
 {"translations":{"${batch[0].id}":"..."}}
 Rules:
@@ -639,138 +1749,1085 @@ Rules:
 	return result;
 }
 
-export async function generateDailyDigest(env: Env, dateStr?: string): Promise<DigestRecord> {
-	const settings = await getAppSettings(env);
-	const now = Math.floor(Date.now() / 1000);
-	const digestDate = dateStr || new Date(now * 1000).toISOString().slice(0, 10);
-	const since = now - 24 * 60 * 60;
-	const minScore = Math.max(1, Math.min(5, Number(settings.digest_min_score) || 4));
+function targetLangSafe(targetLanguage: string): string {
+	return targetLanguage.trim() || "zh-CN";
+}
 
-	let { results: articles } = await env.DB.prepare(
-		`SELECT a.id, a.title, a.title_zh, a.url, a.ai_tldr, a.ai_score, a.excerpt, f.title AS feed_title
-		 FROM articles a
-		 JOIN feeds f ON f.id = a.feed_id
-		 WHERE a.fetched_at >= ?
-		   AND a.is_muted = 0
-		   AND a.is_disliked = 0
-		   AND (a.is_boosted = 1 OR COALESCE(a.ai_score, 3) >= ?)
-		 ORDER BY a.is_boosted DESC, COALESCE(a.ai_score, 3) DESC, a.published_at DESC
-		 LIMIT 25`,
-	)
-		.bind(since, minScore)
-		.all<{
-			id: string;
-			title: string;
-			title_zh: string | null;
-			url: string | null;
-			ai_tldr: string | null;
-			ai_score: number | null;
-			excerpt: string;
-			feed_title: string;
-		}>();
+// ============================================================================
+// Two-Stage Structured Daily & Weekly Digest Engine
+// ============================================================================
 
-	// If no high-score articles yet, fall back to latest 15 articles so digest is still useful
-	if (articles.length === 0) {
-		const fallback = await env.DB.prepare(
-			`SELECT a.id, a.title, a.title_zh, a.url, a.ai_tldr, a.ai_score, a.excerpt, f.title AS feed_title
-			 FROM articles a
-			 JOIN feeds f ON f.id = a.feed_id
-			 WHERE a.is_muted = 0 AND a.is_disliked = 0
-			 ORDER BY a.published_at DESC
-			 LIMIT 15`,
-		).all<{
-			id: string;
-			title: string;
-			title_zh: string | null;
-			url: string | null;
-			ai_tldr: string | null;
-			ai_score: number | null;
-			excerpt: string;
-			feed_title: string;
-		}>();
-		articles = fallback.results;
+function getTimeZoneOffsetMs(timeZone: string, utcMs: number): number {
+	const dtf = new Intl.DateTimeFormat("en-US", {
+		timeZone,
+		hourCycle: "h23",
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+	});
+	const parts = dtf.formatToParts(new Date(utcMs));
+	const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+	const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+	return asUtc - utcMs;
+}
+
+function zonedLocalToUtcSec(
+	year: number,
+	month: number,
+	day: number,
+	hour: number,
+	minute: number,
+	second: number,
+	timeZone: string,
+): number {
+	const guess = Date.UTC(year, month - 1, day, hour, minute, second);
+	const offset1 = getTimeZoneOffsetMs(timeZone, guess);
+	const adjusted = guess - offset1;
+	const offset2 = getTimeZoneOffsetMs(timeZone, adjusted);
+	return Math.floor((guess - offset2) / 1000);
+}
+
+function getIsoWeekKeyFromYmd(year: number, month: number, day: number): string {
+	const d = new Date(Date.UTC(year, month - 1, day));
+	const dayNum = d.getUTCDay() || 7;
+	d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+	const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+	const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+	return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function getMondayYmdOfIsoWeek(isoYear: number, isoWeek: number): { year: number; month: number; day: number } {
+	const jan4 = new Date(Date.UTC(isoYear, 0, 4));
+	const jan4Day = jan4.getUTCDay() || 7;
+	const week1Monday = new Date(Date.UTC(isoYear, 0, 4 - (jan4Day - 1)));
+	week1Monday.setUTCDate(week1Monday.getUTCDate() + (isoWeek - 1) * 7);
+	return {
+		year: week1Monday.getUTCFullYear(),
+		month: week1Monday.getUTCMonth() + 1,
+		day: week1Monday.getUTCDate(),
+	};
+}
+
+function getIsoWeekKeyInTimeZone(timeZone: string, nowMs = Date.now()): string {
+	const ymd = getDateKeyInTimeZone(timeZone, nowMs);
+	const [y, m, d] = ymd.split("-").map((n) => Number.parseInt(n, 10));
+	return getIsoWeekKeyFromYmd(y, m, d);
+}
+
+export function resolveDigestWindow(
+	options: {
+		date?: string;
+		windowHours?: number;
+		editionType?: DigestEditionType;
+		timeZone?: string;
+	},
+	nowMs = Date.now(),
+): {
+	digestDate: string;
+	editionType: DigestEditionType;
+	windowHours: 24 | 48 | 168;
+	windowStartSec: number;
+	windowEndSec: number;
+	timeZone: string;
+} {
+	const timeZone = normalizeDigestTimezone(options.timeZone);
+	const nowSec = Math.floor(nowMs / 1000);
+	const rawDate = options.date?.trim() || "";
+	const isIsoWeekInput = /^\d{4}-W\d{2}$/.test(rawDate);
+	const isYmdInput = /^\d{4}-\d{2}-\d{2}$/.test(rawDate);
+
+	const editionType: DigestEditionType =
+		options.editionType === "weekly" || isIsoWeekInput || options.windowHours === 168 ? "weekly" : "daily";
+
+	const windowHours: 24 | 48 | 168 =
+		options.windowHours === 168
+			? 168
+			: options.windowHours === 48
+				? 48
+				: options.windowHours === 24
+					? 24
+					: editionType === "weekly"
+						? 168
+						: 24;
+
+	const todayKey = getDateKeyInTimeZone(timeZone, nowMs);
+	const currentWeekKey = getIsoWeekKeyInTimeZone(timeZone, nowMs);
+
+	if (editionType === "weekly") {
+		let weekKey = currentWeekKey;
+		if (isIsoWeekInput) {
+			weekKey = rawDate;
+		} else if (isYmdInput) {
+			const [y, m, d] = rawDate.split("-").map((n) => Number.parseInt(n, 10));
+			weekKey = getIsoWeekKeyFromYmd(y, m, d);
+		}
+		const match = /^(\d{4})-W(\d{2})$/.exec(weekKey);
+		const isoYear = match ? Number.parseInt(match[1], 10) : Number.parseInt(todayKey.slice(0, 4), 10);
+		const isoWeek = match ? Number.parseInt(match[2], 10) : 1;
+		const monday = getMondayYmdOfIsoWeek(isoYear, isoWeek);
+		const nextMondayDate = new Date(Date.UTC(monday.year, monday.month - 1, monday.day + 7));
+		const weekEndSec =
+			zonedLocalToUtcSec(
+				nextMondayDate.getUTCFullYear(),
+				nextMondayDate.getUTCMonth() + 1,
+				nextMondayDate.getUTCDate(),
+				0,
+				0,
+				0,
+				timeZone,
+			) - 1;
+		const windowEndSec = weekKey === currentWeekKey ? Math.max(nowSec, weekEndSec) : weekEndSec;
+		const windowStartSec =
+			weekKey === currentWeekKey ? nowSec - windowHours * 3600 : weekEndSec + 1 - windowHours * 3600;
+
+		return {
+			digestDate: weekKey,
+			editionType: "weekly",
+			windowHours,
+			windowStartSec,
+			windowEndSec,
+			timeZone,
+		};
 	}
 
-	const articleIds = articles.map((a) => a.id);
-	const title = `${digestDate} 每日信息简报`;
+	const digestDate = isYmdInput ? rawDate : todayKey;
+	const [year, month, day] = digestDate.split("-").map((n) => Number.parseInt(n, 10));
+	const nextDayUtc = new Date(Date.UTC(year, month - 1, day + 1));
+	const nextDayStartSec = zonedLocalToUtcSec(
+		nextDayUtc.getUTCFullYear(),
+		nextDayUtc.getUTCMonth() + 1,
+		nextDayUtc.getUTCDate(),
+		0,
+		0,
+		0,
+		timeZone,
+	);
+	const endOfDaySec = nextDayStartSec - 1;
 
+	// For today's daily digest, use rolling [now - windowHours, endOfDay] so 08:00 local cron captures the full past 24h.
+	// For any past date, pin strictly to that date's [nextDayStart - windowHours, endOfDay] window.
+	const windowEndSec = digestDate === todayKey ? Math.max(nowSec, endOfDaySec) : endOfDaySec;
+	const windowStartSec =
+		digestDate === todayKey ? nowSec - windowHours * 3600 : nextDayStartSec - windowHours * 3600;
+
+	return {
+		digestDate,
+		editionType: "daily",
+		windowHours,
+		windowStartSec,
+		windowEndSec,
+		timeZone,
+	};
+}
+
+export function curateDigestCandidates(
+	candidates: DigestCandidateRow[],
+	options: CurateDigestOptions = {},
+): CuratedDigestSelection {
+	const editionType: DigestEditionType = options.editionType === "weekly" ? "weekly" : "daily";
+	const perFeedCap = Math.max(1, options.perFeedCap ?? (editionType === "weekly" ? 5 : 3));
+	const maxItems = Math.max(1, options.maxItems ?? (editionType === "weekly" ? 22 : 16));
+	const focusTopic = (options.focusTopic ?? "").trim();
+	const interestTopics = (options.interestTopics ?? "").trim();
+
+	if (candidates.length === 0) {
+		return { items: [], topTags: [], droppedByFeedCap: 0, mergedDuplicates: 0 };
+	}
+
+	let minPub = Infinity;
+	let maxPub = -Infinity;
+	for (const c of candidates) {
+		if (c.published_at < minPub) minPub = c.published_at;
+		if (c.published_at > maxPub) maxPub = c.published_at;
+	}
+	const pubSpan = Math.max(1, maxPub - minPub);
+
+	const scored = candidates.map((row) => {
+		const aiPoints = parseJsonStringArray(row.ai_points_json);
+		const aiTags = parseJsonStringArray(row.ai_tags_json);
+		const aiMeta = parseAiMeta(row.ai_meta_json);
+		const contentType = normalizeContentType(row.ai_content_type);
+		const feedTier: FeedTier =
+			row.feed_tier === "core" || row.feed_tier === "filter" ? row.feed_tier : "normal";
+		const feedType: FeedType = row.feed_type === "newsletter" ? "newsletter" : "rss";
+
+		const baseScore =
+			row.ai_score_100 !== null && row.ai_score_100 !== undefined && Number.isFinite(row.ai_score_100)
+				? row.ai_score_100
+				: row.ai_score !== null && row.ai_score !== undefined
+					? row.ai_score * 18
+					: 50;
+
+		const tierBonus = feedTier === "core" ? 6 : feedTier === "filter" ? -4 : 0;
+		const boostedBonus = row.is_boosted ? 18 : 0;
+		const starredBonus = row.is_starred ? 8 : 0;
+
+		const haystack = [
+			row.title,
+			row.title_zh || "",
+			row.ai_tldr || "",
+			row.folder_name || "",
+			...aiTags,
+			...(aiMeta?.entities || []),
+		].join(" ");
+		const focusBonus = focusTopic && matchesTopicKeywords(haystack, focusTopic) ? 16 : 0;
+		const interestBonus = interestTopics && matchesTopicKeywords(haystack, interestTopics) ? 4 : 0;
+		const recencyBonus = ((row.published_at - minPub) / pubSpan) * 3;
+
+		const rankScore = Number(
+			(baseScore + tierBonus + boostedBonus + starredBonus + focusBonus + interestBonus + recencyBonus).toFixed(2),
+		);
+
+		return {
+			row,
+			aiPoints,
+			aiTags,
+			aiMeta,
+			contentType,
+			feedTier,
+			feedType,
+			rankScore,
+		};
+	});
+
+	scored.sort((a, b) => b.rankScore - a.rankScore || b.row.published_at - a.row.published_at);
+
+	const kept: CuratedDigestItem[] = [];
+	const feedCounts = new Map<string, number>();
+	let droppedByFeedCap = 0;
+	let mergedDuplicates = 0;
+
+	for (const entry of scored) {
+		// Near-duplicate story check against already-selected primary items
+		let duplicateTarget: CuratedDigestItem | null = null;
+		for (const existing of kept) {
+			const pair = computePairStorySimilarity(
+				{
+					title: entry.row.title,
+					title_zh: entry.row.title_zh,
+					url: entry.row.url,
+					entities: entry.aiMeta?.entities,
+				},
+				{
+					title: existing.title,
+					title_zh: existing.title_zh,
+					url: existing.url,
+					entities: existing.ai_meta?.entities,
+				},
+			);
+			const isSameStory =
+				pair.exactUrl ||
+				pair.titleSim >= 0.42 ||
+				(pair.entityOverlap >= 2 && pair.titleSim >= 0.2) ||
+				(pair.entityOverlap >= 1 && pair.titleSim >= 0.28);
+
+			if (isSameStory) {
+				duplicateTarget = existing;
+				break;
+			}
+		}
+
+		if (duplicateTarget) {
+			mergedDuplicates++;
+			if (
+				duplicateTarget.merged_siblings.length < 3 &&
+				!duplicateTarget.merged_siblings.some((s) => s.id === entry.row.id)
+			) {
+				duplicateTarget.merged_siblings.push({
+					id: entry.row.id,
+					title: entry.row.title_zh || entry.row.title,
+					feed_title: entry.row.feed_title,
+					url: entry.row.url,
+				});
+			}
+			continue;
+		}
+
+		if (kept.length >= maxItems) continue;
+
+		const feedCount = feedCounts.get(entry.row.feed_id) ?? 0;
+		if (feedCount >= perFeedCap) {
+			droppedByFeedCap++;
+			continue;
+		}
+
+		feedCounts.set(entry.row.feed_id, feedCount + 1);
+		kept.push({
+			ref: `A${kept.length + 1}`,
+			id: entry.row.id,
+			feed_id: entry.row.feed_id,
+			title: entry.row.title,
+			title_zh: entry.row.title_zh,
+			url: entry.row.url,
+			feed_title: entry.row.feed_title,
+			feed_tier: entry.feedTier,
+			feed_type: entry.feedType,
+			folder_name: entry.row.folder_name ?? null,
+			published_at: entry.row.published_at,
+			excerpt: entry.row.excerpt,
+			ai_tldr: entry.row.ai_tldr,
+			ai_points: entry.aiPoints,
+			ai_tags: entry.aiTags,
+			ai_score: entry.row.ai_score,
+			ai_score_100: entry.row.ai_score_100 ?? null,
+			ai_content_type: entry.contentType,
+			ai_meta: entry.aiMeta,
+			is_boosted: Boolean(entry.row.is_boosted),
+			is_starred: Boolean(entry.row.is_starred),
+			is_read: Boolean(entry.row.is_read),
+			rank_score: entry.rankScore,
+			merged_siblings: [],
+		});
+	}
+
+	// Compute top tags across curated items
+	const tagFreq = new Map<string, { label: string; count: number }>();
+	for (const item of kept) {
+		for (const tag of item.ai_tags) {
+			const key = tag.toLowerCase();
+			const existing = tagFreq.get(key);
+			if (existing) {
+				existing.count++;
+			} else {
+				tagFreq.set(key, { label: tag, count: 1 });
+			}
+		}
+	}
+	const topTags = Array.from(tagFreq.values())
+		.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+		.slice(0, 4)
+		.map((t) => t.label);
+
+	return {
+		items: kept,
+		topTags,
+		droppedByFeedCap,
+		mergedDuplicates,
+	};
+}
+
+function normalizeArticleRef(raw: unknown): string {
+	if (typeof raw !== "string") return "";
+	const match = /a(\d+)/i.exec(raw.trim());
+	return match ? `A${Number.parseInt(match[1], 10)}` : "";
+}
+
+function validateAndHydrateDigestContent(
+	raw: Record<string, unknown>,
+	refMap: Map<string, CuratedDigestItem>,
+): DigestContent | null {
+	const headline = typeof raw.headline === "string" ? raw.headline.trim().slice(0, 120) : "";
+	if (!headline) return null;
+
+	const resolveRefs = (input: unknown): { refs: string[]; ids: string[] } => {
+		if (!Array.isArray(input)) return { refs: [], ids: [] };
+		const refs: string[] = [];
+		const ids: string[] = [];
+		const seenRefs = new Set<string>();
+		const seenIds = new Set<string>();
+		for (const rawRef of input) {
+			const norm = normalizeArticleRef(rawRef);
+			if (!norm || seenRefs.has(norm)) continue;
+			const article = refMap.get(norm);
+			if (!article) continue;
+			seenRefs.add(norm);
+			refs.push(norm);
+			if (!seenIds.has(article.id)) {
+				seenIds.add(article.id);
+				ids.push(article.id);
+			}
+		}
+		return { refs, ids };
+	};
+
+	const overview: DigestOverviewItem[] = [];
+	if (Array.isArray(raw.overview)) {
+		for (const item of raw.overview) {
+			if (!item || typeof item !== "object") continue;
+			const obj = item as Record<string, unknown>;
+			const text = typeof obj.text === "string" ? obj.text.trim() : "";
+			if (!text) continue;
+			const { refs, ids } = resolveRefs(obj.article_refs);
+			overview.push({ text, article_refs: refs, article_ids: ids });
+			if (overview.length >= 4) break;
+		}
+	}
+
+	const must_reads: DigestMustRead[] = [];
+	const seenMustReadRefs = new Set<string>();
+	if (Array.isArray(raw.must_reads)) {
+		for (const item of raw.must_reads) {
+			if (!item || typeof item !== "object") continue;
+			const obj = item as Record<string, unknown>;
+			const ref = normalizeArticleRef(obj.article_ref);
+			if (!ref || seenMustReadRefs.has(ref)) continue;
+			const article = refMap.get(ref);
+			if (!article) continue;
+			const why = typeof obj.why_it_matters === "string" ? obj.why_it_matters.trim() : "";
+			if (!why) continue;
+			const takeaways = Array.isArray(obj.key_takeaways)
+				? obj.key_takeaways.map((t) => String(t).trim()).filter(Boolean).slice(0, 4)
+				: [];
+			const readingAngle =
+				typeof obj.reading_angle === "string" && obj.reading_angle.trim()
+					? obj.reading_angle.trim()
+					: undefined;
+			seenMustReadRefs.add(ref);
+			must_reads.push({
+				article_ref: ref,
+				article_id: article.id,
+				why_it_matters: why,
+				key_takeaways: takeaways.length > 0 ? takeaways : article.ai_points.slice(0, 3),
+				...(readingAngle ? { reading_angle: readingAngle } : {}),
+			});
+			if (must_reads.length >= 5) break;
+		}
+	}
+
+	const clusters: DigestCluster[] = [];
+	if (Array.isArray(raw.clusters)) {
+		for (const c of raw.clusters) {
+			if (!c || typeof c !== "object") continue;
+			const obj = c as Record<string, unknown>;
+			const theme = typeof obj.theme === "string" ? obj.theme.trim() : "";
+			const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
+			if (!theme || !Array.isArray(obj.items)) continue;
+			const items: DigestClusterItem[] = [];
+			for (const it of obj.items) {
+				if (!it || typeof it !== "object") continue;
+				const itObj = it as Record<string, unknown>;
+				const oneLiner = typeof itObj.one_liner === "string" ? itObj.one_liner.trim() : "";
+				if (!oneLiner) continue;
+				const { refs, ids } = resolveRefs(itObj.article_refs);
+				if (refs.length === 0) continue;
+				// Also include merged sibling IDs for multi-source stories
+				const expandedIds = [...ids];
+				for (const ref of refs) {
+					const matched = refMap.get(ref);
+					if (matched) {
+						for (const sib of matched.merged_siblings) {
+							if (!expandedIds.includes(sib.id)) expandedIds.push(sib.id);
+						}
+					}
+				}
+				items.push({
+					article_refs: refs,
+					article_ids: expandedIds,
+					one_liner: oneLiner,
+				});
+			}
+			if (items.length > 0) {
+				clusters.push({ theme, summary, items });
+			}
+			if (clusters.length >= 6) break;
+		}
+	}
+
+	const quick_hits: DigestQuickHit[] = [];
+	const seenQuickRefs = new Set<string>();
+	if (Array.isArray(raw.quick_hits)) {
+		for (const q of raw.quick_hits) {
+			if (!q || typeof q !== "object") continue;
+			const obj = q as Record<string, unknown>;
+			const ref = normalizeArticleRef(obj.article_ref);
+			if (!ref || seenQuickRefs.has(ref)) continue;
+			const article = refMap.get(ref);
+			if (!article) continue;
+			const oneLiner = typeof obj.one_liner === "string" ? obj.one_liner.trim() : "";
+			if (!oneLiner) continue;
+			const tag =
+				typeof obj.tag === "string" && obj.tag.trim()
+					? obj.tag.trim().slice(0, 24)
+					: article.ai_tags[0] || CONTENT_TYPE_LABELS_ZH[article.ai_content_type] || "动态";
+			seenQuickRefs.add(ref);
+			quick_hits.push({
+				article_ref: ref,
+				article_id: article.id,
+				tag,
+				one_liner: oneLiner,
+			});
+			if (quick_hits.length >= 12) break;
+		}
+	}
+
+	if (must_reads.length === 0 && clusters.length === 0 && quick_hits.length === 0) {
+		return null;
+	}
+
+	return {
+		headline,
+		overview,
+		must_reads,
+		clusters,
+		quick_hits,
+	};
+}
+
+export function buildDigestFallbackContent(
+	articles: DigestArticleMetaForRender[],
+	options: { editionType?: DigestEditionType; digestDate?: string; focusTopic?: string } = {},
+): DigestContent {
+	const editionLabel = options.editionType === "weekly" ? "本周" : "今日";
 	if (articles.length === 0) {
-		const emptyMd = `# ${title}\n\n过去 24 小时暂无新增订阅内容。`;
+		return {
+			headline: `${options.digestDate || ""}${options.digestDate ? " " : ""}${editionLabel}暂无精选内容`,
+			overview: [],
+			must_reads: [],
+			clusters: [],
+			quick_hits: [],
+		};
+	}
+
+	const sorted = [...articles].sort((a, b) => {
+		const scoreA = a.ai_score_100 ?? (a.ai_score ?? 0) * 18;
+		const scoreB = b.ai_score_100 ?? (b.ai_score ?? 0) * 18;
+		return scoreB - scoreA;
+	});
+
+	// Gather top tags for headline
+	const tagCounts = new Map<string, number>();
+	for (const a of sorted) {
+		for (const tag of a.ai_tags || []) {
+			tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+		}
+	}
+	const topTags = Array.from(tagCounts.entries())
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, 2)
+		.map(([tag]) => tag);
+
+	const leadTitle = (sorted[0].title_zh || sorted[0].title).slice(0, 32);
+	const headline = options.focusTopic
+		? `聚焦「${options.focusTopic}」：${leadTitle}`
+		: topTags.length > 0
+			? `${topTags.join(" · ")}：${leadTitle}`
+			: `${editionLabel}焦点：${leadTitle}`;
+
+	const mustReadCount = Math.min(3, sorted.length);
+	const mustReadItems = sorted.slice(0, mustReadCount);
+	const remaining = sorted.slice(mustReadCount);
+
+	const overview: DigestOverviewItem[] = mustReadItems.map((item) => ({
+		text: `${item.title_zh || item.title}：${(item.ai_tldr || item.excerpt || "").slice(0, 120)}`,
+		article_refs: [item.ref],
+		article_ids: [item.id],
+	}));
+
+	const must_reads: DigestMustRead[] = mustReadItems.map((item) => {
+		const takeaways =
+			item.ai_points && item.ai_points.length > 0
+				? item.ai_points.slice(0, 3)
+				: [item.ai_tldr || item.excerpt || item.title];
+		const typeLabel = item.ai_content_type ? CONTENT_TYPE_LABELS_ZH[item.ai_content_type] : "";
+		return {
+			article_ref: item.ref,
+			article_id: item.id,
+			why_it_matters: item.ai_meta?.verdict || item.ai_tldr || item.excerpt || item.title,
+			key_takeaways: takeaways,
+			...(typeLabel ? { reading_angle: `${typeLabel} · 来自 ${item.feed_title}` } : {}),
+		};
+	});
+
+	// Group remaining into clusters (by top tag or folder) and quick hits
+	const clusterGroups = new Map<string, DigestArticleMetaForRender[]>();
+	const quick_hits: DigestQuickHit[] = [];
+
+	for (const item of remaining) {
+		const groupKey = item.ai_tags?.[0] || item.folder_name || "";
+		if (groupKey) {
+			const list = clusterGroups.get(groupKey) || [];
+			list.push(item);
+			clusterGroups.set(groupKey, list);
+		} else {
+			quick_hits.push({
+				article_ref: item.ref,
+				article_id: item.id,
+				tag: item.ai_content_type ? CONTENT_TYPE_LABELS_ZH[item.ai_content_type] : "速览",
+				one_liner: item.ai_tldr || item.excerpt || item.title_zh || item.title,
+			});
+		}
+	}
+
+	const clusters: DigestCluster[] = [];
+	for (const [theme, items] of clusterGroups.entries()) {
+		if (items.length === 1 && remaining.length > 4) {
+			const single = items[0];
+			quick_hits.push({
+				article_ref: single.ref,
+				article_id: single.id,
+				tag: theme,
+				one_liner: single.ai_tldr || single.excerpt || single.title_zh || single.title,
+			});
+			continue;
+		}
+		clusters.push({
+			theme,
+			summary: `共收录 ${items.length} 篇关于「${theme}」的精选更新。`,
+			items: items.map((item) => {
+				const siblingIds = (item.merged_siblings || []).map((s) => s.id);
+				return {
+					article_refs: [item.ref],
+					article_ids: [item.id, ...siblingIds],
+					one_liner: `${item.title_zh || item.title} — ${item.ai_tldr || item.excerpt || ""}`.trim(),
+				};
+			}),
+		});
+	}
+
+	return {
+		headline,
+		overview,
+		must_reads,
+		clusters,
+		quick_hits,
+	};
+}
+
+function buildDigestArticleLink(article: DigestArticleMetaForRender, digestDate?: string): string {
+	const displayTitle = (article.title_zh || article.title).replace(/\[|\]/g, "");
+	const href = digestDate ? `/digest/${digestDate}/articles/${article.id}` : `/articles/${article.id}`;
+	return `[${displayTitle}](${href})`;
+}
+
+/**
+ * Deterministically renders clean, H1-free Markdown from structured `DigestContent`
+ * so `DigestView` never renders a duplicate H1 while Copy Markdown / legacy readers remain crisp.
+ */
+export function renderDigestMarkdownFromContent(
+	content: DigestContent,
+	articleMap: Map<string, DigestArticleMetaForRender>,
+	options: { digestDate?: string; editionType?: DigestEditionType } = {},
+): string {
+	const sections: string[] = [];
+	const editionLabel = options.editionType === "weekly" ? "本周" : "今日";
+
+	if (content.overview.length > 0) {
+		const lines = content.overview.map((item) => {
+			const refLinks = item.article_refs
+				.map((ref) => articleMap.get(ref))
+				.filter((a): a is DigestArticleMetaForRender => Boolean(a))
+				.map((a) => buildDigestArticleLink(a, options.digestDate));
+			const suffix = refLinks.length > 0 ? `（${refLinks.join(" / ")}）` : "";
+			return `- ${item.text}${suffix}`;
+		});
+		sections.push(`## ${editionLabel}概览\n\n${lines.join("\n")}`);
+	}
+
+	if (content.must_reads.length > 0) {
+		const blocks = content.must_reads.map((mr) => {
+			const article = articleMap.get(mr.article_ref);
+			const titleLink = article ? buildDigestArticleLink(article, options.digestDate) : mr.article_ref;
+			const metaParts: string[] = [];
+			if (article?.feed_title) metaParts.push(article.feed_title);
+			if (article?.ai_score) metaParts.push(`${article.ai_score}/5`);
+			const metaStr = metaParts.length > 0 ? `（${metaParts.join(" · ")}）` : "";
+			const extLink = article?.url ? ` · [原文](${article.url})` : "";
+			const lines: string[] = [`### ${titleLink}${metaStr}${extLink}`, "", `> ${mr.why_it_matters}`];
+			if (mr.key_takeaways.length > 0) {
+				lines.push("", ...mr.key_takeaways.map((t) => `- ${t}`));
+			}
+			if (mr.reading_angle) {
+				lines.push("", `*阅读视角：${mr.reading_angle}*`);
+			}
+			return lines.join("\n");
+		});
+		sections.push(`## ${editionLabel}必读\n\n${blocks.join("\n\n")}`);
+	}
+
+	if (content.clusters.length > 0) {
+		const clusterBlocks = content.clusters.map((cluster) => {
+			const itemLines = cluster.items.map((item) => {
+				const matchedArticles = item.article_refs
+					.map((ref) => articleMap.get(ref))
+					.filter((a): a is DigestArticleMetaForRender => Boolean(a));
+				const links = matchedArticles
+					.map((a) => `${buildDigestArticleLink(a, options.digestDate)}（${a.feed_title}）`)
+					.join("、");
+				return links ? `- **${links}**：${item.one_liner}` : `- ${item.one_liner}`;
+			});
+			const summaryLine = cluster.summary ? `${cluster.summary}\n\n` : "";
+			return `### ${cluster.theme}\n\n${summaryLine}${itemLines.join("\n")}`;
+		});
+		sections.push(`## 主题脉络\n\n${clusterBlocks.join("\n\n")}`);
+	}
+
+	if (content.quick_hits.length > 0) {
+		const hitLines = content.quick_hits.map((hit) => {
+			const article = articleMap.get(hit.article_ref);
+			const titleLink = article ? buildDigestArticleLink(article, options.digestDate) : hit.article_ref;
+			const source = article?.feed_title ? `（${article.feed_title}）` : "";
+			return `- **[${hit.tag}]** ${titleLink}${source}：${hit.one_liner}`;
+		});
+		sections.push(`## 速览清单\n\n${hitLines.join("\n")}`);
+	}
+
+	return sections.join("\n\n").trim() || `${editionLabel}暂无精选内容。`;
+}
+
+export async function generateDailyDigest(
+	env: Env,
+	optionsOrDate?: string | DigestGenerateOptions,
+): Promise<DigestRecord & { content_json: DigestContent | null; meta: DigestMeta | null }> {
+	const settings = await getAppSettings(env);
+	const nowMs = Date.now();
+	const now = Math.floor(nowMs / 1000);
+
+	const options: DigestGenerateOptions =
+		typeof optionsOrDate === "string" ? { date: optionsOrDate } : optionsOrDate ?? {};
+
+	const scope: DigestScope =
+		options.scope === "unread" || options.scope === "folder" ? options.scope : "all";
+	const folderId = scope === "folder" && options.folder_id?.trim() ? options.folder_id.trim() : undefined;
+	const focusTopic = options.focus_topic?.trim().slice(0, 120) || undefined;
+	const defaultMinScore = Math.max(1, Math.min(5, Number(settings.digest_min_score) || 4));
+	const requestedMinScore =
+		options.min_score !== undefined && Number.isFinite(options.min_score)
+			? Math.max(1, Math.min(5, Math.round(options.min_score)))
+			: defaultMinScore;
+
+	const windowInfo = resolveDigestWindow(
+		{
+			date: options.date,
+			windowHours: options.window_hours,
+			editionType: options.edition_type,
+			timeZone: settings.digest_timezone,
+		},
+		nowMs,
+	);
+
+	const buildScopedQuery = (startSec: number, endSec: number, minScore: number) => {
+		const whereParts = [
+			"a.fetched_at >= ?",
+			"a.fetched_at <= ?",
+			"a.is_muted = 0",
+			"a.is_disliked = 0",
+			"(a.is_boosted = 1 OR (a.ai_score IS NOT NULL AND a.ai_score >= ?))",
+		];
+		const binds: unknown[] = [startSec, endSec, minScore];
+		if (scope === "unread") {
+			whereParts.push("a.is_read = 0");
+		}
+		if (scope === "folder" && folderId) {
+			whereParts.push("f.folder_id = ?");
+			binds.push(folderId);
+		}
+		const sql = `SELECT a.id, a.feed_id, a.title, a.title_zh, a.url, a.author, a.published_at, a.fetched_at,
+		        a.excerpt, a.ai_tldr, a.ai_points_json, a.ai_tags_json, a.ai_score, a.ai_score_100,
+		        a.ai_content_type, a.ai_meta_json, a.is_boosted, a.is_starred, a.is_read,
+		        f.title AS feed_title, f.tier AS feed_tier, f.type AS feed_type, f.icon_url AS feed_icon_url,
+		        fl.name AS folder_name
+		 FROM articles a
+		 JOIN feeds f ON f.id = a.feed_id
+		 LEFT JOIN folders fl ON fl.id = f.folder_id
+		 WHERE ${whereParts.join(" AND ")}
+		 ORDER BY a.is_boosted DESC,
+		          COALESCE(a.ai_score_100, COALESCE(a.ai_score, 0) * 18) DESC,
+		          a.published_at DESC
+		 LIMIT 120`;
+		return env.DB.prepare(sql).bind(...binds).all<DigestCandidateRow>();
+	};
+
+	const queryCoverageStats = async (startSec: number, endSec: number) => {
+		const whereParts = [
+			"a.fetched_at >= ?",
+			"a.fetched_at <= ?",
+			"a.is_muted = 0",
+			"a.is_disliked = 0",
+		];
+		const binds: unknown[] = [startSec, endSec];
+		if (scope === "unread") {
+			whereParts.push("a.is_read = 0");
+		}
+		if (scope === "folder" && folderId) {
+			whereParts.push("f.folder_id = ?");
+			binds.push(folderId);
+		}
+		const row = await env.DB.prepare(
+			`SELECT COUNT(*) AS scanned_count, COUNT(DISTINCT a.feed_id) AS feed_count
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE ${whereParts.join(" AND ")}`,
+		)
+			.bind(...binds)
+			.first<{ scanned_count: number; feed_count: number }>();
+		return {
+			scannedCount: Number(row?.scanned_count ?? 0),
+			feedCount: Number(row?.feed_count ?? 0),
+		};
+	};
+
+	let effectiveWindowStart = windowInfo.windowStartSec;
+	let effectiveWindowHours: number = windowInfo.windowHours;
+	let effectiveMinScore = requestedMinScore;
+
+	let rawCandidates = (await buildScopedQuery(effectiveWindowStart, windowInfo.windowEndSec, effectiveMinScore)).results;
+
+	// Graceful quiet-day relaxation (only for default daily digest when < 3 items; NEVER unbounded all-time recycle!)
+	if (windowInfo.editionType === "daily" && rawCandidates.length < 3) {
+		if (options.min_score === undefined && effectiveMinScore > 3) {
+			effectiveMinScore = 3;
+			rawCandidates = (await buildScopedQuery(effectiveWindowStart, windowInfo.windowEndSec, effectiveMinScore)).results;
+		}
+		if (rawCandidates.length < 3 && options.window_hours === undefined && effectiveWindowHours === 24) {
+			effectiveWindowHours = 48;
+			effectiveWindowStart = windowInfo.windowStartSec - 24 * 3600;
+			rawCandidates = (
+				await buildScopedQuery(
+					effectiveWindowStart,
+					windowInfo.windowEndSec,
+					Math.min(effectiveMinScore, 3),
+				)
+			).results;
+		}
+	}
+
+	const stats = await queryCoverageStats(effectiveWindowStart, windowInfo.windowEndSec);
+	const curated = curateDigestCandidates(rawCandidates, {
+		editionType: windowInfo.editionType,
+		focusTopic,
+		interestTopics: settings.interest_topics,
+	});
+
+	const editionTitleSuffix = windowInfo.editionType === "weekly" ? "每周信息简报" : "每日信息简报";
+	const defaultTitle = `${windowInfo.digestDate} ${editionTitleSuffix}`;
+
+	if (curated.items.length === 0) {
+		const emptyMd = `过去 ${effectiveWindowHours} 小时暂无符合条件的精选订阅内容。`;
+		const emptyMeta: DigestMeta = {
+			scanned_count: stats.scannedCount,
+			feed_count: stats.feedCount,
+			curated_count: 0,
+			window_hours: effectiveWindowHours,
+			edition_type: windowInfo.editionType,
+			scope,
+			...(folderId ? { folder_id: folderId } : {}),
+			...(focusTopic ? { focus_topic: focusTopic } : {}),
+			used_fallback: false,
+			lead_headline: defaultTitle,
+			top_tags: [],
+			timezone: windowInfo.timeZone,
+		};
 		const id = crypto.randomUUID();
 		await env.DB.prepare(
-			`INSERT INTO digests (id, digest_date, title, content_md, article_ids_json, article_count, created_at)
-			 VALUES (?, ?, ?, ?, '[]', 0, ?)
-			 ON CONFLICT(digest_date) DO UPDATE SET content_md = excluded.content_md, created_at = excluded.created_at`,
+			`INSERT INTO digests (id, digest_date, title, content_md, content_json, meta_json, article_ids_json, article_count, created_at)
+			 VALUES (?, ?, ?, ?, NULL, ?, '[]', 0, ?)
+			 ON CONFLICT(digest_date) DO UPDATE SET
+				title = excluded.title,
+				content_md = excluded.content_md,
+				content_json = excluded.content_json,
+				meta_json = excluded.meta_json,
+				article_ids_json = excluded.article_ids_json,
+				article_count = excluded.article_count,
+				created_at = excluded.created_at`,
 		)
-			.bind(id, digestDate, title, emptyMd, now)
+			.bind(id, windowInfo.digestDate, defaultTitle, emptyMd, JSON.stringify(emptyMeta), now)
 			.run();
+
 		return {
 			id,
-			digest_date: digestDate,
-			title,
+			digest_date: windowInfo.digestDate,
+			title: defaultTitle,
 			content_md: emptyMd,
+			content_json: null,
+			meta: emptyMeta,
 			article_ids: [],
 			article_count: 0,
 			created_at: now,
 		};
 	}
 
-	const inputList = articles
-		.map(
-			(a, idx) =>
-				`${idx + 1}. [${a.feed_title}] ${a.title_zh || a.title}${a.ai_score ? ` (评分 ${a.ai_score}/5)` : ""}\n   摘要: ${a.ai_tldr || a.excerpt}\n   链接: ${a.url || "N/A"}`,
-		)
+	const refMap = new Map<string, CuratedDigestItem>();
+	const renderMap = new Map<string, DigestArticleMetaForRender>();
+	for (const item of curated.items) {
+		refMap.set(item.ref, item);
+		renderMap.set(item.ref, item);
+	}
+
+	const inputList = curated.items
+		.map((item) => {
+			const scorePart = item.ai_score
+				? `${item.ai_score}/5${item.ai_score_100 !== null ? ` (${item.ai_score_100}/100)` : ""}`
+				: "未评分";
+			const lines = [
+				`[${item.ref}] ${item.title_zh || item.title}`,
+				`  Source: ${item.feed_title} (${item.feed_type}${item.folder_name ? `, folder=${item.folder_name}` : ""}) | Type: ${item.ai_content_type} | Score: ${scorePart}`,
+				`  TLDR: ${item.ai_tldr || item.excerpt}`,
+			];
+			if (item.ai_points.length > 0) {
+				lines.push(`  Points: ${item.ai_points.slice(0, 3).join(" ; ")}`);
+			}
+			if (item.ai_tags.length > 0 || (item.ai_meta?.entities && item.ai_meta.entities.length > 0)) {
+				const tagStr = item.ai_tags.length > 0 ? `Tags: ${item.ai_tags.join(", ")}` : "";
+				const entStr =
+					item.ai_meta?.entities && item.ai_meta.entities.length > 0
+						? `Entities: ${item.ai_meta.entities.join(", ")}`
+						: "";
+				lines.push(`  ${[tagStr, entStr].filter(Boolean).join(" | ")}`);
+			}
+			if (item.ai_meta?.verdict) {
+				lines.push(`  Verdict: ${item.ai_meta.verdict}`);
+			}
+			if (item.merged_siblings.length > 0) {
+				lines.push(
+					`  Also covered by: ${item.merged_siblings.map((s) => `${s.feed_title}: ${s.title}`).join(" | ")}`,
+				);
+			}
+			return lines.join("\n");
+		})
 		.join("\n\n");
 
-	let contentMd: string;
+	const targetLang = settings.target_language || "zh-CN";
+	const editionLabel = windowInfo.editionType === "weekly" ? "每周简报" : "每日简报";
+	const profileHint = settings.interest_topics.trim()
+		? `\n- 读者关注领域：${settings.interest_topics.trim()}`
+		: "";
+	const focusHint = focusTopic ? `\n- 本期特别聚焦主题：${focusTopic}` : "";
+
+	const systemPrompt = `你是一位资深科技与行业主编，正在撰写 ${windowInfo.digestDate} 的结构化${editionLabel}（语言：${targetLang}）。
+请严格基于输入中标注为 [A1]..[A${curated.items.length}] 的精选文章进行综合提炼，只返回合法 JSON 对象（不要 Markdown 代码块，不要额外解释），严格遵循以下 schema：
+{
+  "headline": "<10-28字动态主标题，提炼本期最核心事件或趋势，禁止写成“YYYY-MM-DD 每日简报”>",
+  "overview": [
+    { "text": "<1句凝练的宏观趋势或核心动态>", "article_refs": ["A1", "A2"] }
+  ],
+  "must_reads": [
+    {
+      "article_ref": "A1",
+      "why_it_matters": "<1-2句说明为何值得优先精读>",
+      "key_takeaways": ["<具体要点1>", "<具体要点2>"],
+      "reading_angle": "<可选：推荐阅读视角或适合人群>"
+    }
+  ],
+  "clusters": [
+    {
+      "theme": "<主题分组名>",
+      "summary": "<1-2句综合该主题下的脉络与共性>",
+      "items": [
+        { "article_refs": ["A3"], "one_liner": "<一句话核心增量/结论，禁止空话>" }
+      ]
+    }
+  ],
+  "quick_hits": [
+    { "article_ref": "A8", "tag": "<2-6字短标签>", "one_liner": "<一句话速览>" }
+  ]
+}
+
+编辑规范：
+- 所有 article_ref / article_refs 必须严格使用输入中存在的编号（A1..A${curated.items.length}），严禁编造编号或链接。
+- overview 输出 2-3 条宏观趋势；must_reads 精选 2-3 篇最高价值文章；其余文章合理分配到 clusters（按主题合并相关报道）和 quick_hits（短讯与补充动态），尽量覆盖全部重要条目且避免无意义重复。
+- 风格精炼、信息密度高，保留具体数字、版本号、公司与模型名，禁止套话。${profileHint}${focusHint}`;
+
+	let digestContent: DigestContent | null = null;
+	let usedFallback = false;
+	let usedModel = settings.ai_provider === "openai-compatible" ? settings.external_ai_model || "deepseek-chat" : settings.ai_model;
+
 	try {
-		const { text } = await runLlmCompletion(
+		const { text, model } = await runLlmCompletion(
 			env,
 			settings,
 			[
-				{
-					role: "system",
-					content: `你是一位资深科技与行业晨报编辑。请根据下面过去 24 小时的精选文章，用 ${settings.target_language || "zh-CN"} 撰写一份结构清晰的 Markdown 每日简报：
-- 开头用 2~3 句话概括今天最值得关注的趋势
-- 按主题分组（如「AI 与模型」「工程与架构」「行业动态」「精选深度」等）
-- 每条精选包含可点击的 Markdown 标题链接、来源和一句话核心价值
-- 风格精炼、信息密度高，避免空话。`,
-				},
+				{ role: "system", content: systemPrompt },
 				{ role: "user", content: inputList },
 			],
-			{ maxTokens: 1400, temperature: 0.3 },
+			{ maxTokens: 2800, temperature: 0.3, jsonMode: true, timeoutMs: 55_000 },
 		);
-		contentMd = text;
-	} catch {
-		// Graceful non-AI fallback when running offline without Workers AI
-		contentMd = `# ${title}\n\n> AI 简报生成暂不可用，以下为精选文章汇总：\n\n` +
-			articles
-				.map(
-					(a) =>
-						`- **${a.url ? `[${a.title_zh || a.title}](${a.url})` : a.title_zh || a.title}**（${a.feed_title}）\n  ${a.ai_tldr || a.excerpt}`,
-				)
-				.join("\n\n");
+		usedModel = model;
+		const parsed = extractJsonObject(text);
+		if (parsed) {
+			digestContent = validateAndHydrateDigestContent(parsed, refMap);
+		}
+		if (!digestContent) {
+			throw new Error("Digest LLM returned invalid or empty structured JSON");
+		}
+	} catch (err) {
+		usedFallback = true;
+		console.error(
+			JSON.stringify({
+				message: "Digest LLM synthesis failed; using deterministic structured fallback",
+				digestDate: windowInfo.digestDate,
+				editionType: windowInfo.editionType,
+				error: err instanceof Error ? err.message : String(err),
+			}),
+		);
+		digestContent = buildDigestFallbackContent(curated.items, {
+			editionType: windowInfo.editionType,
+			digestDate: windowInfo.digestDate,
+			focusTopic,
+		});
 	}
 
+	const contentMd = renderDigestMarkdownFromContent(digestContent, renderMap, {
+		digestDate: windowInfo.digestDate,
+		editionType: windowInfo.editionType,
+	});
+
+	// Collect all unique article IDs (primary curated items + any merged siblings referenced in clusters)
+	const articleIdSet = new Set<string>();
+	for (const item of curated.items) {
+		articleIdSet.add(item.id);
+	}
+	for (const cluster of digestContent.clusters) {
+		for (const item of cluster.items) {
+			for (const id of item.article_ids || []) {
+				articleIdSet.add(id);
+			}
+		}
+	}
+	const articleIds = Array.from(articleIdSet);
+
+	const digestMeta: DigestMeta = {
+		scanned_count: stats.scannedCount,
+		feed_count: stats.feedCount,
+		curated_count: curated.items.length,
+		window_hours: effectiveWindowHours,
+		edition_type: windowInfo.editionType,
+		scope,
+		...(folderId ? { folder_id: folderId } : {}),
+		...(focusTopic ? { focus_topic: focusTopic } : {}),
+		model: usedModel,
+		used_fallback: usedFallback,
+		lead_headline: digestContent.headline,
+		top_tags: curated.topTags,
+		timezone: windowInfo.timeZone,
+	};
+
+	const title = digestContent.headline || defaultTitle;
 	const id = crypto.randomUUID();
 	await env.DB.prepare(
-		`INSERT INTO digests (id, digest_date, title, content_md, article_ids_json, article_count, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO digests (id, digest_date, title, content_md, content_json, meta_json, article_ids_json, article_count, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(digest_date) DO UPDATE SET
 			title = excluded.title,
 			content_md = excluded.content_md,
+			content_json = excluded.content_json,
+			meta_json = excluded.meta_json,
 			article_ids_json = excluded.article_ids_json,
 			article_count = excluded.article_count,
 			created_at = excluded.created_at`,
 	)
-		.bind(id, digestDate, title, contentMd, JSON.stringify(articleIds), articleIds.length, now)
+		.bind(
+			id,
+			windowInfo.digestDate,
+			title,
+			contentMd,
+			JSON.stringify(digestContent),
+			JSON.stringify(digestMeta),
+			JSON.stringify(articleIds),
+			articleIds.length,
+			now,
+		)
 		.run();
 
 	return {
 		id,
-		digest_date: digestDate,
+		digest_date: windowInfo.digestDate,
 		title,
 		content_md: contentMd,
+		content_json: digestContent,
+		meta: digestMeta,
 		article_ids: articleIds,
 		article_count: articleIds.length,
 		created_at: now,
@@ -778,7 +2835,7 @@ export async function generateDailyDigest(env: Env, dateStr?: string): Promise<D
 }
 
 /**
- * Analyzes recent starred/opened high-score articles (positive) and disliked articles (negative)
+ * Analyzes recent starred/boosted/engaged articles (positive) and disliked articles (negative)
  * to propose an updated personal interest profile for user review & one-click adoption.
  */
 export async function evolveInterestProfile(env: Env): Promise<ProfileEvolutionSuggestion> {
@@ -805,14 +2862,19 @@ export async function evolveInterestProfile(env: Env): Promise<ProfileEvolutionS
 	]);
 
 	let positives = starredRes.results;
-	// Supplement with genuinely opened high-score articles if user hasn't starred many yet
+	// Supplement with boosted or genuinely opened articles (NO circular ai_score >= 4 filter!)
 	if (positives.length < 5) {
 		const extra = await env.DB.prepare(
 			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
 			 FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
-			 WHERE a.is_starred = 0 AND a.is_disliked = 0 AND a.opened_at IS NOT NULL AND COALESCE(a.ai_score, 0) >= 4
-			 ORDER BY a.opened_at DESC
+			 WHERE a.is_starred = 0
+			   AND a.is_disliked = 0
+			   AND a.is_muted = 0
+			   AND (a.is_boosted = 1 OR a.opened_at IS NOT NULL)
+			 ORDER BY a.is_boosted DESC,
+			          CASE WHEN a.read_at IS NOT NULL AND a.opened_at IS NOT NULL THEN (a.read_at - a.opened_at) ELSE 0 END DESC,
+			          COALESCE(a.opened_at, a.published_at) DESC
 			 LIMIT ?`,
 		)
 			.bind(15 - positives.length)

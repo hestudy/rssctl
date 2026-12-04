@@ -1,4 +1,5 @@
 import {
+	AlertTriangle,
 	ArrowLeft,
 	ArrowRight,
 	BookOpen,
@@ -12,6 +13,7 @@ import {
 	FileText,
 	Globe,
 	Languages,
+	Layers,
 	List,
 	Loader2,
 	Mail,
@@ -28,8 +30,16 @@ import {
 	ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ArticleDetail, FulltextStatus, TranslationSegment } from "../../shared/types";
+import type {
+	AiContentType,
+	AiScoreFlag,
+	ArticleDetail,
+	ArticleSummarizeMode,
+	FulltextStatus,
+	TranslationSegment,
+} from "../../shared/types";
 import { api } from "../lib/api";
+import { renderInline } from "../lib/markdown";
 import { scrollSmooth, usePresence } from "../lib/motion";
 import {
 	buildNormalizedArticleHtml,
@@ -74,6 +84,7 @@ export interface ArticleReaderProps {
 	onToggleStar: (article: ArticleDetail) => void;
 	onToggleDislike: (article: ArticleDetail) => void;
 	onArticleUpdated: () => void;
+	onSummarize?: (mode?: ArticleSummarizeMode) => void | Promise<void>;
 	onNotify: (msg: string, tone?: "info" | "error") => void;
 	instantSwitch?: boolean;
 	nextArticle?: { id: string; title: string; feed_title?: string | null } | null;
@@ -86,6 +97,56 @@ export interface ArticleReaderProps {
 }
 
 const AI_COLLAPSED_STORAGE_KEY = "cf-rss-ai-card-collapsed";
+
+const CONTENT_TYPE_LABELS: Record<AiContentType, string> = {
+	news: "快讯",
+	release: "发布",
+	engineering: "工程",
+	tutorial: "教程",
+	opinion: "观点",
+	research: "研究",
+	roundup: "汇总",
+	other: "综合",
+};
+
+const SCORE_FLAG_LABELS: Record<AiScoreFlag, string> = {
+	rehashed_news: "二手转述",
+	promotional: "推广倾向",
+	thin_evidence: "论据薄弱",
+	clickbait: "标题党",
+	truncated_snippet: "仅摘要片段",
+	duplicate_coverage: "重复报道",
+};
+
+function getScoreTierLabel(score: number): string {
+	if (score >= 5) return "5/5 必读";
+	if (score === 4) return "4/5 推荐";
+	if (score === 3) return "3/5 常规";
+	return `${score}/5 略读`;
+}
+
+function getScorePillClass(score: number, paperTheme: ReaderPaperTheme): string {
+	const mode = resolvePaperTone(paperTheme);
+	const isLightPaper = mode === "light" || mode === "sepia";
+	const isDarkPaper = mode === "dark";
+
+	if (score >= 5) {
+		return "bg-gradient-to-r from-amber-500 to-yellow-500 text-white shadow-2xs ring-1 ring-amber-400/50 hover:from-amber-600 hover:to-yellow-600";
+	}
+	if (score === 4) {
+		return "bg-orange-500 text-white hover:bg-orange-600";
+	}
+	if (score === 3) {
+		if (mode === "sepia") return "bg-[#e3d3b6] text-[#4e4033] hover:bg-[#dac6a3]";
+		if (isLightPaper) return "bg-stone-200/85 text-stone-700 hover:bg-stone-300/80";
+		if (isDarkPaper) return "bg-stone-800 text-stone-200 ring-1 ring-stone-700 hover:bg-stone-700";
+		return "bg-stone-200/85 text-stone-700 hover:bg-stone-300/80 dark:bg-stone-800 dark:text-stone-200 dark:ring-1 dark:ring-stone-700 dark:hover:bg-stone-700";
+	}
+	if (mode === "sepia") return "bg-[#e8dcc6]/80 text-[#736354] hover:bg-[#dfd0b5]";
+	if (isLightPaper) return "bg-slate-200/75 text-slate-600 hover:bg-slate-200";
+	if (isDarkPaper) return "bg-slate-800/80 text-slate-400 hover:bg-slate-800";
+	return "bg-slate-200/75 text-slate-600 hover:bg-slate-200 dark:bg-slate-800/80 dark:text-slate-400 dark:hover:bg-slate-800";
+}
 
 const LANGUAGE_LABELS: Record<string, string> = {
 	js: "JavaScript",
@@ -181,6 +242,15 @@ interface PaperPalette {
 	newsletterBadge: string;
 	aiCard: string;
 	aiHeaderBtn: string;
+	aiContentTypeBadge: string;
+	aiDeepBadge: string;
+	aiActionBtn: string;
+	aiDeepActionBtn: string;
+	aiBreakdownBox: string;
+	aiSubscoreTrack: string;
+	aiFlagBadge: string;
+	aiStaleBanner: string;
+	aiInlineCode: string;
 	aiTagBtn: string;
 	aiTagStatic: string;
 	aiPointsBorder: string;
@@ -208,6 +278,18 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 			newsletterBadge: "bg-amber-600/15 text-amber-900",
 			aiCard: "border-[#dfc9a4] bg-[#efe5d2]/85",
 			aiHeaderBtn: "text-orange-800 hover:text-orange-950",
+			aiContentTypeBadge: "border border-[#d8c199] bg-[#f8f3e8] text-[#665442]",
+			aiDeepBadge: "bg-indigo-600/14 text-indigo-900 ring-1 ring-indigo-600/20",
+			aiActionBtn:
+				"border border-[#dcc59e] bg-[#f8f3e8]/90 text-[#5e4c3b] hover:border-orange-400 hover:text-orange-900",
+			aiDeepActionBtn:
+				"border border-indigo-600/25 bg-indigo-600/10 text-indigo-900 hover:bg-indigo-600/18",
+			aiBreakdownBox: "border-[#dfc9a4] bg-[#f7f0e2]/90 text-[#57493c]",
+			aiSubscoreTrack: "bg-[#dfd0b5]",
+			aiFlagBadge: "border border-amber-700/25 bg-amber-600/12 text-amber-900",
+			aiStaleBanner:
+				"border-[#d9be8e] bg-[#f8f2e4] text-amber-900 hover:border-orange-500/50 hover:bg-[#f4ebd6]",
+			aiInlineCode: "[&_code]:bg-[#e2d2b5]/75 [&_code]:text-[#4a3929]",
 			aiTagBtn:
 				"border border-[#e0cda9] bg-[#f8f3e8] text-[#57493c] hover:bg-orange-600/15 hover:text-orange-900",
 			aiTagStatic: "border border-[#e0cda9] bg-[#f8f3e8] text-[#57493c]",
@@ -227,6 +309,18 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 			newsletterBadge: "bg-amber-100 text-amber-900",
 			aiCard: "border-orange-200/80 bg-orange-50/70",
 			aiHeaderBtn: "text-orange-800 hover:text-orange-900",
+			aiContentTypeBadge: "border border-stone-200/90 bg-white/95 text-stone-600",
+			aiDeepBadge: "bg-indigo-100 text-indigo-800 ring-1 ring-indigo-200",
+			aiActionBtn:
+				"border border-orange-200/80 bg-white/95 text-stone-600 hover:border-orange-300 hover:text-orange-800",
+			aiDeepActionBtn:
+				"border border-indigo-200/90 bg-indigo-50/90 text-indigo-700 hover:bg-indigo-100/90",
+			aiBreakdownBox: "border-orange-200/70 bg-white/85 text-stone-700",
+			aiSubscoreTrack: "bg-stone-200/80",
+			aiFlagBadge: "border border-amber-300/80 bg-amber-50 text-amber-800",
+			aiStaleBanner:
+				"border-amber-300/80 bg-amber-50/90 text-amber-900 hover:border-orange-400 hover:bg-amber-100/75",
+			aiInlineCode: "[&_code]:bg-stone-200/70 [&_code]:text-stone-800",
 			aiTagBtn: "border border-orange-200/60 bg-white/95 text-stone-700 hover:bg-orange-500/15 hover:text-orange-800",
 			aiTagStatic: "border border-orange-200/60 bg-white/95 text-stone-700",
 			aiPointsBorder: "border-orange-200/70",
@@ -245,6 +339,18 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 			newsletterBadge: "bg-amber-500/20 text-amber-300",
 			aiCard: "border-orange-500/25 bg-orange-950/30",
 			aiHeaderBtn: "text-orange-300 hover:text-orange-200",
+			aiContentTypeBadge: "border border-stone-700/80 bg-stone-800/90 text-stone-300",
+			aiDeepBadge: "bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/30",
+			aiActionBtn:
+				"border border-stone-700/80 bg-stone-900/70 text-stone-300 hover:border-orange-500/40 hover:text-orange-300",
+			aiDeepActionBtn:
+				"border border-indigo-400/30 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25",
+			aiBreakdownBox: "border-orange-500/20 bg-stone-900/65 text-stone-300",
+			aiSubscoreTrack: "bg-stone-800",
+			aiFlagBadge: "border border-amber-500/30 bg-amber-500/15 text-amber-300",
+			aiStaleBanner:
+				"border-amber-500/30 bg-amber-500/12 text-amber-200 hover:border-amber-400/50 hover:bg-amber-500/20",
+			aiInlineCode: "[&_code]:bg-white/10 [&_code]:text-orange-200",
 			aiTagBtn: "bg-stone-800/90 text-stone-200 hover:bg-orange-500/20 hover:text-orange-300",
 			aiTagStatic: "bg-stone-800/90 text-stone-200",
 			aiPointsBorder: "border-orange-500/20",
@@ -262,6 +368,23 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 		newsletterBadge: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300",
 		aiCard: "border-orange-200/70 bg-orange-50/55 dark:border-orange-500/20 dark:bg-orange-950/20",
 		aiHeaderBtn: "text-orange-700 hover:text-orange-800 dark:text-orange-300 dark:hover:text-orange-200",
+		aiContentTypeBadge:
+			"border border-stone-200/80 bg-white/90 text-stone-600 dark:border-stone-700/80 dark:bg-stone-800/90 dark:text-stone-300",
+		aiDeepBadge:
+			"bg-indigo-100 text-indigo-700 ring-1 ring-indigo-200/80 dark:bg-indigo-500/20 dark:text-indigo-300 dark:ring-indigo-400/30",
+		aiActionBtn:
+			"border border-orange-200/75 bg-white/85 text-stone-600 hover:border-orange-300 hover:text-orange-700 dark:border-stone-700/80 dark:bg-stone-900/70 dark:text-stone-300 dark:hover:border-orange-500/40 dark:hover:text-orange-300",
+		aiDeepActionBtn:
+			"border border-indigo-200/85 bg-indigo-50/85 text-indigo-700 hover:bg-indigo-100/85 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25",
+		aiBreakdownBox:
+			"border-orange-200/65 bg-white/80 text-stone-700 dark:border-orange-500/20 dark:bg-stone-900/65 dark:text-stone-300",
+		aiSubscoreTrack: "bg-stone-200/80 dark:bg-stone-800",
+		aiFlagBadge:
+			"border border-amber-300/80 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300",
+		aiStaleBanner:
+			"border-amber-300/80 bg-amber-50/90 text-amber-900 hover:border-orange-400 hover:bg-amber-100/75 dark:border-amber-500/30 dark:bg-amber-500/12 dark:text-amber-200 dark:hover:border-amber-400/50 dark:hover:bg-amber-500/20",
+		aiInlineCode:
+			"[&_code]:bg-stone-200/70 [&_code]:text-stone-800 dark:[&_code]:bg-white/10 dark:[&_code]:text-orange-200",
 		aiTagBtn:
 			"bg-white/85 text-stone-600 hover:bg-orange-500/15 hover:text-orange-700 dark:bg-stone-800/90 dark:text-stone-300 dark:hover:bg-orange-500/20 dark:hover:text-orange-300",
 		aiTagStatic: "bg-white/85 text-stone-600 dark:bg-stone-800/90 dark:text-stone-300",
@@ -363,6 +486,7 @@ export function ArticleReader({
 	onToggleStar,
 	onToggleDislike,
 	onArticleUpdated,
+	onSummarize,
 	onNotify,
 	instantSwitch = false,
 	nextArticle,
@@ -401,6 +525,7 @@ export function ArticleReader({
 	const [isFetchingFulltext, setIsFetchingFulltext] = useState(false);
 	const [isRefreshingArticle, setIsRefreshingArticle] = useState(false);
 	const [isSummarizing, setIsSummarizing] = useState(false);
+	const [summarizingMode, setSummarizingMode] = useState<ArticleSummarizeMode | null>(null);
 	const [isTranslating, setIsTranslating] = useState(false);
 	const [streamBlocks, setStreamBlocks] = useState<Record<string, string>>({});
 	const [streamSegments, setStreamSegments] = useState<TranslationSegment[]>([]);
@@ -409,6 +534,7 @@ export function ArticleReader({
 	const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPreferences());
 	const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
 	const [aiCollapsed, setAiCollapsed] = useState<boolean>(() => loadAiCollapsedPref());
+	const [scoreBreakdownOpen, setScoreBreakdownOpen] = useState(false);
 
 	// Scroll-driven header & TOC state
 	const [isScrolled, setIsScrolled] = useState(false);
@@ -529,6 +655,8 @@ export function ArticleReader({
 		setIsFetchingFulltext(false);
 		setIsRefreshingArticle(false);
 		setIsSummarizing(false);
+		setSummarizingMode(null);
+		setScoreBreakdownOpen(false);
 		setLightboxIndex(null);
 		setLightboxZoomed(false);
 		setActiveMenu(null);
@@ -1106,24 +1234,30 @@ export function ArticleReader({
 		}
 	};
 
-	const handleSummarize = async () => {
+	const handleSummarize = async (summarizeMode: ArticleSummarizeMode = "standard") => {
 		const targetId = article.id;
 		const reqSeq = ++summarizeReqSeqRef.current;
 		const isStale = () => activeArticleIdRef.current !== targetId || summarizeReqSeqRef.current !== reqSeq;
 
 		setIsSummarizing(true);
+		setSummarizingMode(summarizeMode);
 		setAiCollapsed(false);
 		try {
-			await api.summarizeArticle(targetId);
-			if (isStale()) return;
-			onNotify("AI 摘要与评分已更新");
-			onArticleUpdated();
+			if (onSummarize) {
+				await onSummarize(summarizeMode);
+			} else {
+				await api.summarizeArticle(targetId, summarizeMode);
+				if (isStale()) return;
+				onNotify(summarizeMode === "deep" ? "深度拆解已生成" : "AI 摘要与评分已更新");
+				onArticleUpdated();
+			}
 		} catch (err) {
 			if (isStale()) return;
 			onNotify(err instanceof Error ? err.message : "AI 摘要失败（请检查 Workers AI 或外部密钥）", "error");
 		} finally {
 			if (!isStale()) {
 				setIsSummarizing(false);
+				setSummarizingMode(null);
 			}
 		}
 	};
@@ -1192,6 +1326,16 @@ export function ArticleReader({
 	const showAiCard = Boolean(
 		article.ai_tldr || isSummarizing || article.ai_status === "processing" || article.ai_status === "failed",
 	);
+	const aiMeta = article.ai_meta ?? null;
+	const aiSubscores = aiMeta?.subscores;
+	const aiFlags = aiMeta?.flags ?? [];
+	const aiVerdict = aiMeta?.verdict?.trim() || "";
+	const hasScoreBreakdown = Boolean(aiVerdict || aiSubscores || aiFlags.length > 0);
+	const isDeepSummary = aiMeta?.mode === "deep";
+	const contentTypeLabel = article.ai_content_type ? CONTENT_TYPE_LABELS[article.ai_content_type] : null;
+	const isStaleSummary =
+		(article.fulltext_status === "fetched" || article.fulltext_status === "browser") &&
+		aiMeta?.summary_source === "rss";
 
 	// Title scales and switches font family in harmony with readerPrefs
 	const titleSizeClass =
@@ -1670,7 +1814,7 @@ export function ArticleReader({
 
 						<button
 							type="button"
-							onClick={handleSummarize}
+							onClick={() => handleSummarize("standard")}
 							disabled={isSummarizing}
 							title="生成 / 刷新 AI 摘要与推荐评分"
 							className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition active:scale-[0.97] disabled:opacity-50 ${
@@ -1851,59 +1995,217 @@ export function ArticleReader({
 						)}
 					</div>
 
-					{/* AI Insight Card (collapsible + skeleton loading + inline retry + clickable tags) */}
+					{/* AI Insight Card (collapsible + skeleton loading + score breakdown + deep dive + stale CTA) */}
 					{showAiCard && (
 						<section className={`mb-8 rounded-2xl border p-4 sm:p-5 ${paperPalette.aiCard}`}>
 							<div className="flex flex-wrap items-center justify-between gap-2">
-								<button
-									type="button"
-									onClick={toggleAiCollapsed}
-									aria-expanded={!aiCollapsed}
-									className={`flex items-center gap-2 text-xs font-semibold transition ${paperPalette.aiHeaderBtn}`}
-								>
-									{isSummarizing ? (
-										<Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-									) : (
-										<Sparkles className="h-4 w-4 shrink-0" />
-									)}
-									<span>{isSummarizing ? "正在生成 AI 核心解读…" : "AI 核心解读"}</span>
-									{article.ai_score !== null && (
-										<span className="rounded-full bg-orange-500 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white">
-											推荐度 {article.ai_score}/5
+								<div className="flex flex-wrap items-center gap-1.5">
+									<button
+										type="button"
+										onClick={toggleAiCollapsed}
+										aria-expanded={!aiCollapsed}
+										className={`flex items-center gap-1.5 text-xs font-semibold transition ${paperPalette.aiHeaderBtn}`}
+									>
+										{isSummarizing ? (
+											<Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+										) : (
+											<Sparkles className="h-4 w-4 shrink-0" />
+										)}
+										<span>
+											{isSummarizing
+												? summarizingMode === "deep"
+													? "正在生成深度拆解…"
+													: "正在生成 AI 核心解读…"
+												: "AI 核心解读"}
+										</span>
+										<ChevronDown
+											className={`h-3.5 w-3.5 opacity-70 transition-transform duration-200 ${
+												aiCollapsed ? "-rotate-90" : "rotate-0"
+											}`}
+										/>
+									</button>
+
+									{contentTypeLabel && (
+										<span
+											className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium ${paperPalette.aiContentTypeBadge}`}
+										>
+											{contentTypeLabel}
 										</span>
 									)}
-									<ChevronDown
-										className={`h-3.5 w-3.5 opacity-70 transition-transform duration-200 ${
-											aiCollapsed ? "-rotate-90" : "rotate-0"
-										}`}
-									/>
-								</button>
 
-								{article.ai_tags.length > 0 && (
-									<div className="flex flex-wrap gap-1.5">
-										{article.ai_tags.map((tag) =>
-											onSearchTag ? (
-												<button
-													key={tag}
-													type="button"
-													onClick={() => onSearchTag(tag)}
-													title={`搜索包含「${tag}」的文章`}
-													className={`rounded-md px-2 py-0.5 text-[11px] transition active:scale-[0.97] ${paperPalette.aiTagBtn}`}
-												>
-													#{tag}
-												</button>
-											) : (
-												<span key={tag} className={`rounded-md px-2 py-0.5 text-[11px] ${paperPalette.aiTagStatic}`}>
-													#{tag}
-												</span>
-											),
+									{isDeepSummary && (
+										<span
+											className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] leading-none font-semibold ${paperPalette.aiDeepBadge}`}
+										>
+											<Layers className="h-2.5 w-2.5" />
+											<span>深度拆解</span>
+										</span>
+									)}
+
+									{article.ai_score !== null &&
+										(hasScoreBreakdown ? (
+											<button
+												type="button"
+												onClick={() => {
+													if (aiCollapsed) setAiCollapsed(false);
+													setScoreBreakdownOpen((v) => !v);
+												}}
+												aria-expanded={scoreBreakdownOpen}
+												title={aiVerdict ? `${aiVerdict}（点击展开评分解析）` : "点击展开评分解析"}
+												className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums transition active:scale-[0.97] ${getScorePillClass(
+													article.ai_score,
+													paperTheme,
+												)}`}
+											>
+												<span>{getScoreTierLabel(article.ai_score)}</span>
+												{typeof article.ai_score_100 === "number" && (
+													<span className="opacity-85">· {article.ai_score_100}/100</span>
+												)}
+												{aiFlags.length > 0 && (
+													<span
+														aria-hidden="true"
+														className="h-1.5 w-1.5 rounded-full bg-amber-300 ring-1 ring-black/15"
+													/>
+												)}
+												<ChevronDown
+													className={`h-3 w-3 opacity-80 transition-transform duration-150 ${
+														scoreBreakdownOpen ? "rotate-180" : ""
+													}`}
+												/>
+											</button>
+										) : (
+											<span
+												className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${getScorePillClass(
+													article.ai_score,
+													paperTheme,
+												)}`}
+											>
+												<span>{getScoreTierLabel(article.ai_score)}</span>
+												{typeof article.ai_score_100 === "number" && (
+													<span className="opacity-85">· {article.ai_score_100}/100</span>
+												)}
+											</span>
+										))}
+								</div>
+
+								<div className="flex flex-wrap items-center gap-1.5">
+									<button
+										type="button"
+										onClick={() => handleSummarize("standard")}
+										disabled={isSummarizing}
+										title="重新生成标准 AI 摘要"
+										className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.aiActionBtn}`}
+									>
+										<RefreshCw
+											className={`h-3 w-3 ${isSummarizing && summarizingMode !== "deep" ? "animate-spin" : ""}`}
+										/>
+										<span>重算</span>
+									</button>
+									<button
+										type="button"
+										onClick={() => handleSummarize("deep")}
+										disabled={isSummarizing}
+										title="启用深度拆解与批判视角（含论证结构、隐藏假设与权衡局限）"
+										className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-semibold transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.aiDeepActionBtn}`}
+									>
+										{isSummarizing && summarizingMode === "deep" ? (
+											<Loader2 className="h-3 w-3 animate-spin" />
+										) : (
+											<Layers className="h-3 w-3" />
 										)}
-									</div>
-								)}
+										<span>深度拆解</span>
+									</button>
+								</div>
 							</div>
 
 							{!aiCollapsed && (
 								<div className="mt-3">
+									{/* Stale RSS Summary CTA after Fulltext Fetch */}
+									{isStaleSummary && !isSummarizing && (
+										<button
+											type="button"
+											onClick={() => handleSummarize("standard")}
+											className={`mb-3 flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs font-medium transition active:scale-[0.99] ${paperPalette.aiStaleBanner}`}
+										>
+											<span className="flex items-center gap-1.5">
+												<RefreshCw className="h-3.5 w-3.5 shrink-0" />
+												<span>正文已抓取更新，点此基于全文重算摘要</span>
+											</span>
+											<span className="shrink-0 text-[11px] font-semibold underline underline-offset-2">
+												立即重算
+											</span>
+										</button>
+									)}
+
+									{/* Expandable Score Breakdown Panel */}
+									{scoreBreakdownOpen && hasScoreBreakdown && (
+										<div className={`mb-3.5 space-y-2.5 rounded-xl border p-3 text-xs ${paperPalette.aiBreakdownBox}`}>
+											{aiVerdict && (
+												<p className="leading-relaxed font-medium text-[var(--reader-heading)]">{aiVerdict}</p>
+											)}
+
+											{aiSubscores && (
+												<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+													{[
+														{ label: "深度", value: aiSubscores.depth, max: 3, barClass: "bg-orange-500" },
+														{ label: "新颖", value: aiSubscores.novelty, max: 2, barClass: "bg-amber-500" },
+														...(typeof aiSubscores.relevance === "number"
+															? [
+																	{
+																		label: "相关",
+																		value: aiSubscores.relevance,
+																		max: 3,
+																		barClass: "bg-emerald-500",
+																	},
+																]
+															: []),
+													].map((axis) => {
+														const clamped = Math.max(0, Math.min(axis.max, axis.value));
+														const pct = Math.round((clamped / axis.max) * 100);
+														return (
+															<div key={axis.label} className="space-y-1">
+																<div className="flex items-center justify-between text-[11px] tabular-nums">
+																	<span className="opacity-80">{axis.label}</span>
+																	<span className="font-semibold">
+																		{clamped}/{axis.max}
+																	</span>
+																</div>
+																<div className={`h-1.5 w-full overflow-hidden rounded-full ${paperPalette.aiSubscoreTrack}`}>
+																	<div
+																		className={`h-full rounded-full transition-[width] duration-200 ${axis.barClass}`}
+																		style={{ width: `${pct}%` }}
+																	/>
+																</div>
+															</div>
+														);
+													})}
+												</div>
+											)}
+
+											{(aiFlags.length > 0 ||
+												(typeof aiMeta?.novelty_penalty === "number" && aiMeta.novelty_penalty > 0)) && (
+												<div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+													{aiFlags.map((flag) => (
+														<span
+															key={flag}
+															className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${paperPalette.aiFlagBadge}`}
+														>
+															<AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+															<span>{SCORE_FLAG_LABELS[flag] || flag}</span>
+														</span>
+													))}
+													{typeof aiMeta?.novelty_penalty === "number" && aiMeta.novelty_penalty > 0 && (
+														<span
+															className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${paperPalette.aiFlagBadge}`}
+														>
+															去重减分 -{aiMeta.novelty_penalty}
+														</span>
+													)}
+												</div>
+											)}
+										</div>
+									)}
+
 									{isSummarizing && !article.ai_tldr ? (
 										<div className="animate-pulse space-y-2.5 pt-1">
 											<div className={`h-4 w-full rounded ${paperPalette.aiSkeletonBar}`} />
@@ -1925,10 +2227,34 @@ export function ArticleReader({
 													{article.ai_points.map((pt, i) => (
 														<li key={i} className="flex gap-2.5">
 															<span className="mt-0.5 shrink-0 font-bold text-orange-500">•</span>
-															<span>{pt}</span>
+															<span
+																className={`min-w-0 flex-1 [&_strong]:font-semibold [&_strong]:text-[var(--reader-heading)] [&_code]:rounded [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.88em] ${paperPalette.aiInlineCode}`}
+																dangerouslySetInnerHTML={{ __html: renderInline(pt) }}
+															/>
 														</li>
 													))}
 												</ul>
+											)}
+											{article.ai_tags.length > 0 && (
+												<div className={`mt-3.5 flex flex-wrap items-center gap-1.5 border-t pt-3 ${paperPalette.aiPointsBorder}`}>
+													{article.ai_tags.map((tag) =>
+														onSearchTag ? (
+															<button
+																key={tag}
+																type="button"
+																onClick={() => onSearchTag(tag)}
+																title={`搜索包含「${tag}」的文章`}
+																className={`rounded-md px-2 py-0.5 text-[11px] transition active:scale-[0.97] ${paperPalette.aiTagBtn}`}
+															>
+																#{tag}
+															</button>
+														) : (
+															<span key={tag} className={`rounded-md px-2 py-0.5 text-[11px] ${paperPalette.aiTagStatic}`}>
+																#{tag}
+															</span>
+														),
+													)}
+												</div>
 											)}
 										</div>
 									) : article.ai_status === "failed" ? (
@@ -1936,7 +2262,7 @@ export function ArticleReader({
 											<span>AI 摘要失败：{article.ai_error || "请检查模型配置后重试"}</span>
 											<button
 												type="button"
-												onClick={handleSummarize}
+												onClick={() => handleSummarize("standard")}
 												disabled={isSummarizing}
 												className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.aiRetryBtn}`}
 											>
@@ -2296,7 +2622,7 @@ export function ArticleReader({
 					</button>
 					<button
 						type="button"
-						onClick={handleSummarize}
+						onClick={() => handleSummarize("standard")}
 						disabled={isSummarizing}
 						className="flex flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium text-orange-600 transition active:scale-[0.95] active:bg-orange-50 disabled:opacity-40 dark:text-orange-400 dark:active:bg-stone-800"
 					>

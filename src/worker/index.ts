@@ -21,7 +21,7 @@ export default {
 			}),
 		);
 
-		// Daily digest cron (UTC 00:00 -> Beijing 08:00)
+		// Daily digest cron (UTC 00:00 -> Beijing 08:00; date resolved via settings.digest_timezone)
 		if (controller.cron === "0 0 * * *") {
 			const [digest, decay] = await Promise.all([generateDailyDigest(env), runLowScoreAutoDecay(env)]);
 			console.log(
@@ -29,6 +29,9 @@ export default {
 					message: "daily digest generated",
 					date: digest.digest_date,
 					articles: digest.article_count,
+					scanned: digest.meta?.scanned_count ?? null,
+					usedFallback: digest.meta?.used_fallback ?? false,
+					timezone: digest.meta?.timezone ?? null,
 					autoDecayed: decay.archivedCount,
 				}),
 			);

@@ -1,9 +1,15 @@
 import type {
+	AiContentType,
+	AiMeta,
 	AppSettings,
 	ArticleDetail,
+	ArticleSortMode,
+	ArticleSummarizeMode,
 	ArticleSummary,
 	ArticleTranslation,
 	DailyAiUsage,
+	DigestDetail,
+	DigestGenerateOptions,
 	DigestRecord,
 	Feed,
 	FeedHealthResponse,
@@ -16,6 +22,7 @@ import type {
 	Folder,
 	FulltextMode,
 	ProfileEvolutionSuggestion,
+	SettingsUpdate,
 	TranslationSegment,
 } from "../../shared/types";
 
@@ -141,6 +148,7 @@ export const api = {
 		folderId?: string | null;
 		q?: string;
 		unreadOnly?: boolean;
+		sort?: ArticleSortMode;
 		limit?: number;
 		offset?: number;
 	}) => {
@@ -150,6 +158,7 @@ export const api = {
 		if (params.folderId) sp.set("folderId", params.folderId);
 		if (params.q) sp.set("q", params.q);
 		if (params.unreadOnly) sp.set("unreadOnly", "true");
+		if (params.sort) sp.set("sort", params.sort);
 		if (params.limit) sp.set("limit", String(params.limit));
 		if (params.offset) sp.set("offset", String(params.offset));
 		return requestJson<{ articles: ArticleSummary[]; has_more: boolean; synced_at: number }>(
@@ -196,10 +205,24 @@ export const api = {
 			`/api/articles/${id}/fulltext${preferBrowser ? "?browser=true" : ""}`,
 			{ method: "POST" },
 		),
-	summarizeArticle: (id: string) =>
-		requestJson<{ summary: { title_zh: string | null; tldr: string; points: string[]; tags: string[]; score: number } }>(
-			`/api/articles/${id}/summarize`,
-			{ method: "POST" },
+	summarizeArticle: (id: string, mode?: ArticleSummarizeMode) =>
+		requestJson<{
+			summary: {
+				title_zh: string | null;
+				tldr: string;
+				points: string[];
+				tags: string[];
+				score: number;
+				score_100?: number | null;
+				content_type?: AiContentType | null;
+				meta?: AiMeta | null;
+			};
+		}>(
+			`/api/articles/${encodeURIComponent(id)}/summarize${mode && mode !== "standard" ? `?mode=${encodeURIComponent(mode)}` : ""}`,
+			{
+				method: "POST",
+				...(mode ? { body: JSON.stringify({ mode }) } : {}),
+			},
 		),
 
 	/**
@@ -260,15 +283,27 @@ export const api = {
 	},
 
 	getDigests: () => requestJson<{ digests: DigestRecord[] }>("/api/digests"),
-	generateDigest: (date?: string) =>
-		requestJson<{ digest: DigestRecord }>("/api/digests/generate", {
+	getDigestDetail: async (date: string): Promise<DigestDetail> => {
+		const data = await requestJson<DigestDetail | { digest: DigestDetail }>(
+			`/api/digests/${encodeURIComponent(date)}`,
+		);
+		return "digest" in data ? data.digest : data;
+	},
+	generateDigest: (options?: DigestGenerateOptions | string) => {
+		const payload: DigestGenerateOptions = typeof options === "string" ? { date: options } : options || {};
+		return requestJson<{ digest: DigestDetail }>("/api/digests/generate", {
 			method: "POST",
-			body: JSON.stringify({ date }),
+			body: JSON.stringify(payload),
+		});
+	},
+	markDigestRead: (date: string) =>
+		requestJson<{ updated: number }>(`/api/digests/${encodeURIComponent(date)}/mark-read`, {
+			method: "POST",
 		}),
 
 	getSettings: () =>
 		requestJson<{ settings: AppSettings; dailyAiUsage: DailyAiUsage; capabilities: Capabilities }>("/api/settings"),
-	updateSettings: (payload: Partial<Record<keyof AppSettings, string>>) =>
+	updateSettings: (payload: SettingsUpdate) =>
 		requestJson<{ settings: AppSettings }>("/api/settings", {
 			method: "PATCH",
 			body: JSON.stringify(payload),

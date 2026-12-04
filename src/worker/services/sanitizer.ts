@@ -175,6 +175,279 @@ export function htmlToPlainText(html: string): string {
 		.trim();
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+	nbsp: " ",
+	ensp: " ",
+	emsp: " ",
+	thinsp: " ",
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: '"',
+	apos: "'",
+	mdash: "—",
+	ndash: "–",
+	hellip: "…",
+	rsquo: "’",
+	lsquo: "‘",
+	rdquo: "”",
+	ldquo: "“",
+	bull: "•",
+	middot: "·",
+	copy: "©",
+	reg: "®",
+	trade: "™",
+	times: "×",
+	divide: "÷",
+	plusmn: "±",
+	larr: "←",
+	rarr: "→",
+	laquo: "«",
+	raquo: "»",
+};
+
+export function decodeHtmlEntities(input: string): string {
+	return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, entity: string) => {
+		if (entity.startsWith("#x") || entity.startsWith("#X")) {
+			const code = Number.parseInt(entity.slice(2), 16);
+			if (Number.isFinite(code) && ((code >= 0x20 && code <= 0x10ffff) || code === 9 || code === 10)) {
+				try {
+					return String.fromCodePoint(code);
+				} catch {
+					return " ";
+				}
+			}
+			return " ";
+		}
+		if (entity.startsWith("#")) {
+			const code = Number.parseInt(entity.slice(1), 10);
+			if (Number.isFinite(code) && ((code >= 0x20 && code <= 0x10ffff) || code === 9 || code === 10)) {
+				try {
+					return String.fromCodePoint(code);
+				} catch {
+					return " ";
+				}
+			}
+			return " ";
+		}
+		const mapped = NAMED_HTML_ENTITIES[entity.toLowerCase()];
+		return mapped !== undefined ? mapped : match;
+	});
+}
+
+const NEWSLETTER_BOILERPLATE_RE =
+	/(?:unsubscribe(?:\s+from|\s+here|\s+now|\s+at\s+any\s+time|\b)|manage\s+(?:your\s+)?(?:subscription|preferences|email)|update\s+(?:your\s+)?(?:preferences|subscription)|view\s+(?:this\s+(?:post|email)\s+)?(?:on\s+the\s+web|in\s+(?:your\s+)?browser)|you(?:'re|\s+are|\s+have)?\s+receiv(?:ed|ing)\s+this\s+email|no\s+longer\s+wish\s+to\s+receive|sent\s+via\s+(?:substack|beehiiv|convertkit|mailchimp)|(?:点击|点此)?(?:退订|取消订阅)|不想再收到(?:此|该)?邮件)/i;
+
+function extractCodeLanguage(attrs: string): string {
+	const classMatch = /(?:language|lang)-([a-zA-Z0-9_+#.-]+)/i.exec(attrs);
+	if (classMatch?.[1]) return classMatch[1].toLowerCase();
+	const dataLangMatch = /data-(?:lang|language)=["']([a-zA-Z0-9_+#.-]+)["']/i.exec(attrs);
+	if (dataLangMatch?.[1]) return dataLangMatch[1].toLowerCase();
+	return "";
+}
+
+function stripNewsletterFooterLines(text: string): string {
+	const lines = text.split("\n");
+	// Trim trailing boilerplate lines from the bottom up (stop at the first substantive paragraph)
+	let end = lines.length;
+	while (end > 0) {
+		const line = lines[end - 1].trim();
+		if (!line || line === "---") {
+			end--;
+			continue;
+		}
+		if (line.length <= 280 && NEWSLETTER_BOILERPLATE_RE.test(line)) {
+			end--;
+			continue;
+		}
+		break;
+	}
+	const trimmedLines = lines.slice(0, end);
+	// Also strip isolated short boilerplate lines in the final 20% of the document
+	const tailStart = Math.floor(trimmedLines.length * 0.8);
+	return trimmedLines
+		.filter((line, idx) => {
+			if (idx < tailStart) return true;
+			const trimmed = line.trim();
+			return !(trimmed.length <= 240 && NEWSLETTER_BOILERPLATE_RE.test(trimmed));
+		})
+		.join("\n")
+		.trim();
+}
+
+function sliceAtBoundary(text: string, maxLen: number, fromEnd = false): string {
+	if (maxLen <= 0) return "";
+	if (text.length <= maxLen) return text;
+	if (!fromEnd) {
+		const raw = text.slice(0, maxLen);
+		const lastPara = raw.lastIndexOf("\n\n");
+		if (lastPara >= maxLen * 0.7) return raw.slice(0, lastPara).trimEnd();
+		const lastLine = raw.lastIndexOf("\n");
+		if (lastLine >= maxLen * 0.75) return raw.slice(0, lastLine).trimEnd();
+		const lastSpace = raw.lastIndexOf(" ");
+		if (lastSpace >= maxLen * 0.85) return raw.slice(0, lastSpace).trimEnd();
+		return raw.trimEnd();
+	}
+	const raw = text.slice(text.length - maxLen);
+	const firstPara = raw.indexOf("\n\n");
+	if (firstPara !== -1 && firstPara <= maxLen * 0.3) return raw.slice(firstPara + 2).trimStart();
+	const firstLine = raw.indexOf("\n");
+	if (firstLine !== -1 && firstLine <= maxLen * 0.25) return raw.slice(firstLine + 1).trimStart();
+	const firstSpace = raw.indexOf(" ");
+	if (firstSpace !== -1 && firstSpace <= maxLen * 0.15) return raw.slice(firstSpace + 1).trimStart();
+	return raw.trimStart();
+}
+
+/**
+ * Converts HTML into a structure-preserving, token-efficient Markdown-like context for LLM summarization:
+ * - Preserves headings (`##`/`###`), blockquotes (`> `), and list items (`- `)
+ * - Collapses `<pre><code>` blocks > 300 chars into `[Code: <lang>, ~<N> lines]`
+ * - Decodes common named & numeric HTML entities
+ * - Strips clearly-marked newsletter footer/unsubscribe boilerplate
+ * - When exceeding `maxChars`, budgets Head (60%) + omitted Heading Outline + Tail (30%)
+ */
+export function htmlToLlmContext(html: string, maxChars = 9000): string {
+	if (!html || !html.trim()) return "";
+
+	let text = html
+		.replace(/\u0000/g, "")
+		// Drop non-content elements completely
+		.replace(/<(script|style|noscript|svg|template|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, "\n")
+		// Drop <footer> blocks only when they clearly contain newsletter/unsubscribe boilerplate
+		.replace(/<footer\b[^>]*>([\s\S]*?)<\/footer>/gi, (full, inner: string) =>
+			NEWSLETTER_BOILERPLATE_RE.test(inner) ? "\n" : full,
+		);
+
+	// 1. Preserve or collapse <pre> / <pre><code> blocks before general tag stripping
+	const codePlaceholders: string[] = [];
+	text = text.replace(/<pre\b([^>]*)>([\s\S]*?)<\/pre>/gi, (_, preAttrs: string, inner: string) => {
+		const codeTagMatch = /<code\b([^>]*)>/i.exec(inner);
+		const lang = extractCodeLanguage(codeTagMatch?.[1] || "") || extractCodeLanguage(preAttrs || "");
+		const codePlain = decodeHtmlEntities(
+			inner
+				.replace(/<br\s*\/?>/gi, "\n")
+				.replace(/<[^>]+>/g, ""),
+		).trim();
+
+		if (!codePlain) return "\n";
+
+		let replacement: string;
+		if (codePlain.length > 300) {
+			const lineCount = Math.max(1, codePlain.split(/\r?\n/).length);
+			replacement = `[Code: ${lang || "snippet"}, ~${lineCount} lines]`;
+		} else {
+			replacement = `\`\`\`${lang}\n${codePlain}\n\`\`\``;
+		}
+		const idx = codePlaceholders.length;
+		codePlaceholders.push(replacement);
+		return `\n\n\u0000CODE${idx}\u0000\n\n`;
+	});
+
+	// 2. Preserve headings h1-h6 as ## / ### (defer entity decoding to step 5 to avoid double-decoding)
+	text = text.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, levelStr: string, inner: string) => {
+		const level = Number.parseInt(levelStr, 10);
+		const prefix = level <= 2 ? "##" : "###";
+		const headingText = inner
+			.replace(/<[^>]+>/g, " ")
+			.replace(/\s+/g, " ")
+			.trim();
+		return headingText ? `\n\n${prefix} ${headingText}\n\n` : "\n";
+	});
+
+	// 3. Preserve blockquotes as > lines (defer entity decoding to step 5)
+	text = text.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner: string) => {
+		const quoteBody = inner
+			.replace(/<br\s*\/?>/gi, "\n")
+			.replace(/<\/(p|div|li)>/gi, "\n")
+			.replace(/<[^>]+>/g, " ")
+			.split("\n")
+			.map((l) => l.replace(/[ \t]{2,}/g, " ").trim())
+			.filter(Boolean)
+			.map((l) => `> ${l}`)
+			.join("\n");
+		return quoteBody ? `\n\n${quoteBody}\n\n` : "\n";
+	});
+
+	// 4. Preserve list items, tables, paragraphs, and line breaks
+	text = text
+		.replace(/<li\b[^>]*>\s*(?:<p\b[^>]*>)?/gi, "\n- ")
+		.replace(/<\/li>/gi, "\n")
+		.replace(/<\/(td|th)>/gi, " | ")
+		.replace(/<\/tr>/gi, "\n")
+		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<hr\s*\/?>/gi, "\n---\n")
+		.replace(/<\/(p|div|article|section|header|main|figure|figcaption|ul|ol|dl|dt|dd|table)>/gi, "\n\n")
+		.replace(/<(p|div|article|section|header|main|figure|figcaption|ul|ol|dl|dt|dd|table|tr)\b[^>]*>/gi, "\n")
+		.replace(/<[^>]+>/g, "");
+
+	// 5. Decode HTML entities (single pass) and normalize whitespace
+	text = decodeHtmlEntities(text)
+		.replace(/\r\n?/g, "\n")
+		.replace(/[ \t]+\n/g, "\n")
+		.replace(/\n[ \t]+/g, "\n")
+		.replace(/[ \t]{2,}/g, " ")
+		.replace(/^-[ \t]*\n+(?=(?!- |#{2,3} |> )\S)/gm, "- ")
+		.replace(/^-[ \t]*$/gm, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+
+	// 6. Restore code placeholders
+	text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, idxStr: string) => codePlaceholders[Number(idxStr)] ?? "");
+
+	// 7. Strip clearly-marked newsletter footer / unsubscribe boilerplate
+	text = stripNewsletterFooterLines(text);
+
+	const limit = Math.max(400, Math.floor(maxChars));
+	if (text.length <= limit) return text;
+
+	// 8. Budget Head (60%) + omitted Heading Outline + Tail (30%)
+	const headBudget = Math.floor(limit * 0.6);
+	const tailBudget = Math.floor(limit * 0.3);
+
+	const head = sliceAtBoundary(text, headBudget, false);
+	const tail = sliceAtBoundary(text, tailBudget, true);
+
+	const middleStart = head.length;
+	const middleEnd = Math.max(middleStart, text.length - tail.length);
+	const middle = text.slice(middleStart, middleEnd);
+
+	const middleHeadings = Array.from(middle.matchAll(/^#{2,3}\s+.+$/gm), (m) => m[0].trim());
+	const outlineHeader = "\n\n[... middle omitted; section headings ...]\n";
+	const tailSeparator = "\n\n[... end of article ...]\n\n";
+	const plainSeparator = "\n\n[... middle omitted ...]\n\n";
+
+	let combined: string;
+	if (middleHeadings.length > 0) {
+		const outlineBudget = limit - head.length - tail.length - outlineHeader.length - tailSeparator.length;
+		if (outlineBudget >= 24) {
+			const keptHeadings: string[] = [];
+			let used = 0;
+			for (const h of middleHeadings) {
+				const nextLen = used + (keptHeadings.length > 0 ? 1 : 0) + h.length;
+				if (nextLen > outlineBudget) break;
+				keptHeadings.push(h);
+				used = nextLen;
+			}
+			combined =
+				keptHeadings.length > 0
+					? `${head}${outlineHeader}${keptHeadings.join("\n")}${tailSeparator}${tail}`
+					: `${head}${plainSeparator}${tail}`;
+		} else {
+			combined = `${head}${plainSeparator}${tail}`;
+		}
+	} else {
+		combined = `${head}${plainSeparator}${tail}`;
+	}
+
+	if (combined.length <= limit) return combined;
+
+	// Guarantee strict <= limit even when separator overhead slightly exceeds budget
+	const overflow = combined.length - limit;
+	const trimmedHead = sliceAtBoundary(head, Math.max(100, head.length - overflow), false);
+	const fallback = `${trimmedHead}${plainSeparator}${tail}`;
+	return fallback.length <= limit ? fallback : fallback.slice(0, limit).trimEnd();
+}
+
 export function createExcerpt(htmlOrText: string, maxLength = 260): string {
 	const plain = htmlToPlainText(htmlOrText).replace(/\s+/g, " ").trim();
 	if (plain.length <= maxLength) return plain;

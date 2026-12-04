@@ -1,6 +1,7 @@
 import {
 	Activity,
 	AlertTriangle,
+	BarChart3,
 	Check,
 	CheckCircle2,
 	ChevronDown,
@@ -39,6 +40,50 @@ interface FeedHealthViewProps {
 type FilterTab = "all" | "actionable" | "healthy" | "errors";
 type SortKey = "priority" | "volume" | "open_rate" | "avg_score";
 type DaysOption = "7" | "30" | "90";
+type ScoreDistWindow = "7d" | "30d";
+
+const SCORE_DIST_WINDOW_OPTIONS: ReadonlyArray<{ value: ScoreDistWindow; label: string }> = [
+	{ value: "7d", label: "近 7 天" },
+	{ value: "30d", label: "近 30 天" },
+];
+
+const SCORE_BUCKET_META: ReadonlyArray<{
+	score: 5 | 4 | 3 | 2 | 1;
+	label: string;
+	badgeClass: string;
+	barClass: string;
+}> = [
+	{
+		score: 5,
+		label: "5★ 必读",
+		badgeClass: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300",
+		barClass: "bg-gradient-to-r from-amber-400 to-yellow-500",
+	},
+	{
+		score: 4,
+		label: "4★ 推荐",
+		badgeClass: "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300",
+		barClass: "bg-orange-500 dark:bg-orange-400",
+	},
+	{
+		score: 3,
+		label: "3★ 常规",
+		badgeClass: "bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300",
+		barClass: "bg-stone-400 dark:bg-stone-500",
+	},
+	{
+		score: 2,
+		label: "2★ 较弱",
+		badgeClass: "bg-slate-100 text-slate-500 dark:bg-slate-800/80 dark:text-slate-400",
+		barClass: "bg-slate-300 dark:bg-slate-600",
+	},
+	{
+		score: 1,
+		label: "1★ 略过",
+		badgeClass: "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300",
+		barClass: "bg-rose-300/90 dark:bg-rose-500/50",
+	},
+];
 
 const TIER_OPTIONS: Array<{ value: FeedTier; label: string }> = [
 	{ value: "core", label: "核心" },
@@ -174,6 +219,7 @@ export function FeedHealthView({
 }: FeedHealthViewProps) {
 	const [tab, setTab] = useState<FilterTab>("all");
 	const [sortKey, setSortKey] = useState<SortKey>("priority");
+	const [distWindow, setDistWindow] = useState<ScoreDistWindow>("7d");
 	const [busyFeedId, setBusyFeedId] = useState<string | null>(null);
 	const [expandedErrors, setExpandedErrors] = useState<Record<string, boolean>>({});
 	const [pendingDeleteFeed, setPendingDeleteFeed] = useState<FeedHealthItem | null>(null);
@@ -523,6 +569,92 @@ export function FeedHealthView({
 							</button>
 						</div>
 					)}
+
+					{/* AI Score Distribution Calibration Panel */}
+					{report?.score_distribution && (() => {
+						const dist = report.score_distribution;
+						const activeBuckets = distWindow === "7d" ? dist.days7 : dist.days30;
+						const activeTotal = distWindow === "7d" ? dist.total7 : dist.total30;
+						const countByScore = new Map<number, number>();
+						for (const item of activeBuckets) {
+							countByScore.set(item.score, item.count);
+						}
+						const showCalibrationWarning =
+							dist.total7 >= 10 && dist.dominantShare7 > 0.55 && dist.dominantBucket7 !== null;
+
+						return (
+							<section className="rounded-2xl border border-stone-200/80 bg-white p-4 dark:border-stone-800 dark:bg-stone-900/60">
+								<div className="flex flex-wrap items-center justify-between gap-2.5">
+									<div className="flex flex-wrap items-center gap-2">
+										<div className="flex items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
+											<BarChart3 className="h-4 w-4 text-orange-500" />
+											<span>AI 评分分布校准</span>
+										</div>
+										<span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium tabular-nums text-stone-500 dark:bg-stone-800 dark:text-stone-400">
+											共 {activeTotal} 篇已评分
+										</span>
+									</div>
+									<SegmentedControl<ScoreDistWindow>
+										options={SCORE_DIST_WINDOW_OPTIONS}
+										value={distWindow}
+										onChange={setDistWindow}
+										size="xs"
+										ariaLabel="评分分布统计窗口"
+									/>
+								</div>
+
+								{showCalibrationWarning && (
+									<div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/80 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
+										<span className="inline-flex items-center gap-1.5 font-medium">
+											<AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+											<span>
+												近 7 天评分集中在 {dist.dominantBucket7}★ ({Math.round(dist.dominantShare7 * 100)}
+												%)，可检查评分偏好或刷新文章评分
+											</span>
+										</span>
+										<button
+											type="button"
+											onClick={onOpenSettings}
+											className="shrink-0 rounded-md border border-amber-300/90 bg-white/90 px-2 py-0.5 text-[11px] font-semibold text-amber-800 transition hover:bg-amber-100 active:scale-[0.97] dark:border-amber-500/40 dark:bg-stone-900 dark:text-amber-200"
+										>
+											调整偏好
+										</button>
+									</div>
+								)}
+
+								{activeTotal === 0 ? (
+									<p className="mt-3 text-xs text-stone-400 dark:text-stone-500">
+										{distWindow === "7d" ? "近 7 天暂无已评分文章" : "近 30 天暂无已评分文章"}
+									</p>
+								) : (
+									<div className="mt-3.5 space-y-2">
+										{SCORE_BUCKET_META.map((bucket) => {
+											const count = countByScore.get(bucket.score) ?? 0;
+											const pct = activeTotal > 0 ? Math.round((count / activeTotal) * 100) : 0;
+											return (
+												<div key={bucket.score} className="flex items-center gap-3 text-xs">
+													<span
+														className={`w-16 shrink-0 rounded-md px-1.5 py-0.5 text-center text-[11px] font-semibold tabular-nums ${bucket.badgeClass}`}
+													>
+														{bucket.label}
+													</span>
+													<div className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-stone-100 dark:bg-stone-800">
+														<div
+															className={`h-full rounded-full transition-[width] duration-300 ${bucket.barClass}`}
+															style={{ width: count > 0 ? `${Math.max(pct, 2)}%` : "0%" }}
+														/>
+													</div>
+													<span className="w-20 shrink-0 text-right text-[11px] font-medium tabular-nums text-stone-600 dark:text-stone-300">
+														{count} 篇 · {pct}%
+													</span>
+												</div>
+											);
+										})}
+									</div>
+								)}
+							</section>
+						);
+					})()}
 
 					{/* Personal Taste Evolution Banner */}
 					<div className="rounded-2xl border border-orange-200/80 bg-gradient-to-r from-orange-50/80 to-amber-50/60 p-4 dark:border-orange-500/25 dark:from-orange-950/25 dark:to-amber-950/15">
