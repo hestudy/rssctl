@@ -33,6 +33,35 @@ export type DedupState = "none" | "canonical" | "duplicate" | "unmerged";
 export type DedupMode = "inherit" | "enabled" | "disabled";
 export type SourceRole = "auto" | "original" | "aggregator";
 export type DedupSensitivity = "strict" | "balanced" | "aggressive";
+export type ReaderFontFamily = "sans" | "serif";
+export type ReaderFontSize = "xs" | "sm" | "md" | "lg" | "xl";
+export type ReaderWidth = "narrow" | "normal" | "wide";
+export type ReaderPaperTheme = "auto" | "light" | "sepia" | "dark" | "oled";
+export type ReaderLineHeight = "compact" | "normal" | "relaxed";
+export type ReaderDarkImageMode = "auto" | "soft" | "light-bg" | "invert";
+export type ReaderDefaultTranslateMode = "original" | "bilingual" | "translated";
+export type ReaderListDensity = "comfortable" | "compact";
+
+export interface ReaderPreferences {
+	fontFamily: ReaderFontFamily;
+	fontSize: ReaderFontSize;
+	width: ReaderWidth;
+	paperTheme: ReaderPaperTheme;
+	lineHeight: ReaderLineHeight;
+	codeWrap?: boolean;
+	darkImageMode?: ReaderDarkImageMode;
+	defaultAiExpanded?: boolean;
+	defaultTranslateMode?: ReaderDefaultTranslateMode;
+	listDensity?: ReaderListDensity;
+}
+
+export interface DigestArticleContext {
+	digestId?: string;
+	digestDate?: string;
+	whyItMatters?: string;
+	readingAngle?: string;
+}
+
 export type DedupMatchReason =
 	| "exact_url"
 	| "canonical_link"
@@ -176,6 +205,12 @@ export interface ArticleSummary {
 	dedup_sibling_feeds?: string[];
 	dedup_comments_url?: string | null;
 	canonical_feed_title?: string | null;
+	word_count?: number | null;
+	reading_time_min?: number | null;
+	cover_image_url?: string | null;
+	enclosure_url?: string | null;
+	enclosure_type?: string | null;
+	enclosure_duration?: number | null;
 }
 
 export interface TranslationSegment {
@@ -192,6 +227,8 @@ export interface ArticleTranslation {
 	translated_at: number;
 	blocks?: Record<string, string>;
 	segments: TranslationSegment[];
+	total_blocks?: number;
+	truncated?: boolean;
 }
 
 export interface ArticleDetail extends ArticleSummary {
@@ -336,6 +373,7 @@ export interface AppSettings {
 	dedup_keep_aggregator_links: string;
 	dedup_semantic_enabled: string;
 	dedup_llm_tiebreaker_enabled: string;
+	reader_prefs?: string;
 }
 
 export type SettingsUpdate = Partial<Record<keyof AppSettings, string>>;

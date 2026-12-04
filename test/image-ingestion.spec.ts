@@ -124,6 +124,91 @@ describe("Image ingestion: srcset, picture, and lazy-load DOM normalization", ()
 			"https://cdn.example.com/only-noscript.jpg",
 		]);
 	});
+
+	it("prefers 1000w-1600w srcset sweet spot, caps 4096w when mid-high res exists, and upgrades low-res src", () => {
+		const srcsetWith4K =
+			"https://cdn.example.com/hero-400.jpg 400w, " +
+			"https://cdn.example.com/hero-1200.jpg 1200w, " +
+			"https://cdn.example.com/hero-1600.jpg 1600w, " +
+			"https://cdn.example.com/hero-4096.jpg 4096w";
+		expect(pickBestSrcFromSrcset(srcsetWith4K)).toBe("https://cdn.example.com/hero-1600.jpg");
+
+		const srcset800vs4K =
+			"https://cdn.example.com/photo-400.jpg 400w, " +
+			"https://cdn.example.com/photo-800.jpg 800w, " +
+			"https://cdn.example.com/photo-4096.jpg 4096w";
+		expect(pickBestSrcFromSrcset(srcset800vs4K)).toBe("https://cdn.example.com/photo-800.jpg");
+
+		const html = `
+			<img src="https://blog.example.com/hero-300x200.jpg"
+				srcset="https://blog.example.com/hero-300x200.jpg 300w, https://blog.example.com/hero-1200x800.jpg 1200w, https://blog.example.com/hero-4096x2730.jpg 4096w" />
+			<picture>
+				<source type="image/webp" srcset="https://cdn.example.com/banner-1400.webp 1400w, https://cdn.example.com/banner-4096.webp 4096w" />
+				<img src="https://cdn.example.com/banner-thumb.jpg" />
+			</picture>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+		const imgs = Array.from(document.querySelectorAll("img"));
+		expect(imgs.map((i) => i.getAttribute("src"))).toEqual([
+			"https://blog.example.com/hero-1200x800.jpg",
+			"https://cdn.example.com/banner-1400.webp",
+		]);
+	});
+
+	it("extracts WeChat data-w/data-ratio, Zhihu data-rawwidth/data-rawheight, and data-width/data-height before stripping data-*", () => {
+		const html = `
+			<img data-src="https://mmbiz.qpic.cn/mmbiz_png/wx1/640" data-w="1080" data-ratio="0.5625" />
+			<img width="0" height="0" data-actualsrc="https://pic1.zhimg.com/v2-zhihu.jpg" data-rawwidth="1200" data-rawheight="800" />
+			<img src="https://cdn.example.com/generic.png" data-width="960" data-height="540" />
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+		const imgs = Array.from(document.querySelectorAll("img"));
+		expect(imgs).toHaveLength(3);
+
+		expect(imgs[0].getAttribute("width")).toBe("1080");
+		expect(imgs[0].getAttribute("height")).toBe("608");
+		expect(imgs[0].getAttribute("data-w")).toBeNull();
+		expect(imgs[0].getAttribute("data-ratio")).toBeNull();
+
+		expect(imgs[1].getAttribute("width")).toBe("1200");
+		expect(imgs[1].getAttribute("height")).toBe("800");
+		expect(imgs[1].getAttribute("data-rawwidth")).toBeNull();
+
+		expect(imgs[2].getAttribute("width")).toBe("960");
+		expect(imgs[2].getAttribute("height")).toBe("540");
+		expect(imgs[2].getAttribute("data-width")).toBeNull();
+	});
+
+	it("supports protocol-relative iframes, preserves iframe[title], normalizes YouTube with thumbnail & Bilibili bvid", () => {
+		const html = `
+			<iframe src="//player.bilibili.com/player.html?aid=12345&bvid=BV1xx411c7mD&page=1" title="B站架构分享"></iframe>
+			<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ?start=10" title="Cloudflare Workers Demo"></iframe>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+
+		const cards = Array.from(document.querySelectorAll(".article-embed-card"));
+		expect(cards).toHaveLength(2);
+
+		// Bilibili protocol-relative -> https://www.bilibili.com/video/BV...
+		expect(cards[0].getAttribute("data-embed-url")).toBe("https://www.bilibili.com/video/BV1xx411c7mD");
+		const biliLink = cards[0].querySelector("a");
+		expect(biliLink?.getAttribute("href")).toBe("https://www.bilibili.com/video/BV1xx411c7mD");
+		expect(biliLink?.textContent).toContain("B站架构分享");
+
+		// YouTube /embed/<id> -> watch URL + data-thumb + preview <img class="article-embed-thumb">
+		expect(cards[1].getAttribute("data-embed-url")).toBe("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+		expect(cards[1].getAttribute("data-thumb")).toBe("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
+		const ytThumb = cards[1].querySelector("img.article-embed-thumb");
+		expect(ytThumb).not.toBeNull();
+		expect(ytThumb?.getAttribute("src")).toBe("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
+		expect(ytThumb?.getAttribute("data-inline")).toBeNull();
+		const ytLink = cards[1].querySelector("a");
+		expect(ytLink?.getAttribute("href")).toBe("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+		expect(ytLink?.textContent).toContain("Cloudflare Workers Demo");
+	});
 });
 
 describe("Image sanitization: entity decoding, resilient baseUrl, tracker accuracy, video poster", () => {

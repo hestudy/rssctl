@@ -1,6 +1,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { parseHTML } from "linkedom";
 import { describe, expect, it } from "vitest";
+import migration0006 from "../migrations/0006_reader_display_metadata.sql?raw";
 import {
 	type DomDocumentLike,
 	hydrateTranslatedInline,
@@ -410,6 +411,320 @@ describe("Reader DOM normalization & in-place translation block engine", () => {
 		expect(hydrated).toContain("<strong>快速</strong>");
 		expect(hydrated).not.toContain("<script>");
 		expect(hydrated).not.toContain("<a9>");
+	});
+
+	it("preserves nested real data tables inside outer layout tables and unwraps single-row/nav tables without <th>", () => {
+		const html = `
+			<table role="presentation">
+				<tr>
+					<td>
+						<p>Newsletter intro</p>
+						<table>
+							<thead><tr><th>Runtime</th><th>Cold Start</th></tr></thead>
+							<tbody>
+								<tr><td>Workers</td><td>0ms</td></tr>
+								<tr><td>Lambda</td><td>120ms</td></tr>
+							</tbody>
+						</table>
+					</td>
+				</tr>
+			</table>
+			<table>
+				<tr><td>Brand Logo</td><td>View in browser</td></tr>
+			</table>
+			<table>
+				<tr><td><a href="https://x.com/test"><img src="https://cdn.example.com/x.png" width="24" height="24" /></a></td><td><a href="https://github.com/test"><img src="https://cdn.example.com/gh.png" width="24" height="24" /></a></td></tr>
+				<tr><td><a href="https://example.com/about">About</a></td><td><a href="https://example.com/unsubscribe">Unsubscribe</a></td></tr>
+			</table>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+
+		// Only the real nested data table survives, completely intact inside .article-table-wrap
+		const tables = Array.from(document.querySelectorAll("table"));
+		expect(tables).toHaveLength(1);
+		expect(tables[0].parentElement?.className).toBe("article-table-wrap");
+		const rows = Array.from(tables[0].querySelectorAll("tr"));
+		expect(rows).toHaveLength(3);
+		expect(tables[0].textContent).toContain("Workers");
+		expect(tables[0].textContent).toContain("120ms");
+		expect(document.body.textContent).toContain("Newsletter intro");
+		expect(document.body.textContent).toContain("View in browser");
+	});
+
+	it("removes hidden non-image preheaders before stripping style and strips zero-width / empty figcaption containers", () => {
+		const html = `
+			<div style="display:none;max-height:0;overflow:hidden">Hidden preheader text</div>
+			<span style="visibility: hidden">Invisible tracker copy</span>
+			<div style="mso-hide: all">Outlook only block</div>
+			<p style="font-size: 0px">Zero font preheader</p>
+			<div hidden>Native hidden block</div>
+			<div style="max-height: 0; overflow: hidden">Collapsed zero-height preheader</div>
+			<div style="display: none"><img src="https://cdn.example.com/real-photo.jpg" /></div>
+			<p>\u200c\u200d\ufeff\u034f\u00ad</p>
+			<figure><img src="https://cdn.example.com/pic.jpg" /><figcaption>   \u200c  </figcaption></figure>
+			<p>Visible body paragraph.</p>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+
+		const out = document.body.innerHTML;
+		expect(out).not.toContain("Hidden preheader text");
+		expect(out).not.toContain("Invisible tracker copy");
+		expect(out).not.toContain("Outlook only block");
+		expect(out).not.toContain("Zero font preheader");
+		expect(out).not.toContain("Native hidden block");
+		expect(out).not.toContain("Collapsed zero-height preheader");
+		// Container holding a real image is NOT removed
+		expect(out).toContain("https://cdn.example.com/real-photo.jpg");
+		// Empty figcaption & zero-width-only paragraph are removed
+		expect(document.querySelectorAll("figcaption")).toHaveLength(0);
+		expect(document.querySelectorAll("p")).toHaveLength(1);
+		expect(document.querySelector("p")?.textContent).toBe("Visible body paragraph.");
+	});
+
+	it("strips duplicate leading h1/h2 nested inside Readability or article/header wrappers", () => {
+		const readabilityHtml = `
+			<div id="readability-page-1" class="page">
+				<div>
+					<h1>Deep Dive into Cloudflare Workers</h1>
+					<p>First paragraph of the post.</p>
+				</div>
+			</div>
+		`;
+		const { document: doc1 } = parseHTML(`<!DOCTYPE html><html><body>${readabilityHtml}</body></html>`);
+		normalizeArticleDocument(doc1 as unknown as DomDocumentLike, {
+			articleTitle: "Deep Dive into Cloudflare Workers",
+		});
+		expect(doc1.querySelectorAll("h1")).toHaveLength(0);
+		expect(doc1.body.textContent).toContain("First paragraph of the post.");
+
+		const articleHeaderHtml = `
+			<article><header><h2>Deep Dive into Cloudflare Workers</h2></header><p>Body text.</p></article>
+		`;
+		const { document: doc2 } = parseHTML(`<!DOCTYPE html><html><body>${articleHeaderHtml}</body></html>`);
+		normalizeArticleDocument(doc2 as unknown as DomDocumentLike, {
+			articleTitle: "Deep Dive into Cloudflare Workers",
+		});
+		expect(doc2.querySelectorAll("h2")).toHaveLength(0);
+		expect(doc2.querySelectorAll("header")).toHaveLength(0);
+	});
+
+	it("hoists code languages (including c#/vb.net), preserves blank lines in <pre>, and collapses multi-row code tables", () => {
+		const html = `
+			<div class="highlight highlight-source-ts"><pre>const x = 1;</pre></div>
+			<div class="language-c#"><pre><code>Console.WriteLine("hi");</code></pre></div>
+			<pre data-lang="vb.net"><code>Dim x As Integer = 1</code></pre>
+			<pre><code data-language="f#">let x = 1</code></pre>
+			<pre><div class="line">line 1</div><div class="line"></div><div class="line">line 3<br><br>line 4</div></pre>
+			<table class="highlight">
+				<tr><td>1</td><td>function add(a: number, b: number) {</td></tr>
+				<tr><td>2</td><td>  return a + b;</td></tr>
+				<tr><td>3</td><td>}</td></tr>
+			</table>
+			<table>
+				<tr><td>1</td><td>Rust</td></tr>
+				<tr><td>2</td><td>Go</td></tr>
+				<tr><td>3</td><td>TypeScript</td></tr>
+			</table>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+
+		const codes = Array.from(document.querySelectorAll("pre > code"));
+		const classes = codes.map((c) => c.getAttribute("class"));
+		expect(classes).toContain("language-ts");
+		expect(classes).toContain("language-c#");
+		expect(classes).toContain("language-vb.net");
+		expect(classes).toContain("language-f#");
+
+		// Blank line <div> and <br><br> inside <pre> are preserved (not deleted or split into <p>)
+		const pres = Array.from(document.querySelectorAll("pre"));
+		const lineDivPre = pres.find((p) => p.textContent?.includes("line 1"));
+		expect(lineDivPre).toBeDefined();
+		expect(lineDivPre!.querySelectorAll("div")).toHaveLength(3);
+		expect(lineDivPre!.querySelectorAll("p")).toHaveLength(0);
+
+		// Multi-row code table collapsed to <pre><code>, while plain numbered ranking table remains a <table>
+		const collapsedCode = codes.find((c) => c.textContent?.includes("function add"));
+		expect(collapsedCode?.textContent).toBe("function add(a: number, b: number) {\n  return a + b;\n}");
+		const remainingTables = Array.from(document.querySelectorAll("table"));
+		expect(remainingTables).toHaveLength(1);
+		expect(remainingTables[0].textContent).toContain("Rust");
+	});
+
+	it("scopes footnotes & in-page anchors safely, preserves mailto:, and stays idempotent", () => {
+		const html = `
+			<p>Read the <a href="#fn:1" target="_blank">first note</a> or jump to <a href="#custom-sec">section</a> or <a href="mailto:hi@example.com" target="_blank">email us</a>.</p>
+			<h2 id="custom-sec">Custom Section</h2>
+			<ol><li id="fn:1">Footnote body <a href="#fnref:1">back</a></li></ol>
+			<sup id="fnref:1">1</sup>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		const doc = document as unknown as DomDocumentLike;
+		normalizeArticleDocument(doc);
+		// Second pass must remain idempotent
+		normalizeArticleDocument(doc);
+
+		const fnLink = document.querySelector('a[href="#cf-anchor-fn-1"]');
+		expect(fnLink).not.toBeNull();
+		expect(fnLink!.getAttribute("target")).toBeNull();
+		expect(document.getElementById("cf-anchor-fn-1")).not.toBeNull();
+
+		const secLink = document.querySelector('a[href="#cf-anchor-custom-sec"]');
+		expect(secLink).not.toBeNull();
+		expect(document.querySelector("h2")?.getAttribute("id")).toBe("cf-anchor-custom-sec");
+
+		const mailLink = document.querySelector('a[href="mailto:hi@example.com"]');
+		expect(mailLink).not.toBeNull();
+		expect(mailLink!.getAttribute("target")).toBeNull();
+	});
+
+	it("cleans KaTeX/MathJax into clean <math> and scopes/preserves diagram <svg> styles & IDs", () => {
+		const html = `
+			<div class="katex-display">
+				<span class="katex">
+					<span class="katex-mathml">
+						<math xmlns="http://www.w3.org/1998/Math/MathML">
+							<semantics>
+								<mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow>
+								<annotation encoding="application/x-tex">E=mc^2</annotation>
+								<annotation-xml>extra</annotation-xml>
+							</semantics>
+						</math>
+					</span>
+					<span class="katex-html" aria-hidden="true"><span>E</span><span>=</span><span>mc2</span></span>
+				</span>
+			</div>
+			<svg viewBox="0 0 200 100" width="200" height="100">
+				<defs>
+					<linearGradient id="g1"><stop offset="0%" style="stop-color:#ff0000" /></linearGradient>
+					<marker id="arrow"><path d="M0 0 L10 5 L0 10 z" /></marker>
+				</defs>
+				<rect x="0" y="0" width="120" height="60" style="fill: url(#g1); stroke: #333; stroke-width: 2; opacity: 0.9" />
+				<line x1="0" y1="50" x2="100" y2="50" style="stroke: #000; marker-end: url(#arrow)" />
+				<use href="#g1" />
+			</svg>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		const doc = document as unknown as DomDocumentLike;
+		normalizeArticleDocument(doc);
+		// Second pass must remain idempotent
+		normalizeArticleDocument(doc);
+
+		const math = document.querySelector("math");
+		expect(math).not.toBeNull();
+		expect(math!.getAttribute("display")).toBe("block");
+		expect(document.querySelector(".katex-html")).toBeNull();
+		expect(document.querySelector("annotation")).toBeNull();
+		expect(document.querySelector("annotation-xml")).toBeNull();
+		expect(document.body.textContent).not.toContain("E=mc^2");
+
+		const svg = document.querySelector("svg");
+		expect(svg).not.toBeNull();
+		const grad = svg!.querySelector("linearGradient");
+		expect(grad?.getAttribute("id")).toBe("cf-svg-0-g1");
+		const rect = svg!.querySelector("rect");
+		expect(rect?.getAttribute("style")).toBeNull();
+		expect(rect?.getAttribute("fill")).toBe("url(#cf-svg-0-g1)");
+		expect(rect?.getAttribute("stroke")).toBe("#333");
+		expect(rect?.getAttribute("stroke-width")).toBe("2");
+		expect(rect?.getAttribute("width")).toBe("120");
+		expect(rect?.getAttribute("height")).toBe("60");
+		const line = svg!.querySelector("line");
+		expect(line?.getAttribute("marker-end")).toBe("url(#cf-svg-0-arrow)");
+		const use = svg!.querySelector("use");
+		expect(use?.getAttribute("href")).toBe("#cf-svg-0-g1");
+	});
+
+	it("normalizes table alignment, converts Markdown task list checkboxes, preserves dir/lang, and tags h1-h4 TOC IDs", () => {
+		const html = `
+			<div dir="rtl" lang="ar">مرحبا بالعالم</div>
+			<p dir="invalid" lang="bad lang!">Fallback paragraph</p>
+			<h1>Chapter One</h1>
+			<h2>Section One</h2>
+			<h3>Subsection</h3>
+			<h4>Detail</h4>
+			<ul>
+				<li><input type="checkbox" checked /> Completed task</li>
+				<li><input type="checkbox" /> Pending task</li>
+			</ul>
+			<input type="text" value="should be stripped" />
+			<table>
+				<thead><tr><th align="left">Metric</th><th style="text-align: right">Value</th></tr></thead>
+				<tbody><tr><td>Latency</td><td style="text-align: center">12ms</td></tr></tbody>
+			</table>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike);
+
+		const rtlDiv = document.querySelector('div[dir="rtl"]');
+		expect(rtlDiv?.getAttribute("lang")).toBe("ar");
+		const badP = document.querySelector("p");
+		expect(badP?.getAttribute("dir")).toBeNull();
+		expect(badP?.getAttribute("lang")).toBeNull();
+
+		// Dynamic h1-h4 TOC IDs
+		expect(document.querySelector("h1")?.getAttribute("id")).toBe("cf-h-0");
+		expect(document.querySelector("h2")?.getAttribute("id")).toBe("cf-h-1");
+		expect(document.querySelector("h3")?.getAttribute("id")).toBe("cf-h-2");
+		expect(document.querySelector("h4")?.getAttribute("id")).toBe("cf-h-3");
+
+		// Task list checkboxes converted; other <input> stripped
+		expect(document.querySelectorAll("input")).toHaveLength(0);
+		const boxes = Array.from(document.querySelectorAll(".cf-task-checkbox"));
+		expect(boxes).toHaveLength(2);
+		expect(boxes[0].getAttribute("data-checked")).toBe("true");
+		expect(boxes[0].getAttribute("aria-label")).toBe("已完成");
+		expect(boxes[1].getAttribute("data-checked")).toBe("false");
+		expect(boxes[1].getAttribute("aria-label")).toBe("未完成");
+
+		// Table column alignments normalized to data-align
+		const ths = Array.from(document.querySelectorAll("th"));
+		expect(ths[0].getAttribute("data-align")).toBe("left");
+		expect(ths[0].getAttribute("align")).toBeNull();
+		expect(ths[1].getAttribute("data-align")).toBe("right");
+		const tds = Array.from(document.querySelectorAll("td"));
+		expect(tds[1].getAttribute("data-align")).toBe("center");
+	});
+
+	it("preserves sup, sub, del/s, mark, br, and inline emoji images in bilingual serialization and hydration", () => {
+		const html = `
+			<p>Water is H<sub>2</sub>O and O(n<sup>2</sup>), <del>old</del> <s>legacy</s> <mark>important</mark><br/>Second line <img src="https://cdn.example.com/twemoji/1f680.png" width="18" height="18" alt="🚀" /> <a href="#fn-1">ref</a></p>
+			<div id="fn-1">Footnote text here.</div>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+		const doc = document as unknown as DomDocumentLike;
+		normalizeArticleDocument(doc);
+		const blocks = indexTranslatableBlocks(doc);
+
+		expect(blocks[0].taggedText).toContain("<sub>2</sub>");
+		expect(blocks[0].taggedText).toContain("<sup>2</sup>");
+		expect(blocks[0].taggedText).toContain("<del>old</del>");
+		expect(blocks[0].taggedText).toContain("<del>legacy</del>");
+		expect(blocks[0].taggedText).toContain("<mark>important</mark>");
+		expect(blocks[0].taggedText).toContain("<br/>");
+		expect(blocks[0].taggedText).toContain("<img0/>");
+		expect(blocks[0].inlineMap.inlineImages).toHaveLength(1);
+		expect(blocks[0].inlineMap.inlineImages?.[0]).toEqual({
+			src: "https://cdn.example.com/twemoji/1f680.png",
+			alt: "🚀",
+		});
+
+		const hydrated = hydrateTranslatedInline(
+			'水是 H<sub>2</sub>O 与 O(n<sup>2</sup>)，<del>旧版</del> <mark>重点</mark><br/>第二行 <img0/> <a0>引用</a0> <script>bad()</script>',
+			blocks[0].inlineMap,
+		);
+		expect(hydrated).toContain("<sub>2</sub>");
+		expect(hydrated).toContain("<sup>2</sup>");
+		expect(hydrated).toContain("<del>旧版</del>");
+		expect(hydrated).toContain("<mark>重点</mark>");
+		expect(hydrated).toContain("<br>");
+		expect(hydrated).toContain('src="https://cdn.example.com/twemoji/1f680.png"');
+		expect(hydrated).toContain('data-inline="true"');
+		expect(hydrated).toContain('<a href="#cf-anchor-fn-1">引用</a>');
+		expect(hydrated).not.toContain('target="_blank"');
+		expect(hydrated).not.toContain("<script>");
 	});
 });
 
@@ -2260,5 +2575,39 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 		expect(qwenRes.status).toBe(200);
 		expect(qwenPayload?.chat_template_kwargs).toEqual({ enable_thinking: false });
 		expect(qwenPayload?.reasoning_effort).toBeUndefined();
+	});
+
+	it("applies D1 migration 0006_reader_display_metadata.sql cleanly on top of full articles schema", async () => {
+		await resetFullV2Schema();
+		const existingCols = await env.DB.prepare("PRAGMA table_info(articles)").all<{ name: string }>();
+		const colNames = new Set(existingCols.results.map((r) => r.name));
+		if (!colNames.has("word_count")) {
+			const stmts = migration0006
+				.split(/\r?\n/)
+				.filter((line) => !line.trim().startsWith("--"))
+				.join("\n")
+				.split(";")
+				.map((s) => s.trim())
+				.filter(Boolean);
+			for (const stmt of stmts) {
+				await env.DB.prepare(stmt).run();
+			}
+		}
+
+		const afterCols = await env.DB.prepare("PRAGMA table_info(articles)").all<{ name: string; type: string; notnull: number }>();
+		const afterMap = new Map(afterCols.results.map((c) => [c.name, c]));
+		for (const expectedCol of [
+			"word_count",
+			"reading_time_min",
+			"cover_image_url",
+			"enclosure_url",
+			"enclosure_type",
+			"enclosure_duration",
+		]) {
+			expect(afterMap.has(expectedCol)).toBe(true);
+			expect(afterMap.get(expectedCol)?.notnull).toBe(0);
+		}
+		const prefRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'reader_prefs'").first<{ value: string }>();
+		expect(prefRow?.value).toBe("");
 	});
 });
