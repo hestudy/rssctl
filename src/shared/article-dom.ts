@@ -50,6 +50,7 @@ export interface NormalizeArticleOptions {
 export interface BlockInlineMap {
 	codes: Array<{ tag: "code" | "kbd"; text: string }>;
 	links: Array<{ href: string }>;
+	inlineImages?: Array<{ src: string; alt: string }>;
 }
 
 export interface TranslatableBlock {
@@ -147,7 +148,7 @@ const BLOCK_LEVEL_TAGS = new Set([
 	"ul",
 ]);
 
-const MEDIA_OR_VOID_SIGNIFICANT_TAGS = new Set(["img", "video", "audio", "svg", "hr", "table", "pre", "iframe"]);
+const MEDIA_OR_VOID_SIGNIFICANT_TAGS = new Set(["img", "video", "audio", "svg", "math", "hr", "table", "pre", "iframe"]);
 
 const PRESENTATION_ATTRS = new Set([
 	"style",
@@ -169,8 +170,6 @@ const PRESENTATION_ATTRS = new Set([
 	"summary",
 	"role",
 	"aria-hidden",
-	"dir",
-	"lang",
 	"srcdoc",
 	"formaction",
 	"xmlns",
@@ -231,11 +230,50 @@ const LEGACY_LAZY_NON_DATA_ATTRS = ["_src", "original", "zoomfile", "file"] as c
 const ALLOWED_INTERNAL_CLASSES = new Set([
 	"article-table-wrap",
 	"article-embed-card",
+	"article-embed-thumb",
 	"article-inline-svg",
+	"cf-task-checkbox",
 	"cf-rss-li-head",
 	"cf-rss-orig",
 	"cf-rss-tr",
 ]);
+
+const ALLOWED_DATA_ATTRS = new Set([
+	"data-original-src",
+	"data-inline",
+	"data-t-id",
+	"data-embed-url",
+	"data-thumb",
+	"data-align",
+	"data-checked",
+]);
+
+const SAFE_SVG_STYLE_PROPS = new Set([
+	"fill",
+	"stroke",
+	"stroke-width",
+	"stroke-dasharray",
+	"stroke-linecap",
+	"stroke-linejoin",
+	"opacity",
+	"fill-opacity",
+	"stroke-opacity",
+	"font-size",
+	"text-anchor",
+	"marker-end",
+	"marker-start",
+	"stop-color",
+	"stop-opacity",
+]);
+
+const CODE_LANG_VALUE_RE = /^[a-z0-9_.+#-]+$/i;
+const CODE_LANG_CLASS_RE = /^(?:language|lang)-[a-z0-9_.+#-]+$/i;
+const WRAPPER_LANG_CLASS_RE = /^(?:highlight-source|language|lang)-([a-z0-9_.+#-]+)$/i;
+const SAFE_SCOPED_ID_RE = /^cf-(?:anchor|h|svg)-[a-zA-Z0-9_-]+$/;
+const FOOTNOTE_ID_RE = /^(?:fn|fnref|ref|note|footnote|cite|bib)(?:[-_:.]|\d|$)/i;
+const VALID_DIR_VALUES = new Set(["ltr", "rtl", "auto"]);
+const VALID_BCP47_LANG_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i;
+const HEADING_WRAPPER_TAGS = new Set(["div", "article", "section", "header", "main"]);
 
 function isElement(node: DomNodeLike | null | undefined): node is DomElementLike {
 	return Boolean(node && node.nodeType === ELEMENT_NODE);
@@ -350,17 +388,19 @@ function resolveImgSrcWithBase(raw: string, baseUrl?: string | null): string {
 	return candidate;
 }
 
-/**
- * WHATWG-compliant comma-safe srcset parser.
- * Preserves URLs containing commas (Substack, Cloudinary, Cloudflare `/cdn-cgi/image/...`,
- * Beehiiv, Aliyun OSS/Qiniu transform parameters) instead of splitting naively on `,`.
- */
-export function pickBestSrcFromSrcset(srcset: string | null): string | null {
-	if (!srcset) return null;
-	const input = srcset.trim();
-	if (!input) return null;
+interface ParsedSrcsetCandidate {
+	url: string;
+	width: number | null;
+	density: number | null;
+	score: number;
+}
 
-	const candidates: Array<{ url: string; score: number }> = [];
+function parseSrcsetCandidates(srcset: string | null): ParsedSrcsetCandidate[] {
+	if (!srcset) return [];
+	const input = srcset.trim();
+	if (!input) return [];
+
+	const candidates: ParsedSrcsetCandidate[] = [];
 	const len = input.length;
 	let pos = 0;
 
@@ -409,7 +449,7 @@ export function pickBestSrcFromSrcset(srcset: string | null): string | null {
 			for (const part of url.split(/,(?=https?:\/\/|\/\/)/i)) {
 				const cleaned = decodeBasicUrlEntities(part.trim());
 				if (cleaned && !isPlaceholderImageSrc(cleaned)) {
-					candidates.push({ url: cleaned, score: 1 });
+					candidates.push({ url: cleaned, width: null, density: null, score: 1 });
 				}
 			}
 			continue;
@@ -418,19 +458,72 @@ export function pickBestSrcFromSrcset(srcset: string | null): string | null {
 		const cleanedUrl = decodeBasicUrlEntities(url.trim());
 		if (!cleanedUrl || isPlaceholderImageSrc(cleanedUrl)) continue;
 
+		let width: number | null = null;
+		let density: number | null = null;
 		let score = 1;
 		const firstDescToken = descriptor.split(/\s+/)[0] || "";
 		const wMatch = firstDescToken.match(/^(\d+)w$/i);
 		const xMatch = firstDescToken.match(/^(\d+(?:\.\d+)?)x$/i);
-		if (wMatch) score = Number(wMatch[1]);
-		else if (xMatch) score = Number(xMatch[1]) * 1000;
+		if (wMatch) {
+			width = Number(wMatch[1]);
+			score = width;
+		} else if (xMatch) {
+			density = Number(xMatch[1]);
+			score = density * 1000;
+		}
 
-		candidates.push({ url: cleanedUrl, score });
+		candidates.push({ url: cleanedUrl, width, density, score });
 	}
 
+	return candidates;
+}
+
+function selectBestCandidate(candidates: ParsedSrcsetCandidate[]): ParsedSrcsetCandidate | null {
 	if (candidates.length === 0) return null;
-	candidates.sort((a, b) => b.score - a.score);
-	return candidates[0].url;
+
+	const widthCandidates = candidates.filter((c): c is ParsedSrcsetCandidate & { width: number } => c.width !== null);
+	if (widthCandidates.length > 0) {
+		// Prefer the highest width inside the 1000w–1600w reading-column retina sweet spot
+		const inIdealRange = widthCandidates
+			.filter((c) => c.width >= 1000 && c.width <= 1600)
+			.sort((a, b) => b.width - a.width);
+		if (inIdealRange.length > 0) return inIdealRange[0];
+
+		const aboveIdeal = widthCandidates.filter((c) => c.width > 1600).sort((a, b) => a.width - b.width);
+		const belowIdeal = widthCandidates.filter((c) => c.width < 1000).sort((a, b) => b.width - a.width);
+
+		if (aboveIdeal.length > 0) {
+			// Accept moderate hi-res (<=2400w), or fall back to >=800w when only absurd 4K+ exists
+			if (aboveIdeal[0].width <= 2400) return aboveIdeal[0];
+			if (belowIdeal.length > 0 && belowIdeal[0].width >= 800) return belowIdeal[0];
+			return aboveIdeal[0];
+		}
+
+		return belowIdeal[0];
+	}
+
+	const densityCandidates = candidates.filter(
+		(c): c is ParsedSrcsetCandidate & { density: number } => c.density !== null,
+	);
+	if (densityCandidates.length > 0) {
+		const upTo2x = densityCandidates.filter((c) => c.density <= 2).sort((a, b) => b.density - a.density);
+		if (upTo2x.length > 0) return upTo2x[0];
+		return densityCandidates.sort((a, b) => a.density - b.density)[0];
+	}
+
+	return [...candidates].sort((a, b) => b.score - a.score)[0];
+}
+
+/**
+ * WHATWG-compliant comma-safe srcset parser.
+ * Preserves URLs containing commas (Substack, Cloudinary, Cloudflare `/cdn-cgi/image/...`,
+ * Beehiiv, Aliyun OSS/Qiniu transform parameters) instead of splitting naively on `,`.
+ * Prefers candidates in the 1000w–1600w reading-column sweet spot and avoids absurd 4K+ downloads
+ * when a solid mid-high resolution candidate is available.
+ */
+export function pickBestSrcFromSrcset(srcset: string | null): string | null {
+	const best = selectBestCandidate(parseSrcsetCandidates(srcset));
+	return best ? best.url : null;
 }
 
 export function isPlaceholderImageSrc(src: string | null): boolean {
@@ -438,6 +531,52 @@ export function isPlaceholderImageSrc(src: string | null): boolean {
 	const trimmed = src.trim();
 	if (isTinyDataImagePlaceholder(trimmed)) return true;
 	return PLACEHOLDER_SRC_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function isLowResOrThumbnailUrl(src: string, srcsetCandidates?: ParsedSrcsetCandidate[]): boolean {
+	const cleaned = decodeBasicUrlEntities(src).trim();
+	if (!cleaned) return false;
+
+	if (srcsetCandidates && srcsetCandidates.length > 0) {
+		const matched = srcsetCandidates.find((c) => c.url === cleaned);
+		if (matched && matched.width !== null && matched.width < 800) {
+			return true;
+		}
+	}
+
+	// Explicit small width in common CDN / CMS URL patterns (< 800px)
+	const queryWidthMatch = cleaned.match(/[?&](?:w|width|resize)=(\d{2,4})(?:&|$)/i);
+	if (queryWidthMatch) {
+		const w = Number(queryWidthMatch[1]);
+		if (w > 0 && w < 800) return true;
+	}
+	const pathTransformMatch = cleaned.match(/(?:\/|,)w_(\d{2,4})(?:,|\/|$)/i) || cleaned.match(/(?:\/|,)width=(\d{2,4})(?:,|\/|$)/i);
+	if (pathTransformMatch) {
+		const w = Number(pathTransformMatch[1]);
+		if (w > 0 && w < 800) return true;
+	}
+	const wpDimMatch = cleaned.match(/[-_](\d{2,4})x(\d{2,4})\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i);
+	if (wpDimMatch) {
+		const w = Number(wpDimMatch[1]);
+		if (w > 0 && w < 800) return true;
+	}
+
+	if (
+		/(?:^|\/)(?:thumb|thumbs|thumbnail|thumbnails|small|tiny|mini|preview|lqip)[/_-]|[-_](?:thumb|thumbnail|small|sm|xs|mini|preview)\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i.test(
+			cleaned,
+		)
+	) {
+		return true;
+	}
+
+	return false;
+}
+
+function isHigherResCandidate(best: ParsedSrcsetCandidate, currentSrc: string): boolean {
+	if (best.url === decodeBasicUrlEntities(currentSrc).trim()) return false;
+	if (best.width !== null) return best.width >= 800;
+	if (best.density !== null) return best.density >= 1.5;
+	return true;
 }
 
 function hasHiddenOrTinyInlineStyle(styleRaw: string | null): boolean {
@@ -448,6 +587,40 @@ function hasHiddenOrTinyInlineStyle(styleRaw: string | null): boolean {
 	const hMatch = style.match(/(?:^|;)\s*height\s*:\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*(?:!important)?\s*(?:;|$)/);
 	if (wMatch && hMatch && Number(wMatch[1]) <= 2 && Number(hMatch[1]) <= 2) {
 		return true;
+	}
+	return false;
+}
+
+function hasHiddenNonImageInlineStyle(styleRaw: string | null): boolean {
+	if (!styleRaw) return false;
+	const style = styleRaw.toLowerCase();
+	if (/(?:^|;)\s*display\s*:\s*none\b/.test(style)) return true;
+	if (/(?:^|;)\s*visibility\s*:\s*hidden\b/.test(style)) return true;
+	if (/(?:^|;)\s*mso-hide\s*:\s*all\b/.test(style)) return true;
+	if (/(?:^|;)\s*font-size\s*:\s*0(?:\.0+)?(?:px|em|rem|pt|%)?\s*(?:!important)?\s*(?:;|$)/.test(style)) {
+		return true;
+	}
+	if (
+		/(?:^|;)\s*max-height\s*:\s*0(?:\.0+)?(?:px|em|rem|pt|%)?\s*(?:!important)?\s*(?:;|$)/.test(style) &&
+		/(?:^|;)\s*overflow\s*:\s*hidden\b/.test(style)
+	) {
+		return true;
+	}
+	return false;
+}
+
+function hasBooleanAttr(el: DomElementLike, attrName: string): boolean {
+	if (typeof el.hasAttribute === "function") {
+		return el.hasAttribute(attrName);
+	}
+	return el.getAttribute(attrName) !== null;
+}
+
+function isInsideTag(node: DomNodeLike, targetTag: string): boolean {
+	let p = node.parentNode;
+	while (p && isElement(p)) {
+		if (tagOf(p) === targetTag) return true;
+		p = p.parentNode;
 	}
 	return false;
 }
@@ -469,7 +642,7 @@ function collectCandidateUrlsFromImg(img: DomElementLike): Set<string> {
 	return urls;
 }
 
-function pickBestSourceUrlFromPicture(picture: DomElementLike): string | null {
+function pickBestSourceCandidateFromPicture(picture: DomElementLike): ParsedSrcsetCandidate | null {
 	const sources = toArray(picture.querySelectorAll("source"));
 	if (sources.length === 0) return null;
 	// Prefer widely supported formats (no type / jpeg / png / webp) over avif
@@ -480,17 +653,22 @@ function pickBestSourceUrlFromPicture(picture: DomElementLike): string | null {
 		return rank(ta) - rank(tb);
 	});
 	for (const srcEl of ordered) {
-		const best = pickBestSrcFromSrcset(srcEl.getAttribute("srcset") || srcEl.getAttribute("data-srcset"));
-		if (best && !isPlaceholderImageSrc(best)) {
+		const best = selectBestCandidate(parseSrcsetCandidates(srcEl.getAttribute("srcset") || srcEl.getAttribute("data-srcset")));
+		if (best && !isPlaceholderImageSrc(best.url)) {
 			return best;
 		}
 	}
 	return null;
 }
 
+function pickBestSourceUrlFromPicture(picture: DomElementLike): string | null {
+	return pickBestSourceCandidateFromPicture(picture)?.url ?? null;
+}
+
 /**
- * Promotes lazy-loading attributes on an `<img>` element into `src`.
- * Returns true if `src` was promoted from a lazy attribute.
+ * Promotes lazy-loading attributes on an `<img>` element into `src`,
+ * and upgrades low-resolution/thumbnail `src` URLs when `srcset` provides a better candidate.
+ * Returns true if `src` was updated.
  */
 export function promoteLazyImageElement(img: DomElementLike): boolean {
 	const currentSrc = img.getAttribute("src");
@@ -501,6 +679,8 @@ export function promoteLazyImageElement(img: DomElementLike): boolean {
 	const currentIsWeak =
 		isPlaceholderImageSrc(currentSrc) || (currentSrc != null && /^data:image\//i.test(currentSrc.trim()));
 
+	let promoted = false;
+
 	// 1. High-confidence lazy attributes win even when `src` is a spinner/LQIP/low-res URL
 	for (const attr of HIGH_CONFIDENCE_LAZY_ATTRS) {
 		const val = img.getAttribute(attr);
@@ -508,9 +688,25 @@ export function promoteLazyImageElement(img: DomElementLike): boolean {
 			const cleaned = decodeBasicUrlEntities(val).trim();
 			if (cleaned !== (currentSrc || "").trim()) {
 				img.setAttribute("src", cleaned);
-				return true;
+				promoted = true;
 			}
-			return false;
+			// Still allow srcset upgrade if promoted URL itself is an explicit low-res thumbnail
+			const effectiveSrc = img.getAttribute("src") || "";
+			const srcsetRaw = img.getAttribute("data-srcset") || img.getAttribute("srcset");
+			if (srcsetRaw) {
+				const candidates = parseSrcsetCandidates(srcsetRaw);
+				const best = selectBestCandidate(candidates);
+				if (
+					best &&
+					isValidLazyImageUrl(best.url) &&
+					isLowResOrThumbnailUrl(effectiveSrc, candidates) &&
+					isHigherResCandidate(best, effectiveSrc)
+				) {
+					img.setAttribute("src", best.url);
+					return true;
+				}
+			}
+			return promoted;
 		}
 	}
 
@@ -533,9 +729,58 @@ export function promoteLazyImageElement(img: DomElementLike): boolean {
 			img.setAttribute("src", fromSrcset);
 			return true;
 		}
+		return false;
+	}
+
+	// 3. Upgrade low-res / thumbnail `src` (<800w or obvious thumbnail) when srcset has a higher-res candidate
+	if (currentSrc) {
+		for (const attr of ["data-srcset", "srcset"] as const) {
+			const srcsetRaw = img.getAttribute(attr);
+			if (!srcsetRaw) continue;
+			const candidates = parseSrcsetCandidates(srcsetRaw);
+			const best = selectBestCandidate(candidates);
+			if (
+				best &&
+				isValidLazyImageUrl(best.url) &&
+				isLowResOrThumbnailUrl(currentSrc, candidates) &&
+				isHigherResCandidate(best, currentSrc)
+			) {
+				img.setAttribute("src", best.url);
+				return true;
+			}
+		}
 	}
 
 	return false;
+}
+
+function extractImageDataDimensions(img: DomElementLike): { width: number; height: number } | null {
+	// 1. WeChat: data-w + data-ratio
+	const dataW = parsePixelSize(img.getAttribute("data-w"));
+	const ratioRaw = img.getAttribute("data-ratio");
+	const ratio = ratioRaw ? Number(ratioRaw.trim()) : Number.NaN;
+	if (dataW !== null && dataW > 2 && Number.isFinite(ratio) && ratio > 0 && ratio <= 50) {
+		const computedH = Math.round(dataW * ratio);
+		if (computedH > 2 && dataW <= 8192 && computedH <= 8192) {
+			return { width: Math.round(dataW), height: computedH };
+		}
+	}
+
+	// 2. Zhihu: data-rawwidth + data-rawheight
+	const rawW = parsePixelSize(img.getAttribute("data-rawwidth"));
+	const rawH = parsePixelSize(img.getAttribute("data-rawheight"));
+	if (rawW !== null && rawH !== null && rawW > 2 && rawH > 2 && rawW <= 8192 && rawH <= 8192) {
+		return { width: Math.round(rawW), height: Math.round(rawH) };
+	}
+
+	// 3. Generic: data-width + data-height
+	const dW = parsePixelSize(img.getAttribute("data-width"));
+	const dH = parsePixelSize(img.getAttribute("data-height"));
+	if (dW !== null && dH !== null && dW > 2 && dH > 2 && dW <= 8192 && dH <= 8192) {
+		return { width: Math.round(dW), height: Math.round(dH) };
+	}
+
+	return null;
 }
 
 function unwrapElement(el: DomElementLike): void {
@@ -569,6 +814,57 @@ function describeEmbedUrl(rawUrl: string): string {
 	}
 }
 
+interface NormalizedEmbedInfo {
+	targetUrl: string;
+	label: string;
+	thumbUrl: string | null;
+	altText: string;
+}
+
+function normalizeEmbedInfo(rawUrl: string, iframeTitle?: string | null): NormalizedEmbedInfo {
+	let targetUrl = rawUrl;
+	let thumbUrl: string | null = null;
+
+	try {
+		const u = new URL(rawUrl);
+		const host = u.hostname.replace(/^www\./, "").toLowerCase();
+
+		if (host === "youtube.com" || host === "youtube-nocookie.com" || host === "m.youtube.com") {
+			const embedMatch = u.pathname.match(/^\/embed\/([A-Za-z0-9_-]{6,20})/);
+			const watchId = u.pathname === "/watch" ? u.searchParams.get("v") : null;
+			const videoId = embedMatch?.[1] || (watchId && /^[A-Za-z0-9_-]{6,20}$/.test(watchId) ? watchId : null);
+			if (videoId) {
+				targetUrl = `https://www.youtube.com/watch?v=${videoId}`;
+				thumbUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+			}
+		} else if (host === "youtu.be") {
+			const idMatch = u.pathname.match(/^\/([A-Za-z0-9_-]{6,20})/);
+			if (idMatch?.[1]) {
+				targetUrl = `https://www.youtube.com/watch?v=${idMatch[1]}`;
+				thumbUrl = `https://i.ytimg.com/vi/${idMatch[1]}/hqdefault.jpg`;
+			}
+		} else if (host === "player.bilibili.com" || host.endsWith(".bilibili.com")) {
+			const bvid = (u.searchParams.get("bvid") || "").trim();
+			const aid = (u.searchParams.get("aid") || "").trim();
+			if (/^BV[A-Za-z0-9]+$/i.test(bvid)) {
+				targetUrl = `https://www.bilibili.com/video/${bvid}`;
+			} else if (/^\d+$/.test(aid)) {
+				targetUrl = `https://www.bilibili.com/video/av${aid}`;
+			}
+		}
+	} catch {
+		// Keep original rawUrl on malformed URL
+	}
+
+	const platformLabel = describeEmbedUrl(targetUrl);
+	const cleanTitle = (iframeTitle || "").replace(/\s+/g, " ").trim();
+	const isUsefulTitle = cleanTitle.length >= 2 && !/^(?:iframe|embed|player|video|youtube video player)$/i.test(cleanTitle);
+	const label = isUsefulTitle ? `↗ ${cleanTitle} · ${platformLabel}` : `↗ 打开${platformLabel}`;
+	const altText = isUsefulTitle ? cleanTitle : platformLabel;
+
+	return { targetUrl, label, thumbUrl, altText };
+}
+
 function hasClass(el: DomElementLike, className: string): boolean {
 	const cls = el.getAttribute("class") || "";
 	return cls.split(/\s+/).includes(className);
@@ -591,35 +887,186 @@ function isLineNumberText(text: string): boolean {
 	return lines.every((l) => /^\d+$/.test(l));
 }
 
-function tryCollapseCodeHighlightTable(table: DomElementLike): boolean {
-	const pres = toArray(table.querySelectorAll("pre"));
-	if (pres.length === 0) return false;
-	const rows = toArray(table.querySelectorAll("tr"));
-	if (rows.length === 0 || rows.length > 2) return false;
+function getDirectTableRows(table: DomElementLike): DomElementLike[] {
+	return toArray(table.querySelectorAll("tr")).filter((tr) => {
+		let p = tr.parentNode;
+		while (p && isElement(p)) {
+			const pt = tagOf(p);
+			if (pt === "table") return p === table;
+			p = p.parentNode;
+		}
+		return false;
+	});
+}
 
-	const firstRowCells = toArray(rows[0].children).filter((c) => {
+function getDirectRowCells(tr: DomElementLike): DomElementLike[] {
+	return toArray(tr.children).filter((c) => {
 		const t = tagOf(c);
 		return t === "td" || t === "th";
 	});
-	if (firstRowCells.length !== 2) return false;
+}
 
-	const [cellA, cellB] = firstRowCells;
-	const textA = cellA.textContent || "";
-	const textB = cellB.textContent || "";
-	const preB = cellB.querySelector("pre");
-	const preA = cellA.querySelector("pre");
+function extractLanguageFromElement(el: DomElementLike | null | undefined): string | null {
+	if (!el) return null;
+	for (const attrName of ["data-lang", "data-language"] as const) {
+		const raw = (el.getAttribute(attrName) || "").trim();
+		if (raw && CODE_LANG_VALUE_RE.test(raw)) {
+			return raw.toLowerCase();
+		}
+	}
+	const cls = el.getAttribute("class") || "";
+	for (const token of cls.split(/\s+/)) {
+		const m = token.match(WRAPPER_LANG_CLASS_RE);
+		if (m?.[1]) return m[1].toLowerCase();
+	}
+	return null;
+}
 
-	let codePre: DomElementLike | null = null;
-	if (isLineNumberText(textA) && preB) {
-		codePre = preB;
-	} else if (isLineNumberText(textB) && preA) {
-		codePre = preA;
+function tryCollapseCodeHighlightTable(doc: DomDocumentLike, table: DomElementLike): boolean {
+	if (!table.parentNode || !isElement(table.parentNode)) return false;
+
+	const directRows = getDirectTableRows(table);
+	if (directRows.length === 0) return false;
+
+	// Pattern 1: 1-2 row side-by-side line-number + <pre> code table (e.g. Rouge/Pygments/Hexo)
+	const pres = toArray(table.querySelectorAll("pre"));
+	if (pres.length > 0 && directRows.length <= 2) {
+		const firstRowCells = getDirectRowCells(directRows[0]);
+		if (firstRowCells.length === 2) {
+			const [cellA, cellB] = firstRowCells;
+			const textA = cellA.textContent || "";
+			const textB = cellB.textContent || "";
+			const preB = cellB.querySelector("pre");
+			const preA = cellA.querySelector("pre");
+
+			let codePre: DomElementLike | null = null;
+			if (isLineNumberText(textA) && preB) {
+				codePre = preB;
+			} else if (isLineNumberText(textB) && preA) {
+				codePre = preA;
+			}
+
+			if (codePre) {
+				table.parentNode.insertBefore(codePre, table);
+				table.remove();
+				return true;
+			}
+		}
 	}
 
-	if (!codePre || !table.parentNode || !isElement(table.parentNode)) return false;
-	table.parentNode.insertBefore(codePre, table);
-	table.remove();
-	return true;
+	// Pattern 2: Multi-row (>= 2 rows) line-by-line code table (`<tr><td>1</td><td>code</td></tr>`)
+	// Never collapse tables with header cells or nested tables.
+	if (directRows.length >= 2 && !table.querySelector("table")) {
+		const hasHeaderCell = directRows.some((tr) => getDirectRowCells(tr).some((c) => tagOf(c) === "th"));
+		if (hasHeaderCell) return false;
+
+		let expectedLineNum: number | null = null;
+		const codeLines: string[] = [];
+		let hasExplicitCodeSignal = false;
+		let detectedLang: string | null = extractLanguageFromElement(table);
+		if (!detectedLang && isElement(table.parentNode)) {
+			detectedLang = extractLanguageFromElement(table.parentNode);
+		}
+
+		// Check class hints on table or parent
+		const tableAndParentClasses = `${table.getAttribute("class") || ""} ${
+			isElement(table.parentNode) ? table.parentNode.getAttribute("class") || "" : ""
+		}`.toLowerCase();
+		if (/\b(?:highlight|code|blob-wrapper|linenos|sourcecode|hljs|rouge|prism|js-file-line-container)\b/.test(tableAndParentClasses)) {
+			hasExplicitCodeSignal = true;
+		}
+
+		let codeSyntaxLineCount = 0;
+		let nonEmptyCodeLines = 0;
+
+		for (const tr of directRows) {
+			const cells = getDirectRowCells(tr);
+			if (cells.length !== 2) return false;
+
+			const [numCell, codeCell] = cells;
+			const lineNumRaw = (numCell.textContent || "").trim() || (numCell.getAttribute("data-line-number") || "").trim();
+			if (!/^\d+$/.test(lineNumRaw)) return false;
+
+			const lineNum = Number.parseInt(lineNumRaw, 10);
+			if (expectedLineNum === null) {
+				expectedLineNum = lineNum;
+			} else if (lineNum !== expectedLineNum) {
+				return false;
+			}
+			expectedLineNum++;
+
+			const cellClasses = `${numCell.getAttribute("class") || ""} ${codeCell.getAttribute("class") || ""}`.toLowerCase();
+			if (
+				numCell.getAttribute("data-line-number") !== null ||
+				/\b(?:blob-num|blob-code|hljs-ln|line-num|line-number|code|gutter)\b/.test(cellClasses)
+			) {
+				hasExplicitCodeSignal = true;
+			}
+
+			if (!detectedLang) {
+				detectedLang = extractLanguageFromElement(codeCell) || extractLanguageFromElement(codeCell.querySelector("code, pre"));
+			}
+			if (codeCell.querySelector("code, pre")) {
+				hasExplicitCodeSignal = true;
+			} else if (codeCell.querySelector("span[class]")) {
+				const spanCls = toArray(codeCell.querySelectorAll("span[class]"))
+					.map((s) => s.getAttribute("class") || "")
+					.join(" ");
+				if (/\b(?:hljs-|pl-|token\b|kd\b|kt\b|nb\b|nf\b|s1\b|s2\b|c1\b|cm\b|mi\b|o\b|p\b|n\b|k\b)/.test(spanCls)) {
+					hasExplicitCodeSignal = true;
+				}
+			}
+
+			const rawLine = (codeCell.textContent || "").replace(/\r?\n$/, "");
+			codeLines.push(rawLine);
+			if (rawLine.trim().length > 0) {
+				nonEmptyCodeLines++;
+				if (/^(?:[ \t]{2,})/.test(rawLine) || /[{}();=<>[\]]/.test(rawLine) || /^(?:import|export|const|let|var|def|fn|func|class|return|if|for|while|#include|package|SELECT|FROM)\b/.test(rawLine.trim())) {
+					codeSyntaxLineCount++;
+				}
+			}
+		}
+
+		// Require either explicit code-table markup/classes or strong code syntax heuristics
+		// so numbered ranking tables (e.g. `1 | Rust`, `2 | Go`) are never falsely collapsed.
+		const looksLikeCodeLines =
+			nonEmptyCodeLines > 0 && (codeSyntaxLineCount / nonEmptyCodeLines >= 0.4 || (directRows.length >= 3 && codeSyntaxLineCount >= 2));
+
+		if (!hasExplicitCodeSignal && !looksLikeCodeLines) {
+			return false;
+		}
+
+		const pre = doc.createElement("pre");
+		const code = doc.createElement("code");
+		if (detectedLang) {
+			code.setAttribute("class", `language-${detectedLang}`);
+		}
+		code.textContent = codeLines.join("\n");
+		pre.appendChild(code);
+		table.parentNode.insertBefore(pre, table);
+		table.remove();
+		return true;
+	}
+
+	return false;
+}
+
+function isImageOrLinkOnlyCell(cell: DomElementLike): boolean {
+	const hasMediaOrLink = Boolean(cell.querySelector("img, svg, a"));
+	if (!hasMediaOrLink) return false;
+
+	function collectNonLinkText(node: DomNodeLike): string {
+		if (node.nodeType === TEXT_NODE) return node.textContent || "";
+		if (!isElement(node)) return "";
+		const t = tagOf(node);
+		if (t === "a" || t === "img" || t === "svg") return "";
+		return toArray(node.childNodes).map(collectNonLinkText).join("");
+	}
+
+	const outsideText = collectNonLinkText(cell)
+		.replace(/[\s\u00a0\u200b\u200c\u200d\ufeff|·•/\\\-–—]+/g, "")
+		.trim();
+	return outsideText.length === 0;
 }
 
 function isLayoutTable(table: DomElementLike): boolean {
@@ -629,33 +1076,26 @@ function isLayoutTable(table: DomElementLike): boolean {
 	// Nested table is almost always email/newsletter layout scaffolding
 	if (table.querySelector("table")) return true;
 
-	const ths = table.querySelectorAll("th");
-	const hasHeaderCells = ths.length > 0;
-
-	const directRows = toArray(table.querySelectorAll("tr")).filter((tr) => {
-		// Ensure this tr belongs directly to this table (not nested, though nested already returned true)
-		let p = tr.parentNode;
-		while (p && isElement(p)) {
-			const pt = tagOf(p);
-			if (pt === "table") return p === table;
-			p = p.parentNode;
-		}
-		return false;
-	});
-
+	const directRows = getDirectTableRows(table);
 	if (directRows.length === 0) return true;
 
+	let hasHeaderCells = false;
 	let maxCols = 0;
 	let nonEmptyRows = 0;
 	let multiCellDataRows = 0;
+	const nonEmptyCellsAll: DomElementLike[] = [];
+
 	for (const tr of directRows) {
-		const cells = toArray(tr.children).filter((c) => {
-			const t = tagOf(c);
-			return t === "td" || t === "th";
-		});
+		const cells = getDirectRowCells(tr);
 		if (cells.length > maxCols) maxCols = cells.length;
+		for (const c of cells) {
+			if (tagOf(c) === "th") hasHeaderCells = true;
+		}
 		const nonEmptyCells = cells.filter((c) => (c.textContent || "").trim().length > 0 || c.querySelector("img, svg, pre"));
-		if (nonEmptyCells.length > 0) nonEmptyRows++;
+		if (nonEmptyCells.length > 0) {
+			nonEmptyRows++;
+			nonEmptyCellsAll.push(...nonEmptyCells);
+		}
 		if (nonEmptyCells.length >= 2) multiCellDataRows++;
 	}
 
@@ -663,18 +1103,25 @@ function isLayoutTable(table: DomElementLike): boolean {
 	if (maxCols <= 1) return true;
 
 	if (!hasHeaderCells) {
+		// Single-row tables without <th> are layout/header/social bars, not data tables
+		if (directRows.length === 1 || nonEmptyRows <= 1) return true;
+
 		// Only 1 non-empty cell per row despite multiple spacer columns
 		if (multiCellDataRows === 0) return true;
+
+		// Image/link-only nav/social icon tables without <th>
+		if (nonEmptyCellsAll.length > 0 && nonEmptyCellsAll.every((cell) => isImageOrLinkOnlyCell(cell))) {
+			return true;
+		}
 
 		// Contains rich article block structure inside cells -> layout wrapper
 		if (table.querySelector("h1, h2, h3, h4, h5, h6, blockquote, article, section, figure, pre")) {
 			return true;
 		}
 
-		const cells = toArray(table.querySelectorAll("td"));
-		for (const td of cells) {
-			if (td.querySelectorAll("p").length >= 2) return true;
-			if ((td.textContent || "").trim().length > 320) return true;
+		for (const cell of nonEmptyCellsAll) {
+			if (cell.querySelectorAll("p").length >= 2) return true;
+			if ((cell.textContent || "").trim().length > 320) return true;
 		}
 	}
 
@@ -685,27 +1132,31 @@ function unwrapLayoutTable(doc: DomDocumentLike, table: DomElementLike): void {
 	const parent = table.parentNode;
 	if (!parent || !isElement(parent)) return;
 
-	const cells = toArray(table.querySelectorAll("td, th"));
-	for (const cell of cells) {
-		const children = toArray(cell.childNodes).filter((node) => {
-			if (node.nodeType === TEXT_NODE) return (node.textContent || "").trim().length > 0;
-			return isElement(node);
-		});
-		if (children.length === 0) continue;
+	// Only iterate direct tr > td, th owned by THIS table so inner `.article-table-wrap` real data tables are NEVER gutted
+	const directRows = getDirectTableRows(table);
+	for (const tr of directRows) {
+		const cells = getDirectRowCells(tr);
+		for (const cell of cells) {
+			const children = toArray(cell.childNodes).filter((node) => {
+				if (node.nodeType === TEXT_NODE) return (node.textContent || "").trim().length > 0;
+				return isElement(node);
+			});
+			if (children.length === 0) continue;
 
-		const hasBlockChild = children.some((node) => isElement(node) && BLOCK_LEVEL_TAGS.has(tagOf(node)));
-		if (hasBlockChild) {
-			// Move all child nodes out preserving order
-			for (const child of toArray(cell.childNodes)) {
-				parent.insertBefore(child, table);
+			const hasBlockChild = children.some((node) => isElement(node) && BLOCK_LEVEL_TAGS.has(tagOf(node)));
+			if (hasBlockChild) {
+				// Move all child nodes out preserving order
+				for (const child of toArray(cell.childNodes)) {
+					parent.insertBefore(child, table);
+				}
+			} else {
+				// Pure inline cell content -> wrap in a <p> so adjacent table rows don't mash together
+				const p = doc.createElement("p");
+				for (const child of toArray(cell.childNodes)) {
+					p.appendChild(child);
+				}
+				parent.insertBefore(p, table);
 			}
-		} else {
-			// Pure inline cell content -> wrap in a <p> so adjacent table rows don't mash together
-			const p = doc.createElement("p");
-			for (const child of toArray(cell.childNodes)) {
-				p.appendChild(child);
-			}
-			parent.insertBefore(p, table);
 		}
 	}
 	table.remove();
@@ -721,6 +1172,7 @@ function hasBlockElementChild(el: DomElementLike): boolean {
 function splitDoubleBrIntoParagraphs(doc: DomDocumentLike, container: DomElementLike): void {
 	const parent = container.parentNode;
 	if (!parent || !isElement(parent)) return;
+	if (isInsideTag(container, "pre")) return;
 	if (hasBlockElementChild(container)) return;
 
 	const nodes = toArray(container.childNodes);
@@ -774,6 +1226,7 @@ function splitDoubleBrIntoParagraphs(doc: DomDocumentLike, container: DomElement
 }
 
 function trimEdgeBreaks(el: DomElementLike): void {
+	if (isInsideTag(el, "pre")) return;
 	const children = toArray(el.childNodes);
 	for (const child of children) {
 		if (child.nodeType === TEXT_NODE && !(child.textContent || "").trim()) continue;
@@ -796,16 +1249,331 @@ function trimEdgeBreaks(el: DomElementLike): void {
 
 function isEmptySemanticContainer(el: DomElementLike): boolean {
 	const tag = tagOf(el);
-	if (!["p", "div", "span", "section", "header", "footer", "aside", "figure", "blockquote", "li"].includes(tag)) {
+	if (
+		!["p", "div", "span", "section", "header", "footer", "aside", "figure", "figcaption", "blockquote", "li"].includes(
+			tag,
+		)
+	) {
 		return false;
 	}
-	if (hasClass(el, "article-embed-card") || hasClass(el, "article-table-wrap")) return false;
-	const text = (el.textContent || "").replace(/[\s\u00a0\u200b]+/g, "");
+	if (isInsideTag(el, "pre")) return false;
+	if (hasClass(el, "article-embed-card") || hasClass(el, "article-table-wrap") || hasClass(el, "cf-task-checkbox")) {
+		return false;
+	}
+	const text = (el.textContent || "").replace(/[\s\u00a0\u200b\u200c\u200d\ufeff\u034f\u00ad]+/g, "");
 	if (text.length > 0) return false;
 	for (const desc of toArray(el.querySelectorAll("*"))) {
-		if (MEDIA_OR_VOID_SIGNIFICANT_TAGS.has(tagOf(desc))) return false;
+		if (MEDIA_OR_VOID_SIGNIFICANT_TAGS.has(tagOf(desc)) || hasClass(desc, "cf-task-checkbox")) return false;
 	}
 	return true;
+}
+
+function isSafeSvgPresentationValue(prop: string, val: string): boolean {
+	const trimmed = val.trim();
+	if (!trimmed || trimmed.length > 160) return false;
+	if (/(?:javascript|vbscript|expression|behavior|data:)/i.test(trimmed)) return false;
+	if (/url\s*\(/i.test(trimmed)) {
+		// Only allow local fragment references `url(#...)`
+		return /^url\(\s*['"]?#[a-zA-Z0-9_.:-]+['"]?\s*\)$/i.test(trimmed);
+	}
+	// Restrict to safe CSS color/numeric/keyword characters
+	return /^[a-zA-Z0-9#(),.%\s_+-]+$/.test(trimmed) && SAFE_SVG_STYLE_PROPS.has(prop);
+}
+
+function normalizeDiagramSvg(svg: DomElementLike, svgIndex: number): void {
+	const allSvgNodes = [svg, ...toArray(svg.querySelectorAll("*"))];
+
+	// 1. Extract safe presentation properties from inline `style` into attributes BEFORE `style` is stripped
+	for (const node of allSvgNodes) {
+		const styleRaw = node.getAttribute("style");
+		if (!styleRaw) continue;
+		for (const decl of styleRaw.split(";")) {
+			const colonIdx = decl.indexOf(":");
+			if (colonIdx === -1) continue;
+			const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+			if (!SAFE_SVG_STYLE_PROPS.has(prop)) continue;
+			const val = decl
+				.slice(colonIdx + 1)
+				.replace(/\s*!important\s*$/i, "")
+				.trim();
+			if (isSafeSvgPresentationValue(prop, val)) {
+				node.setAttribute(prop, val);
+			}
+		}
+	}
+
+	// 2. Scope-prefix internal `id` attributes and rewrite matching `url(#...)`, `href="#..."`, `xlink:href="#..."`
+	const idMap = new Map<string, string>();
+	const usedIds = new Set<string>();
+	for (const node of allSvgNodes) {
+		const rawId = (node.getAttribute("id") || "").trim();
+		if (!rawId) continue;
+		if (/^cf-svg-\d+-[a-zA-Z0-9_-]+$/.test(rawId)) {
+			// Already scoped on a previous pass (idempotent)
+			idMap.set(rawId, rawId);
+			usedIds.add(rawId);
+			continue;
+		}
+		const safeBase = rawId.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/-{2,}/g, "-").replace(/^-|-$/g, "");
+		if (!safeBase) continue;
+		let scoped = `cf-svg-${svgIndex}-${safeBase}`;
+		let suffix = 2;
+		while (usedIds.has(scoped)) {
+			scoped = `cf-svg-${svgIndex}-${safeBase}-${suffix++}`;
+		}
+		usedIds.add(scoped);
+		idMap.set(rawId, scoped);
+		node.setAttribute("id", scoped);
+	}
+
+	if (idMap.size === 0) return;
+
+	for (const node of allSvgNodes) {
+		for (const attr of toArray(node.attributes)) {
+			const lower = attr.name.toLowerCase();
+			const val = attr.value;
+			if (!val) continue;
+
+			if ((lower === "href" || lower === "xlink:href") && val.trim().startsWith("#")) {
+				const refId = val.trim().slice(1);
+				const mapped = idMap.get(refId);
+				if (mapped && mapped !== refId) {
+					node.setAttribute(attr.name, `#${mapped}`);
+				}
+				continue;
+			}
+
+			if (val.includes("url(")) {
+				const replaced = val.replace(/url\(\s*(['"]?)#([^)'"\s]+)\1\s*\)/gi, (full, _q, refId: string) => {
+					const mapped = idMap.get(refId);
+					return mapped ? `url(#${mapped})` : full;
+				});
+				if (replaced !== val) {
+					node.setAttribute(attr.name, replaced);
+				}
+			}
+		}
+	}
+}
+
+function cleanMathContainer(container: DomElementLike): void {
+	if (!container.parentNode || !isElement(container.parentNode)) return;
+	const math = container.querySelector("math");
+	if (!math) return;
+
+	// Remove TeX / XML annotations so raw LaTeX doesn't render alongside MathML
+	for (const desc of toArray(math.querySelectorAll("*"))) {
+		const dt = tagOf(desc);
+		if (dt === "annotation" || dt === "annotation-xml") {
+			desc.remove();
+		}
+	}
+
+	const isDisplay =
+		hasClass(container, "katex-display") ||
+		hasClass(container, "MathJax_Display") ||
+		(isElement(container.parentNode) &&
+			(hasClass(container.parentNode, "katex-display") || hasClass(container.parentNode, "MathJax_Display")));
+	if (isDisplay && !math.getAttribute("display")) {
+		math.setAttribute("display", "block");
+	}
+
+	// Remove duplicate visual layers (.katex-html, MathJax preview/chtml spans) and keep clean <math>
+	container.parentNode.insertBefore(math, container);
+	container.remove();
+}
+
+function hoistCodeBlockLanguages(doc: DomDocumentLike, body: DomElementLike): void {
+	for (const pre of toArray(body.querySelectorAll("pre"))) {
+		let code = pre.querySelector("code");
+		let lang =
+			extractLanguageFromElement(code) ||
+			extractLanguageFromElement(pre);
+
+		if (!lang) {
+			let ancestor = pre.parentNode;
+			let depth = 0;
+			while (ancestor && isElement(ancestor) && ancestor !== body && depth < 3) {
+				const at = tagOf(ancestor);
+				if (at === "div" || at === "figure" || at === "section") {
+					const found = extractLanguageFromElement(ancestor);
+					if (found) {
+						lang = found;
+						break;
+					}
+				}
+				ancestor = ancestor.parentNode;
+				depth++;
+			}
+		}
+
+		if (!lang) continue;
+
+		if (!code) {
+			// Wrap bare `<pre>` children in `<code>` so hoisted `language-*` lives cleanly on `<code>`
+			code = doc.createElement("code");
+			for (const child of toArray(pre.childNodes)) {
+				code.appendChild(child);
+			}
+			pre.appendChild(code);
+		}
+
+		const existingClasses = (code.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+		if (!existingClasses.some((c) => CODE_LANG_CLASS_RE.test(c))) {
+			existingClasses.push(`language-${lang}`);
+			code.setAttribute("class", existingClasses.join(" "));
+		}
+	}
+}
+
+function normalizeTableCellAlignments(body: DomElementLike): void {
+	for (const cell of toArray(body.querySelectorAll("td, th"))) {
+		let alignment: "left" | "center" | "right" | null = null;
+
+		const existingDataAlign = (cell.getAttribute("data-align") || "").trim().toLowerCase();
+		if (existingDataAlign === "left" || existingDataAlign === "center" || existingDataAlign === "right") {
+			alignment = existingDataAlign;
+		}
+
+		const alignAttr = (cell.getAttribute("align") || "").trim().toLowerCase();
+		if (alignAttr === "left" || alignAttr === "center" || alignAttr === "right") {
+			alignment = alignAttr;
+		}
+
+		const styleRaw = cell.getAttribute("style");
+		if (styleRaw) {
+			const match = styleRaw.match(/(?:^|;)\s*text-align\s*:\s*(left|center|right)\b/i);
+			if (match?.[1]) {
+				const normalized = match[1].toLowerCase();
+				if (normalized === "left" || normalized === "center" || normalized === "right") {
+					alignment = normalized;
+				}
+			}
+		}
+
+		if (alignment) {
+			cell.setAttribute("data-align", alignment);
+		}
+	}
+}
+
+function safeDecodeFragment(raw: string): string {
+	try {
+		return decodeURIComponent(raw);
+	} catch {
+		return raw;
+	}
+}
+
+function preserveFootnotesAndAnchors(body: DomElementLike): void {
+	const referencedIds = new Set<string>();
+	const anchors = toArray(body.querySelectorAll("a"));
+
+	for (const a of anchors) {
+		const href = (a.getAttribute("href") || "").trim();
+		if (href.startsWith("#") && href.length > 1) {
+			const rawFrag = href.slice(1).trim();
+			if (rawFrag) {
+				referencedIds.add(rawFrag);
+				const decoded = safeDecodeFragment(rawFrag);
+				if (decoded) referencedIds.add(decoded);
+			}
+		}
+	}
+
+	const idMap = new Map<string, string>();
+	const usedAnchorIds = new Set<string>();
+
+	for (const el of toArray(body.querySelectorAll("[id]"))) {
+		if (tagOf(el) === "svg" || isInsideTag(el, "svg")) continue;
+		const rawId = (el.getAttribute("id") || "").trim();
+		if (!rawId) continue;
+
+		if (/^cf-anchor-[a-zA-Z0-9_-]+$/.test(rawId)) {
+			idMap.set(rawId, rawId);
+			usedAnchorIds.add(rawId);
+			continue;
+		}
+		if (/^cf-(?:h|svg)-[a-zA-Z0-9_-]+$/.test(rawId)) {
+			continue;
+		}
+
+		if (!referencedIds.has(rawId) && !FOOTNOTE_ID_RE.test(rawId)) {
+			continue;
+		}
+
+		const safeBase = rawId.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/-{2,}/g, "-").replace(/^-|-$/g, "");
+		if (!safeBase) continue;
+
+		let scopedId = `cf-anchor-${safeBase}`;
+		let suffix = 2;
+		while (usedAnchorIds.has(scopedId)) {
+			scopedId = `cf-anchor-${safeBase}-${suffix++}`;
+		}
+		usedAnchorIds.add(scopedId);
+		idMap.set(rawId, scopedId);
+		el.setAttribute("id", scopedId);
+	}
+
+	for (const a of anchors) {
+		const href = (a.getAttribute("href") || "").trim();
+		if (!href) continue;
+
+		if (href.startsWith("#")) {
+			const rawFrag = href.slice(1).trim();
+			const decodedFrag = safeDecodeFragment(rawFrag);
+			const mapped = idMap.get(rawFrag) || idMap.get(decodedFrag);
+			if (mapped) {
+				a.setAttribute("href", `#${mapped}`);
+			} else if (SAFE_SCOPED_ID_RE.test(rawFrag)) {
+				a.setAttribute("href", `#${rawFrag}`);
+			}
+			// Never open in-page anchors in a new tab
+			a.removeAttribute("target");
+			a.removeAttribute("rel");
+		} else if (/^mailto:/i.test(href)) {
+			// Keep mailto: links intact without target="_blank"
+			a.removeAttribute("target");
+			a.removeAttribute("rel");
+		}
+	}
+}
+
+function findLeadingDuplicateHeading(body: DomElementLike): DomElementLike | null {
+	let current: DomElementLike = body;
+	for (let depth = 0; depth < 8; depth++) {
+		const childNodes = toArray(current.childNodes);
+		let firstMeaningful: DomElementLike | null = null;
+		for (const node of childNodes) {
+			if (node.nodeType === TEXT_NODE) {
+				if ((node.textContent || "").trim().length > 0) {
+					return null;
+				}
+				continue;
+			}
+			if (isElement(node)) {
+				const meaningful =
+					(node.textContent || "").trim().length > 0 ||
+					Boolean(node.querySelector("img, svg, pre, table, math"));
+				if (meaningful) {
+					firstMeaningful = node;
+					break;
+				}
+			}
+		}
+
+		if (!firstMeaningful) return null;
+		const tag = tagOf(firstMeaningful);
+		if (tag === "h1" || tag === "h2") {
+			return firstMeaningful;
+		}
+		if (HEADING_WRAPPER_TAGS.has(tag)) {
+			current = firstMeaningful;
+			continue;
+		}
+		return null;
+	}
+	return null;
 }
 
 /**
@@ -890,6 +1658,22 @@ export function normalizeArticleDocument(
 		noscript.remove();
 	}
 
+	// 1.5 Convert Markdown task list checkboxes (<input type="checkbox"> inside <li>) BEFORE removing <input>
+	for (const input of toArray(body.querySelectorAll("input"))) {
+		const type = (input.getAttribute("type") || "").trim().toLowerCase();
+		if (type === "checkbox" && isInsideTag(input, "li") && input.parentNode && isElement(input.parentNode)) {
+			const checkedAttr = input.getAttribute("checked");
+			const isChecked =
+				checkedAttr !== null && checkedAttr.trim().toLowerCase() !== "false";
+			const badge = doc.createElement("span");
+			badge.setAttribute("class", "cf-task-checkbox");
+			badge.setAttribute("data-checked", isChecked ? "true" : "false");
+			badge.setAttribute("aria-label", isChecked ? "已完成" : "未完成");
+			input.parentNode.insertBefore(badge, input);
+			input.remove();
+		}
+	}
+
 	// 2. Remove dangerous tags
 	for (const el of toArray(body.querySelectorAll("*"))) {
 		if (DANGEROUS_TAGS.has(tagOf(el))) {
@@ -897,18 +1681,46 @@ export function normalizeArticleDocument(
 		}
 	}
 
-	// 3. Convert safe <iframe> embeds into clean bookmark cards instead of leaving blank holes
+	// 2.5 Clean KaTeX / MathJax containers BEFORE stripping classes/styles/aria-hidden:
+	//     Keep clean <math> and remove duplicate visual layers (.katex-html) and TeX <annotation>s.
+	for (const el of toArray(body.querySelectorAll("*"))) {
+		if (!el.parentNode) continue;
+		const tag = tagOf(el);
+		if (
+			hasClass(el, "katex-display") ||
+			hasClass(el, "katex") ||
+			hasClass(el, "MathJax_Display") ||
+			hasClass(el, "MathJax") ||
+			tag === "mjx-container"
+		) {
+			cleanMathContainer(el);
+		}
+	}
+
+	// 3. Convert safe <iframe> embeds (including protocol-relative //...) into clean bookmark/preview cards
 	for (const iframe of toArray(body.querySelectorAll("iframe"))) {
-		const rawSrc = (iframe.getAttribute("src") || iframe.getAttribute("data-src") || "").trim();
+		let rawSrc = (iframe.getAttribute("src") || iframe.getAttribute("data-src") || "").trim();
+		if (rawSrc.startsWith("//")) {
+			rawSrc = `https:${rawSrc}`;
+		}
 		if (rawSrc && /^https?:\/\//i.test(rawSrc) && iframe.parentNode && isElement(iframe.parentNode)) {
+			const embed = normalizeEmbedInfo(rawSrc, iframe.getAttribute("title"));
 			const card = doc.createElement("div");
 			card.setAttribute("class", "article-embed-card");
-			card.setAttribute("data-embed-url", rawSrc);
+			card.setAttribute("data-embed-url", embed.targetUrl);
+			if (embed.thumbUrl) {
+				card.setAttribute("data-thumb", embed.thumbUrl);
+				const thumb = doc.createElement("img");
+				thumb.setAttribute("class", "article-embed-thumb");
+				thumb.setAttribute("src", embed.thumbUrl);
+				thumb.setAttribute("alt", embed.altText);
+				card.appendChild(thumb);
+			}
 			const link = doc.createElement("a");
-			link.setAttribute("href", rawSrc);
+			link.setAttribute("href", embed.targetUrl);
 			link.setAttribute("target", "_blank");
 			link.setAttribute("rel", "noopener noreferrer nofollow");
-			link.textContent = `↗ 打开${describeEmbedUrl(rawSrc)}`;
+			link.textContent = embed.label;
 			card.appendChild(link);
 			iframe.parentNode.insertBefore(card, iframe);
 		}
@@ -926,7 +1738,7 @@ export function normalizeArticleDocument(
 		}
 	}
 
-	// 5. Unwrap <picture> after falling back to best <source srcset> only if <img> still lacks a valid src
+	// 5. Unwrap <picture> after falling back to best <source srcset> if <img> lacks a valid src or is low-res
 	for (const picture of toArray(body.querySelectorAll("picture"))) {
 		const img = picture.querySelector("img");
 		if (img) {
@@ -935,6 +1747,12 @@ export function normalizeArticleDocument(
 				const best = pickBestSourceUrlFromPicture(picture);
 				if (best) {
 					img.setAttribute("src", best);
+					rescuedImages.add(img);
+				}
+			} else if (currentSrc && !isInternalProxyOrCidSrc(currentSrc) && isLowResOrThumbnailUrl(currentSrc)) {
+				const bestCandidate = pickBestSourceCandidateFromPicture(picture);
+				if (bestCandidate && isHigherResCandidate(bestCandidate, currentSrc)) {
+					img.setAttribute("src", bestCandidate.url);
 					rescuedImages.add(img);
 				}
 			}
@@ -954,7 +1772,7 @@ export function normalizeArticleDocument(
 		}
 	}
 
-	// 5b. Finalize <img>: filter tracking pixels & unrescued placeholders, resolve baseUrl, set attributes
+	// 5b. Finalize <img>: filter tracking pixels & unrescued placeholders, extract data-* dimensions, resolve baseUrl
 	for (const img of toArray(body.querySelectorAll("img"))) {
 		const wasRescued = rescuedImages.has(img);
 		const inlineStyle = img.getAttribute("style");
@@ -965,9 +1783,13 @@ export function normalizeArticleDocument(
 
 		const rawSrc = (img.getAttribute("src") || "").trim();
 		const finalSrc = options.baseUrl ? resolveImgSrcWithBase(rawSrc, options.baseUrl) : resolveImgSrcWithBase(rawSrc, null);
-		const w = parsePixelSize(img.getAttribute("width"));
-		const h = parsePixelSize(img.getAttribute("height"));
-		const isTinyPixelPair = w !== null && w <= 2 && h !== null && h <= 2;
+		const origW = parsePixelSize(img.getAttribute("width"));
+		const origH = parsePixelSize(img.getAttribute("height"));
+		const extractedDims =
+			origW === null || origW <= 2 || origH === null || origH <= 2 ? extractImageDataDimensions(img) : null;
+		const w = extractedDims ? extractedDims.width : origW;
+		const h = extractedDims ? extractedDims.height : origH;
+		const isTinyPixelPair = !extractedDims && origW !== null && origW <= 2 && origH !== null && origH <= 2;
 
 		if (!finalSrc || isPlaceholderImageSrc(finalSrc) || (!wasRescued && isTinyPixelPair)) {
 			img.remove();
@@ -978,12 +1800,13 @@ export function normalizeArticleDocument(
 		img.removeAttribute("srcset");
 		img.removeAttribute("sizes");
 
+		const isEmbedThumb = hasClass(img, "article-embed-thumb");
 		const alt = (img.getAttribute("alt") || "").trim();
 		const isTinyDimension = !isTinyPixelPair && ((w !== null && w <= 48) || (h !== null && h <= 48));
 		const isInlinePattern = INLINE_IMAGE_URL_PATTERNS.some((re) => re.test(finalSrc));
 		const isEmojiAlt = alt.length > 0 && alt.length <= 4 && /^[\p{Emoji}\p{Extended_Pictographic}]+$/u.test(alt);
 
-		const isInline = isTinyDimension || isInlinePattern || isEmojiAlt;
+		const isInline = !isEmbedThumb && (isTinyDimension || isInlinePattern || isEmojiAlt);
 		if (isInline) {
 			img.setAttribute("data-inline", "true");
 		}
@@ -1002,7 +1825,23 @@ export function normalizeArticleDocument(
 		img.setAttribute("referrerpolicy", "no-referrer");
 	}
 
-	// 6. Filter decorative/oversized UI <svg> icons; keep diagram SVGs constrained
+	// 5c. Remove hidden non-image containers BEFORE stripping `style` (prevents hidden preheader/mso-hide text leaks)
+	for (const el of toArray(body.querySelectorAll("*"))) {
+		if (!el.parentNode) continue;
+		const tag = tagOf(el);
+		if (tag === "img" || tag === "picture" || tag === "noscript" || tag === "svg" || tag === "math") continue;
+		if (isInsideTag(el, "svg") || isInsideTag(el, "math")) continue;
+		// Never strip WeChat's main article wrapper `#js_content` which ships with `visibility: hidden`
+		if ((el.getAttribute("id") || "").trim() === "js_content") continue;
+		if (el.querySelector("img, picture, noscript, math")) continue;
+
+		if (hasBooleanAttr(el, "hidden") || hasHiddenNonImageInlineStyle(el.getAttribute("style"))) {
+			el.remove();
+		}
+	}
+
+	// 6. Filter decorative/oversized UI <svg> icons; preserve & scope diagram SVGs
+	let diagramSvgIndex = 0;
 	for (const svg of toArray(body.querySelectorAll("svg"))) {
 		let insideHeadingOrLink = false;
 		let p = svg.parentNode;
@@ -1031,14 +1870,19 @@ export function normalizeArticleDocument(
 		}
 		if ((w !== null && w <= 40) || (h !== null && h <= 40)) {
 			svg.setAttribute("class", "article-inline-svg");
+			continue;
 		}
+
+		// Retained non-tiny diagram SVG: extract safe presentation styles & scope internal IDs
+		normalizeDiagramSvg(svg, diagramSvgIndex);
+		diagramSvgIndex++;
 	}
 
 	// 7. Collapse code highlight tables and unwrap layout tables (innermost first)
 	const tables = toArray(body.querySelectorAll("table")).reverse();
 	for (const table of tables) {
 		if (!table.parentNode) continue;
-		if (tryCollapseCodeHighlightTable(table)) continue;
+		if (tryCollapseCodeHighlightTable(doc, table)) continue;
 		if (isLayoutTable(table)) {
 			unwrapLayoutTable(doc, table);
 			continue;
@@ -1053,6 +1897,15 @@ export function normalizeArticleDocument(
 		}
 	}
 
+	// 7.5 Normalize table cell text alignment (align / text-align) -> data-align BEFORE stripping align/style
+	normalizeTableCellAlignments(body);
+
+	// 7.6 Hoist code language from outer wrappers / data-lang onto <code> BEFORE stripping classes/attributes
+	hoistCodeBlockLanguages(doc, body);
+
+	// 7.7 Preserve & scope footnotes and in-page anchors BEFORE Step 9 strips arbitrary IDs
+	preserveFootnotesAndAnchors(body);
+
 	// 8. Unwrap legacy <font> and <center> tags
 	for (const legacy of toArray(body.querySelectorAll("font, center"))) {
 		unwrapElement(legacy);
@@ -1061,9 +1914,35 @@ export function normalizeArticleDocument(
 	// 9. Strip polluting classes, inline styles, event handlers, and legacy presentation attributes
 	for (const el of toArray(body.querySelectorAll("*"))) {
 		const tag = tagOf(el);
+		const insideSvg = tag === "svg" || isInsideTag(el, "svg");
 		const attrs = toArray(el.attributes);
 		for (const attr of attrs) {
 			const lower = attr.name.toLowerCase();
+			if (lower === "id" && SAFE_SCOPED_ID_RE.test(attr.value.trim())) {
+				continue;
+			}
+			if (lower === "dir") {
+				const normalizedDir = attr.value.trim().toLowerCase();
+				if (VALID_DIR_VALUES.has(normalizedDir)) {
+					el.setAttribute("dir", normalizedDir);
+				} else {
+					el.removeAttribute(attr.name);
+				}
+				continue;
+			}
+			if (lower === "lang") {
+				const trimmedLang = attr.value.trim();
+				if (trimmedLang.length <= 35 && VALID_BCP47_LANG_RE.test(trimmedLang)) {
+					el.setAttribute("lang", trimmedLang);
+				} else {
+					el.removeAttribute(attr.name);
+				}
+				continue;
+			}
+			if ((lower === "href" || lower === "src" || lower === "xlink:href") && /^\s*(?:javascript|vbscript|data:text\/html):/i.test(attr.value)) {
+				el.removeAttribute(attr.name);
+				continue;
+			}
 			if (lower.startsWith("on") || PRESENTATION_ATTRS.has(lower)) {
 				el.removeAttribute(attr.name);
 				continue;
@@ -1074,7 +1953,7 @@ export function normalizeArticleDocument(
 					.filter((c) => {
 						if (!c) return false;
 						if (ALLOWED_INTERNAL_CLASSES.has(c)) return true;
-						if ((tag === "code" || tag === "pre") && /^(?:language|lang)-[a-z0-9_+-]+$/i.test(c)) return true;
+						if ((tag === "code" || tag === "pre") && CODE_LANG_CLASS_RE.test(c)) return true;
 						return false;
 					});
 				if (kept.length > 0) {
@@ -1084,8 +1963,8 @@ export function normalizeArticleDocument(
 				}
 				continue;
 			}
-			if ((lower === "width" || lower === "height") && tag !== "svg" && tag !== "video") {
-				// Keep validated numeric width/height pairs on non-inline images (set in step 5) to prevent CLS
+			if ((lower === "width" || lower === "height") && !insideSvg && tag !== "video") {
+				// Keep validated numeric width/height pairs on non-inline images (set in step 5b) to prevent CLS
 				if (
 					tag === "img" &&
 					el.getAttribute("data-inline") !== "true" &&
@@ -1097,7 +1976,7 @@ export function normalizeArticleDocument(
 				el.removeAttribute(attr.name);
 				continue;
 			}
-			if (lower.startsWith("data-") && !["data-original-src", "data-inline", "data-t-id", "data-embed-url"].includes(lower)) {
+			if (lower.startsWith("data-") && !ALLOWED_DATA_ATTRS.has(lower)) {
 				el.removeAttribute(attr.name);
 				continue;
 			}
@@ -1133,9 +2012,10 @@ export function normalizeArticleDocument(
 	}
 	if (inlineRun.length > 0) flushInlineRun(null);
 
-	// 10. Convert <br><br> pseudo-paragraphs inside <p>/<div> into proper <p> blocks
+	// 10. Convert <br><br> pseudo-paragraphs inside <p>/<div> into proper <p> blocks (skipping <pre> subtrees)
 	for (const block of toArray(body.querySelectorAll("p, div"))) {
 		if (!block.parentNode) continue;
+		if (isInsideTag(block, "pre")) continue;
 		if (hasClass(block, "article-table-wrap") || hasClass(block, "article-embed-card")) continue;
 		splitDoubleBrIntoParagraphs(doc, block);
 	}
@@ -1145,40 +2025,54 @@ export function normalizeArticleDocument(
 		trimEdgeBreaks(block);
 	}
 
-	// 12. Remove duplicate leading <h1>/<h2> that repeats the article title
+	// 12. Remove duplicate leading <h1>/<h2> that repeats the article title (descending through wrapper containers)
 	if (options.articleTitle) {
 		const normTitle = normalizeComparableTitle(options.articleTitle);
 		if (normTitle.length >= 4) {
-			const firstMeaningful = toArray(body.children).find(
-				(c) => (c.textContent || "").trim().length > 0 || Boolean(c.querySelector("img, svg, pre, table")),
-			);
-			if (firstMeaningful) {
-				const firstTag = tagOf(firstMeaningful);
-				if (firstTag === "h1" || firstTag === "h2") {
-					const headingText = normalizeComparableTitle(firstMeaningful.textContent || "");
-					if (headingText && (headingText === normTitle || normTitle.includes(headingText) && headingText.length >= normTitle.length * 0.75)) {
-						firstMeaningful.remove();
-					}
+			const leadingHeading = findLeadingDuplicateHeading(body);
+			if (leadingHeading) {
+				const headingText = normalizeComparableTitle(leadingHeading.textContent || "");
+				if (
+					headingText &&
+					(headingText === normTitle ||
+						(normTitle.includes(headingText) && headingText.length >= normTitle.length * 0.75))
+				) {
+					leadingHeading.remove();
 				}
 			}
 		}
 	}
 
-	// 13. Remove empty containers (bottom-up so nested empties collapse cleanly)
+	// 13. Remove empty containers (bottom-up so nested empties collapse cleanly, skipping <pre> subtrees)
 	for (const el of toArray(body.querySelectorAll("*")).reverse()) {
 		if (el.parentNode && isEmptySemanticContainer(el)) {
 			el.remove();
 		}
 	}
 
-	// 14. Assign deterministic, safe section IDs to non-empty h2/h3 headings for long-article TOC navigation
+	// 14. Assign deterministic, safe section IDs to non-empty h1-h4 headings for dynamic TOC navigation
 	let headingIndex = 0;
-	for (const heading of toArray(body.querySelectorAll("h2, h3"))) {
+	for (const heading of toArray(body.querySelectorAll("h1, h2, h3, h4"))) {
 		const text = (heading.textContent || "").replace(/\s+/g, " ").trim();
 		if (!text) continue;
+		const existingId = (heading.getAttribute("id") || "").trim();
+		if (/^cf-anchor-[a-zA-Z0-9_-]+$/.test(existingId)) {
+			// Keep existing in-page anchor target ID so internal links AND TOC both work
+			continue;
+		}
 		heading.setAttribute("id", `cf-h-${headingIndex}`);
 		headingIndex++;
 	}
+}
+
+function isSafeInlineImageSrc(src: string): boolean {
+	const trimmed = src.trim();
+	if (!trimmed) return false;
+	return (
+		/^https?:\/\//i.test(trimmed) ||
+		isInternalProxyOrCidSrc(trimmed) ||
+		/^data:image\//i.test(trimmed)
+	);
 }
 
 function serializeInlineChildren(
@@ -1194,8 +2088,25 @@ function serializeInlineChildren(
 		if (!isElement(node)) return "";
 		const tag = tagOf(node);
 
-		if (tag === "br") return " ";
-		if (tag === "img" || tag === "svg" || tag === "script" || tag === "style") return "";
+		if (tag === "br") {
+			hasMarkup = true;
+			return "<br/>";
+		}
+		if (tag === "img") {
+			if (node.getAttribute("data-inline") === "true") {
+				const src = (node.getAttribute("src") || "").trim();
+				if (isSafeInlineImageSrc(src)) {
+					const alt = (node.getAttribute("alt") || "").trim();
+					if (!inlineMap.inlineImages) inlineMap.inlineImages = [];
+					const idx = inlineMap.inlineImages.length;
+					inlineMap.inlineImages.push({ src, alt });
+					hasMarkup = true;
+					return `<img${idx}/>`;
+				}
+			}
+			return "";
+		}
+		if (tag === "svg" || tag === "script" || tag === "style") return "";
 
 		if (tag === "code" || tag === "kbd") {
 			const codeText = (node.textContent || "").trim();
@@ -1231,6 +2142,34 @@ function serializeInlineChildren(
 			if (!inner.trim()) return "";
 			hasMarkup = true;
 			return `<i>${inner}</i>`;
+		}
+
+		if (tag === "sup") {
+			const inner = toArray(node.childNodes).map(walk).join("");
+			if (!inner.trim()) return "";
+			hasMarkup = true;
+			return `<sup>${inner}</sup>`;
+		}
+
+		if (tag === "sub") {
+			const inner = toArray(node.childNodes).map(walk).join("");
+			if (!inner.trim()) return "";
+			hasMarkup = true;
+			return `<sub>${inner}</sub>`;
+		}
+
+		if (tag === "del" || tag === "s" || tag === "strike") {
+			const inner = toArray(node.childNodes).map(walk).join("");
+			if (!inner.trim()) return "";
+			hasMarkup = true;
+			return `<del>${inner}</del>`;
+		}
+
+		if (tag === "mark") {
+			const inner = toArray(node.childNodes).map(walk).join("");
+			if (!inner.trim()) return "";
+			hasMarkup = true;
+			return `<mark>${inner}</mark>`;
 		}
 
 		return toArray(node.childNodes).map(walk).join("");
@@ -1280,12 +2219,16 @@ export function indexTranslatableBlocks(doc: DomDocumentLike): TranslatableBlock
 		const plainText = (el.textContent || "").replace(/\s+/g, " ").trim();
 		if (plainText.length < 2 || isPureNonTranslatableText(plainText)) return;
 
-		const inlineMap: BlockInlineMap = { codes: [], links: [] };
+		const inlineMap: BlockInlineMap = { codes: [], links: [], inlineImages: [] };
 		const { tagged, hasMarkup } = serializeInlineChildren(el, inlineMap);
 		if (!tagged || isPureNonTranslatableText(plainText)) return;
 
-		// Skip blocks whose entire content is just inline code tokens with no prose
-		const withoutCodePlaceholders = tagged.replace(/<c\d+\/>/g, "").replace(/<\/?[abi]\d*>/g, "").trim();
+		// Skip blocks whose entire content is just inline code/image tokens with no prose
+		const withoutCodePlaceholders = tagged
+			.replace(/<(?:c|img)\d+\/>/g, "")
+			.replace(/<br\/>/g, " ")
+			.replace(/<\/?(?:a\d+|b|i|sup|sub|del|mark)>/g, "")
+			.trim();
 		if (withoutCodePlaceholders.length < 2 || isPureNonTranslatableText(withoutCodePlaceholders)) return;
 
 		const id = `b${blocks.length}`;
@@ -1398,7 +2341,8 @@ export function needsBlockTranslation(plainText: string, targetLanguage = "zh-CN
 
 /**
  * Safely hydrates LLM translated text containing our inline placeholders
- * (`<c0/>`, `<a0>...</a0>`, `<b>...</b>`, `<i>...</i>`) into XSS-safe HTML.
+ * (`<c0/>`, `<img0/>`, `<br/>`, `<a0>...</a0>`, `<b>...</b>`, `<i>...</i>`,
+ * `<sup>...</sup>`, `<sub>...</sub>`, `<del>...</del>`, `<mark>...</mark>`) into XSS-safe HTML.
  */
 export function hydrateTranslatedInline(translatedRaw: string, inlineMap: BlockInlineMap): string {
 	let html = escapeHtmlText(translatedRaw.trim());
@@ -1410,19 +2354,37 @@ export function hydrateTranslatedInline(translatedRaw: string, inlineMap: BlockI
 		return `<${item.tag}>${escapeHtmlText(item.text)}</${item.tag}>`;
 	});
 
-	// 2. Restore bold / italic wrappers
+	// 1b. Restore protected inline images / emojis (<img0/> or <img0></img0>)
+	html = html.replace(/&lt;img(\d+)(?:\s*\/&gt;|&gt;&lt;\/img\1&gt;)/gi, (_match, numStr) => {
+		const item = inlineMap.inlineImages?.[Number(numStr)];
+		if (!item || !isSafeInlineImageSrc(item.src)) return "";
+		const altAttr = item.alt ? ` alt="${escapeHtmlText(item.alt)}"` : ' alt=""';
+		return `<img src="${escapeHtmlText(item.src)}"${altAttr} data-inline="true" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
+	});
+
+	// 1c. Restore explicit line breaks (<br/> or <br>)
+	html = html.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
+
+	// 2. Restore inline semantic wrappers (bold, italic, sup, sub, del/s, mark)
 	html = html.replace(/&lt;b&gt;([\s\S]*?)&lt;\/b&gt;/gi, "<strong>$1</strong>");
 	html = html.replace(/&lt;i&gt;([\s\S]*?)&lt;\/i&gt;/gi, "<em>$1</em>");
+	html = html.replace(/&lt;sup&gt;([\s\S]*?)&lt;\/sup&gt;/gi, "<sup>$1</sup>");
+	html = html.replace(/&lt;sub&gt;([\s\S]*?)&lt;\/sub&gt;/gi, "<sub>$1</sub>");
+	html = html.replace(/&lt;(?:del|s)&gt;([\s\S]*?)&lt;\/(?:del|s)&gt;/gi, "<del>$1</del>");
+	html = html.replace(/&lt;mark&gt;([\s\S]*?)&lt;\/mark&gt;/gi, "<mark>$1</mark>");
 
 	// 3. Restore links (<a0>text</a0>) using original validated hrefs
 	html = html.replace(/&lt;a(\d+)&gt;([\s\S]*?)&lt;\/a\1&gt;/gi, (_match, numStr, inner) => {
 		const link = inlineMap.links[Number(numStr)];
 		if (!link || !isSafeLinkHref(link.href)) return inner;
+		if (link.href.startsWith("#") || /^mailto:/i.test(link.href)) {
+			return `<a href="${escapeHtmlText(link.href)}">${inner}</a>`;
+		}
 		return `<a href="${escapeHtmlText(link.href)}" target="_blank" rel="noopener noreferrer nofollow">${inner}</a>`;
 	});
 
 	// 4. Clean up any stray/unmatched placeholder markers the model may have emitted
-	html = html.replace(/&lt;\/?(?:a\d+|c\d+|b|i)\s*\/?&gt;/gi, "");
+	html = html.replace(/&lt;\/?(?:a\d+|c\d+|img\d+|b|i|sup|sub|del|s|mark)\s*\/?&gt;/gi, "");
 
 	return html.trim();
 }
