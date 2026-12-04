@@ -18,7 +18,6 @@ import {
 	refreshFeed,
 } from "../services/rss-fetcher";
 import { getAppSettings } from "../services/settings";
-import { INBOX_VISIBLE_SQL } from "./articles";
 
 const VALID_TIERS = new Set<string>(["core", "normal", "filter"]);
 function isValidTier(val: unknown): val is FeedTier {
@@ -32,16 +31,100 @@ export function isFastNewsFolderName(folderName: string | null | undefined): boo
 	return FAST_NEWS_FOLDER_PATTERN.test(folderName);
 }
 
+export interface FeedUnreadRow {
+	feed_id: string;
+	raw_unread: number;
+	high_score_unread: number;
+}
+
+export interface FeedScalarStats {
+	total: number;
+	starred: number;
+	latest_fetched_at: number;
+}
+
+/**
+ * Merges pre-aggregated per-feed unread counts into feed rows and derives inbox counters
+ * without correlated subqueries.
+ */
+export function mergeFeedsWithUnreadCounts(
+	feeds: Feed[],
+	unreadRows: FeedUnreadRow[],
+	stats: FeedScalarStats,
+): {
+	feeds: Feed[];
+	counts: {
+		total: number;
+		unread: number;
+		starred: number;
+		high_score_unread: number;
+		newsletter_unread: number;
+		latest_fetched_at: number;
+	};
+} {
+	const unreadMap = new Map<string, FeedUnreadRow>();
+	for (const row of unreadRows) {
+		unreadMap.set(row.feed_id, row);
+	}
+
+	let unread = 0;
+	let highScoreUnreadTotal = 0;
+	let newsletterUnread = 0;
+
+	const enrichedFeeds = feeds.map((feed) => {
+		const row = unreadMap.get(feed.id);
+		const rawUnread = Number(row?.raw_unread ?? 0);
+		const highScoreUnread = Number(row?.high_score_unread ?? 0);
+		const unreadCount = feed.tier === "filter" ? highScoreUnread : rawUnread;
+
+		unread += unreadCount;
+		highScoreUnreadTotal += highScoreUnread;
+		if (feed.type === "newsletter") {
+			newsletterUnread += rawUnread;
+		}
+
+		return {
+			...feed,
+			unread_count: unreadCount,
+		};
+	});
+
+	return {
+		feeds: enrichedFeeds,
+		counts: {
+			total: Number(stats.total ?? 0),
+			unread,
+			starred: Number(stats.starred ?? 0),
+			high_score_unread: highScoreUnreadTotal,
+			newsletter_unread: newsletterUnread,
+			latest_fetched_at: Number(stats.latest_fetched_at ?? 0),
+		},
+	};
+}
+
 export const feedsRoutes = new Hono<{ Bindings: Env }>()
 	.get("/folders", async (c) => {
 		const { results } = await c.env.DB.prepare(
 			`SELECT fo.*,
-				COALESCE((
-					SELECT COUNT(*) FROM articles a
-					JOIN feeds f ON f.id = a.feed_id
-					WHERE f.folder_id = fo.id AND a.is_read = 0 AND ${INBOX_VISIBLE_SQL}
-				), 0) AS unread_count
+				COALESCE(agg.unread_count, 0) AS unread_count
 			 FROM folders fo
+			 LEFT JOIN (
+				SELECT
+					f.folder_id,
+					SUM(CASE WHEN f.tier != 'filter' THEN u.raw_unread ELSE u.high_score_unread END) AS unread_count
+				FROM feeds f
+				JOIN (
+					SELECT
+						feed_id,
+						COUNT(*) AS raw_unread,
+						SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
+					FROM articles
+					WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0
+					GROUP BY feed_id
+				) u ON u.feed_id = f.id
+				WHERE f.folder_id IS NOT NULL
+				GROUP BY f.folder_id
+			 ) agg ON agg.folder_id = fo.id
 			 ORDER BY fo.sort_order ASC, fo.name ASC`,
 		).all<Folder>();
 		return c.json({ folders: results });
@@ -137,51 +220,38 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		return c.json({ ok: true });
 	})
 	.get("/feeds", async (c) => {
-		const { results } = await c.env.DB.prepare(
-			`SELECT f.*,
-				COALESCE((
-					SELECT COUNT(*) FROM articles a
-					WHERE a.feed_id = f.id AND a.is_read = 0 AND ${INBOX_VISIBLE_SQL}
-				), 0) AS unread_count
-			 FROM feeds f
-			 ORDER BY f.type ASC, CASE f.tier WHEN 'core' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, f.title COLLATE NOCASE ASC`,
-		).all<Feed>();
+		const [feedsRes, unreadRes, totalRes, starredRes, latestRes] = await c.env.DB.batch([
+			c.env.DB.prepare(
+				`SELECT * FROM feeds
+				 ORDER BY type ASC, CASE tier WHEN 'core' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, title COLLATE NOCASE ASC`,
+			),
+			c.env.DB.prepare(
+				`SELECT
+					feed_id,
+					COUNT(*) AS raw_unread,
+					SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
+				 FROM articles
+				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0
+				 GROUP BY feed_id`,
+			),
+			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0"),
+			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_starred = 1 AND is_muted = 0"),
+			c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles"),
+		]);
 
-		const stats = await c.env.DB.prepare(
-			`SELECT
-				COUNT(*) AS total,
-				SUM(CASE WHEN a.is_read = 0 AND ${INBOX_VISIBLE_SQL} THEN 1 ELSE 0 END) AS unread,
-				SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred,
-				SUM(CASE WHEN a.is_read = 0 AND a.is_muted = 0 AND a.is_disliked = 0 AND (a.ai_score >= 4 OR a.is_boosted = 1) THEN 1 ELSE 0 END) AS high_score_unread,
-				COALESCE(MAX(a.fetched_at), 0) AS latest_fetched_at
-			 FROM articles a
-			 JOIN feeds f ON f.id = a.feed_id
-			 WHERE a.is_muted = 0`,
-		).first<{
-			total: number;
-			unread: number;
-			starred: number;
-			high_score_unread: number;
-			latest_fetched_at: number;
-		}>();
+		const feeds = (feedsRes.results ?? []) as Feed[];
+		const unreadRows = (unreadRes.results ?? []) as FeedUnreadRow[];
+		const total = Number(((totalRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
+		const starred = Number(((starredRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
+		const latest_fetched_at = Number(((latestRes.results?.[0] as { latest?: number } | undefined)?.latest) ?? 0);
 
-		const newsletterUnread = await c.env.DB.prepare(
-			`SELECT COUNT(*) AS cnt FROM articles a
-			 JOIN feeds f ON f.id = a.feed_id
-			 WHERE f.type = 'newsletter' AND a.is_read = 0 AND a.is_muted = 0 AND a.is_disliked = 0`,
-		).first<{ cnt: number }>();
-
-		return c.json({
-			feeds: results,
-			counts: {
-				total: stats?.total ?? 0,
-				unread: stats?.unread ?? 0,
-				starred: stats?.starred ?? 0,
-				high_score_unread: stats?.high_score_unread ?? 0,
-				newsletter_unread: newsletterUnread?.cnt ?? 0,
-				latest_fetched_at: stats?.latest_fetched_at ?? 0,
-			},
-		});
+		return c.json(
+			mergeFeedsWithUnreadCounts(feeds, unreadRows, {
+				total,
+				starred,
+				latest_fetched_at,
+			}),
+		);
 	})
 	.get("/feeds/health", async (c) => {
 		const days = Number(c.req.query("days")) || 30;

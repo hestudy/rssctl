@@ -1,3 +1,4 @@
+import { env } from "cloudflare:test";
 import { parseHTML } from "linkedom";
 import { describe, expect, it } from "vitest";
 import {
@@ -18,8 +19,9 @@ import {
 	isSameSelection,
 	parseRoutePath,
 } from "../src/react-app/lib/navigation";
-import type { ArticleSummary, Feed, FilterRule } from "../src/shared/types";
-import { isFastNewsFolderName } from "../src/worker/routes/feeds";
+import type { ArticleSummary, Feed, FilterRule, Folder } from "../src/shared/types";
+import app from "../src/worker/app";
+import { isFastNewsFolderName, mergeFeedsWithUnreadCounts } from "../src/worker/routes/feeds";
 import { buildSummarySystemPrompt } from "../src/worker/services/ai";
 import { isSafeHttpUrl, signUrl, verifyUrlSignature } from "../src/worker/services/crypto";
 import { evaluateFilterRules, splitKeywords, validateRulePattern } from "../src/worker/services/filter-rules";
@@ -777,5 +779,280 @@ describe("Noise reduction: filter rules, personalized AI prompt, and feed health
 		});
 		expect(great.recommendation).toBe("healthy");
 		expect(great.signal_score).toBeGreaterThanOrEqual(80);
+	});
+});
+
+function makeFeed(overrides: Partial<Feed> & Pick<Feed, "id" | "title">): Feed {
+	return {
+		folder_id: null,
+		type: "rss",
+		feed_url: `https://example.com/${overrides.id}.xml`,
+		site_url: "https://example.com",
+		description: null,
+		icon_url: null,
+		etag: null,
+		last_modified: null,
+		fetch_interval_min: 30,
+		next_fetch_at: 0,
+		last_fetched_at: null,
+		error_count: 0,
+		last_error: null,
+		is_paused: 0,
+		tier: "normal",
+		fulltext_mode: "auto",
+		ai_summary_enabled: 1,
+		auto_translate: 0,
+		created_at: 1000,
+		updated_at: 1000,
+		...overrides,
+	};
+}
+
+describe("Feed and folder unread aggregation", () => {
+	it("merges unread counts by feed tier and computes inbox totals", () => {
+		const feeds: Feed[] = [
+			makeFeed({ id: "feed-core", title: "Core Feed", tier: "core" }),
+			makeFeed({ id: "feed-normal", title: "Normal Feed", tier: "normal" }),
+			makeFeed({ id: "feed-filter", title: "Filter Feed", tier: "filter" }),
+			makeFeed({ id: "feed-news", title: "Newsletter", type: "newsletter", tier: "filter" }),
+			makeFeed({ id: "feed-empty", title: "Empty Feed", tier: "normal" }),
+		];
+
+		const merged = mergeFeedsWithUnreadCounts(
+			feeds,
+			[
+				{ feed_id: "feed-core", raw_unread: 5, high_score_unread: 2 },
+				{ feed_id: "feed-normal", raw_unread: 4, high_score_unread: 1 },
+				{ feed_id: "feed-filter", raw_unread: 10, high_score_unread: 3 },
+				{ feed_id: "feed-news", raw_unread: 6, high_score_unread: 2 },
+			],
+			{ total: 40, starred: 7, latest_fetched_at: 1796347500 },
+		);
+
+		expect(merged.feeds.map((f) => [f.id, f.unread_count])).toEqual([
+			["feed-core", 5],
+			["feed-normal", 4],
+			["feed-filter", 3],
+			["feed-news", 2],
+			["feed-empty", 0],
+		]);
+		expect(merged.counts).toEqual({
+			total: 40,
+			unread: 14,
+			starred: 7,
+			high_score_unread: 8,
+			newsletter_unread: 6,
+			latest_fetched_at: 1796347500,
+		});
+	});
+
+	it("returns accurate counts and uses covering/index scans on D1 for /api/feeds and /api/folders", async () => {
+		const schemaStatements = [
+			`CREATE TABLE IF NOT EXISTS folders (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL UNIQUE,
+				sort_order INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch())
+			)`,
+			`CREATE TABLE IF NOT EXISTS feeds (
+				id TEXT PRIMARY KEY,
+				folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+				type TEXT NOT NULL DEFAULT 'rss' CHECK (type IN ('rss', 'newsletter')),
+				title TEXT NOT NULL,
+				feed_url TEXT NOT NULL UNIQUE,
+				site_url TEXT,
+				description TEXT,
+				icon_url TEXT,
+				etag TEXT,
+				last_modified TEXT,
+				fetch_interval_min INTEGER NOT NULL DEFAULT 30,
+				next_fetch_at INTEGER NOT NULL DEFAULT 0,
+				last_fetched_at INTEGER,
+				error_count INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT,
+				is_paused INTEGER NOT NULL DEFAULT 0,
+				fulltext_mode TEXT NOT NULL DEFAULT 'auto' CHECK (fulltext_mode IN ('auto', 'always', 'browser', 'off')),
+				ai_summary_enabled INTEGER NOT NULL DEFAULT 1,
+				auto_translate INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				tier TEXT NOT NULL DEFAULT 'normal' CHECK (tier IN ('core', 'normal', 'filter'))
+			)`,
+			`CREATE TABLE IF NOT EXISTS articles (
+				id TEXT PRIMARY KEY,
+				feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+				guid TEXT NOT NULL,
+				url TEXT,
+				title TEXT NOT NULL,
+				title_zh TEXT,
+				author TEXT,
+				published_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				fetched_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				excerpt TEXT NOT NULL DEFAULT '',
+				content_r2_key TEXT,
+				translation_r2_key TEXT,
+				raw_email_r2_key TEXT,
+				fulltext_status TEXT NOT NULL DEFAULT 'rss',
+				ai_tldr TEXT,
+				ai_points_json TEXT,
+				ai_tags_json TEXT,
+				ai_score INTEGER,
+				ai_status TEXT NOT NULL DEFAULT 'pending',
+				ai_error TEXT,
+				is_read INTEGER NOT NULL DEFAULT 0,
+				is_starred INTEGER NOT NULL DEFAULT 0,
+				read_at INTEGER,
+				is_muted INTEGER NOT NULL DEFAULT 0,
+				is_boosted INTEGER NOT NULL DEFAULT 0,
+				is_disliked INTEGER NOT NULL DEFAULT 0,
+				matched_rule_id TEXT,
+				opened_at INTEGER,
+				UNIQUE (feed_id, guid)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_noise ON articles (is_muted, is_disliked, is_read, published_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_unread_feed_signal ON articles (is_read, is_muted, is_disliked, feed_id, is_boosted, ai_score)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_starred_unmuted ON articles (is_starred, is_muted)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_fetched_at ON articles (fetched_at DESC)`,
+			`DELETE FROM articles`,
+			`DELETE FROM feeds`,
+			`DELETE FROM folders`,
+		];
+		await env.DB.batch(schemaStatements.map((sql) => env.DB.prepare(sql)));
+
+		await env.DB.batch([
+			env.DB.prepare("INSERT INTO folders (id, name, sort_order) VALUES ('fld-core', 'Core', 10)"),
+			env.DB.prepare("INSERT INTO folders (id, name, sort_order) VALUES ('fld-noise', 'High Noise', 20)"),
+			env.DB.prepare("INSERT INTO folders (id, name, sort_order) VALUES ('fld-empty', 'Empty', 30)"),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-core', 'fld-core', 'rss', 'Core Blog', 'https://core.example.com/rss', 'core')",
+			),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-normal', 'fld-noise', 'rss', 'Normal Blog', 'https://normal.example.com/rss', 'normal')",
+			),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-filter', 'fld-noise', 'rss', 'Filter Blog', 'https://filter.example.com/rss', 'filter')",
+			),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-news', NULL, 'newsletter', 'Weekly News', 'mailto:weekly@example.com', 'normal')",
+			),
+			// Core: 1 unread (score 2), 1 read & starred
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_starred) VALUES ('a1', 'f-core', 'g1', 'Core Unread', 100, 1000, 2, 0, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_starred) VALUES ('a2', 'f-core', 'g2', 'Core Starred', 101, 1010, 5, 1, 1)",
+			),
+			// Normal: 1 unread normal, 1 muted (excluded from total & unread), 1 disliked (included in total, excluded from unread)
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('a3', 'f-normal', 'g3', 'Normal Unread', 102, 1020, 3, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_muted, is_starred) VALUES ('a4', 'f-normal', 'g4', 'Muted Star', 103, 1030, 5, 0, 1, 1)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_disliked) VALUES ('a5', 'f-normal', 'g5', 'Disliked', 104, 1040, 1, 0, 1)",
+			),
+			// Filter: 1 low-score unread (hidden), 1 high-score unread (visible), 1 boosted low-score unread (visible)
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('a6', 'f-filter', 'g6', 'Filter Low', 105, 1050, 2, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('a7', 'f-filter', 'g7', 'Filter High', 106, 1060, 4, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_boosted) VALUES ('a8', 'f-filter', 'g8', 'Filter Boosted', 107, 1070, 2, 0, 1)",
+			),
+			// Newsletter: 2 unread (1 high score)
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('a9', 'f-news', 'g9', 'News 1', 108, 1080, 4, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('a10', 'f-news', 'g10', 'News 2', 109, 1090, 2, 0)",
+			),
+		]);
+
+		const feedsRes = await app.request("/api/feeds", {}, env);
+		expect(feedsRes.status).toBe(200);
+		const feedsPayload = (await feedsRes.json()) as {
+			feeds: Feed[];
+			counts: {
+				total: number;
+				unread: number;
+				starred: number;
+				high_score_unread: number;
+				newsletter_unread: number;
+				latest_fetched_at: number;
+			};
+		};
+
+		const unreadByFeed = Object.fromEntries(feedsPayload.feeds.map((f) => [f.id, f.unread_count]));
+		expect(unreadByFeed).toEqual({
+			"f-core": 1,
+			"f-normal": 1,
+			"f-filter": 2,
+			"f-news": 2,
+		});
+		expect(feedsPayload.counts).toEqual({
+			total: 9,
+			unread: 6,
+			starred: 1,
+			high_score_unread: 3,
+			newsletter_unread: 2,
+			latest_fetched_at: 1090,
+		});
+
+		const foldersRes = await app.request("/api/folders", {}, env);
+		expect(foldersRes.status).toBe(200);
+		const foldersPayload = (await foldersRes.json()) as { folders: Folder[] };
+		const unreadByFolder = Object.fromEntries(foldersPayload.folders.map((fo) => [fo.id, fo.unread_count]));
+		expect(unreadByFolder).toEqual({
+			"fld-core": 1,
+			"fld-noise": 3,
+			"fld-empty": 0,
+		});
+
+		const [eqpUnread, eqpFolders, eqpLatest, eqpStarred] = await env.DB.batch([
+			env.DB.prepare(
+				`EXPLAIN QUERY PLAN
+				 SELECT feed_id, COUNT(*) AS raw_unread, SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
+				 FROM articles
+				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0
+				 GROUP BY feed_id`,
+			),
+			env.DB.prepare(
+				`EXPLAIN QUERY PLAN
+				 SELECT fo.*, COALESCE(agg.unread_count, 0) AS unread_count
+				 FROM folders fo
+				 LEFT JOIN (
+					SELECT
+						f.folder_id,
+						SUM(CASE WHEN f.tier != 'filter' THEN u.raw_unread ELSE u.high_score_unread END) AS unread_count
+					FROM feeds f
+					JOIN (
+						SELECT
+							feed_id,
+							COUNT(*) AS raw_unread,
+							SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
+						FROM articles
+						WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0
+						GROUP BY feed_id
+					) u ON u.feed_id = f.id
+					WHERE f.folder_id IS NOT NULL
+					GROUP BY f.folder_id
+				 ) agg ON agg.folder_id = fo.id
+				 ORDER BY fo.sort_order ASC, fo.name ASC`,
+			),
+			env.DB.prepare("EXPLAIN QUERY PLAN SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles"),
+			env.DB.prepare("EXPLAIN QUERY PLAN SELECT COUNT(*) AS cnt FROM articles WHERE is_starred = 1 AND is_muted = 0"),
+		]);
+
+		const planText = (res: { results?: unknown[] }) =>
+			((res.results ?? []) as Array<{ detail?: string }>).map((r) => r.detail ?? "").join("\n");
+
+		expect(planText(eqpUnread)).toContain("COVERING INDEX idx_articles_unread_feed_signal");
+		expect(planText(eqpUnread)).not.toContain("TEMP B-TREE");
+		expect(planText(eqpFolders)).toContain("COVERING INDEX idx_articles_unread_feed_signal");
+		expect(planText(eqpLatest)).toContain("idx_articles_fetched_at");
+		expect(planText(eqpStarred)).toContain("COVERING INDEX idx_articles_starred_unmuted");
 	});
 });

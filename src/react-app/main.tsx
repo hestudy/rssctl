@@ -9,6 +9,8 @@ const queryClient = new QueryClient({
 		queries: {
 			staleTime: 15_000,
 			refetchOnWindowFocus: false,
+			retry: 1,
+			retryDelay: (attemptIndex) => Math.min(2_000 * 2 ** attemptIndex, 10_000),
 		},
 	},
 });
