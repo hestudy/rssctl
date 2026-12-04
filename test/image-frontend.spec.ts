@@ -1,13 +1,20 @@
 import { parseHTML } from "linkedom";
 import { describe, expect, it } from "vitest";
 import {
+	applySingleBlockTranslation,
 	buildRetryImageUrl,
+	DEFAULT_READER_PREFS,
 	decodeStrayHtmlEntitiesInUrl,
 	extractCleanOriginalImageUrl,
 	extractImageHost,
+	getReaderProseClasses,
+	getReaderSurfaceClass,
+	hashString,
 	isLikelyTrackerOrTinyImage,
 	isProxyImageUrl,
 	isSvgImageUrl,
+	parseCloudReaderPreferences,
+	sanitizeReaderPreferences,
 	syncInPlaceTranslations,
 } from "../src/react-app/lib/reader-dom";
 
@@ -192,5 +199,159 @@ describe("syncInPlaceTranslations media preservation", () => {
 		expect(p0.querySelectorAll(".cf-rss-tr").length).toBe(1);
 		expect(p0.querySelector(".cf-rss-tr")!.textContent?.trim()).toBe("更新后的头图说明");
 		expect(p0.querySelector("img")!.parentNode).toBe(p0);
+	});
+});
+
+describe("Reader preferences sanitization, cloud parsing & class helpers", () => {
+	it("sanitizes all 5 font sizes, 3 widths, 5 paper themes, 3 line heights, codeWrap & darkImageMode", () => {
+		expect(sanitizeReaderPreferences(null)).toEqual(DEFAULT_READER_PREFS);
+		expect(sanitizeReaderPreferences(undefined)).toEqual(DEFAULT_READER_PREFS);
+
+		for (const fontSize of ["xs", "sm", "md", "lg", "xl"] as const) {
+			expect(sanitizeReaderPreferences({ fontSize }).fontSize).toBe(fontSize);
+		}
+		for (const width of ["narrow", "normal", "wide"] as const) {
+			expect(sanitizeReaderPreferences({ width }).width).toBe(width);
+		}
+		for (const paperTheme of ["auto", "light", "sepia", "dark", "oled"] as const) {
+			expect(sanitizeReaderPreferences({ paperTheme }).paperTheme).toBe(paperTheme);
+			expect(getReaderSurfaceClass(paperTheme)).toBe(`reader-paper-${paperTheme}`);
+		}
+		for (const darkImageMode of ["auto", "soft", "light-bg", "invert"] as const) {
+			expect(sanitizeReaderPreferences({ darkImageMode }).darkImageMode).toBe(darkImageMode);
+		}
+
+		const custom = sanitizeReaderPreferences({
+			fontFamily: "serif",
+			fontSize: "xl",
+			width: "narrow",
+			paperTheme: "oled",
+			lineHeight: "relaxed",
+			codeWrap: true,
+			darkImageMode: "light-bg",
+			defaultAiExpanded: false,
+			defaultTranslateMode: "bilingual",
+			listDensity: "compact",
+		});
+		expect(custom).toEqual({
+			fontFamily: "serif",
+			fontSize: "xl",
+			width: "narrow",
+			paperTheme: "oled",
+			lineHeight: "relaxed",
+			codeWrap: true,
+			darkImageMode: "light-bg",
+			defaultAiExpanded: false,
+			defaultTranslateMode: "bilingual",
+			listDensity: "compact",
+		});
+
+		expect(getReaderProseClasses(custom)).toBe(
+			"reader-size-xl prose-lh-relaxed reader-font-serif reader-width-narrow reader-dark-img-light-bg",
+		);
+
+		// Invalid values gracefully fall back to DEFAULT_READER_PREFS
+		const invalid = sanitizeReaderPreferences({
+			fontFamily: "comic" as never,
+			fontSize: "xxl" as never,
+			width: "giant" as never,
+			paperTheme: "neon" as never,
+			lineHeight: "huge" as never,
+			codeWrap: "yes" as never,
+			darkImageMode: "bright" as never,
+			defaultAiExpanded: "true" as never,
+			defaultTranslateMode: "auto" as never,
+			listDensity: "tiny" as never,
+		});
+		expect(invalid).toEqual(DEFAULT_READER_PREFS);
+	});
+
+	it("parses cloud reader preferences safely and ignores malformed or unknown fields", () => {
+		expect(parseCloudReaderPreferences(null)).toBeNull();
+		expect(parseCloudReaderPreferences("")).toBeNull();
+		expect(parseCloudReaderPreferences("not-json")).toBeNull();
+		expect(parseCloudReaderPreferences("[]")).toBeNull();
+		expect(parseCloudReaderPreferences("{}")).toBeNull();
+		expect(parseCloudReaderPreferences('{"unknown":1,"fontSize":"huge"}')).toBeNull();
+
+		expect(
+			parseCloudReaderPreferences(
+				JSON.stringify({
+					fontSize: "xs",
+					width: "narrow",
+					codeWrap: true,
+					darkImageMode: "invert",
+					defaultAiExpanded: false,
+					bogus: 123,
+				}),
+			),
+		).toEqual({
+			fontSize: "xs",
+			width: "narrow",
+			codeWrap: true,
+			darkImageMode: "invert",
+			defaultAiExpanded: false,
+		});
+	});
+
+	it("produces distinct deterministic hashes for same-length HTML strings", () => {
+		expect(hashString("<p>Alpha</p>")).toBe(hashString("<p>Alpha</p>"));
+		expect(hashString("<p>Alpha</p>")).not.toBe(hashString("<p>Bravo</p>"));
+	});
+});
+
+describe("applySingleBlockTranslation incremental streaming updates", () => {
+	it("updates only the targeted [data-t-id] block in O(1) while preserving media and hydrating inline tokens", () => {
+		const { document } = parseHTML(
+			`<!DOCTYPE html><html><body>
+				<div id="prose" class="article-prose article-mode-original">
+					<p data-t-id="b0">Intro paragraph with <img src="https://cdn.example.com/fig.png" alt="fig" /></p>
+					<p data-t-id="b1">Second paragraph untouched during b0 chunk.</p>
+				</div>
+			</body></html>`,
+		);
+		const root = document.getElementById("prose") as unknown as HTMLElement;
+
+		// Non-existent block returns false
+		expect(applySingleBlockTranslation(root, "b99", "不存在", "bilingual")).toBe(false);
+
+		// Apply single block with inlineMap hydration
+		const ok = applySingleBlockTranslation(
+			root,
+			"b0",
+			"介绍段落，包含 <c0/> 和 <a0>文档</a0><sup>1</sup>",
+			"bilingual",
+			{
+				codes: [{ tag: "code", text: "applySingleBlockTranslation" }],
+				links: [{ href: "https://example.com/docs" }],
+			},
+		);
+		expect(ok).toBe(true);
+		expect(root.classList.contains("article-mode-bilingual")).toBe(true);
+
+		const b0 = root.querySelector('[data-t-id="b0"]')!;
+		const b1 = root.querySelector('[data-t-id="b1"]')!;
+		expect(b0.getAttribute("data-has-translation")).toBe("true");
+		expect(b1.getAttribute("data-has-translation")).toBeNull();
+		expect(b1.querySelector(".cf-rss-orig")).toBeNull();
+		expect(b1.querySelector(".cf-rss-tr")).toBeNull();
+
+		// Media preserved outside .cf-rss-orig
+		const orig = b0.querySelector(".cf-rss-orig")!;
+		const tr = b0.querySelector(".cf-rss-tr")!;
+		const img = b0.querySelector("img")!;
+		expect(orig.querySelector("img")).toBeNull();
+		expect(img.parentNode).toBe(b0);
+
+		// Hydrated inline elements exist safely inside .cf-rss-tr
+		expect(tr.querySelector("code")?.textContent).toBe("applySingleBlockTranslation");
+		expect(tr.querySelector("a")?.getAttribute("href")).toBe("https://example.com/docs");
+		expect(tr.querySelector("sup")?.textContent).toBe("1");
+
+		// Switching mode on next block updates container mode class cleanly
+		expect(applySingleBlockTranslation(root, "b1", "第二段译文", "translated")).toBe(true);
+		expect(root.classList.contains("article-mode-translated")).toBe(true);
+		expect(root.classList.contains("article-mode-bilingual")).toBe(false);
+		expect(b1.querySelector(".cf-rss-tr")?.textContent?.trim()).toBe("第二段译文");
 	});
 });
