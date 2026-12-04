@@ -17,6 +17,7 @@ export const UPSTREAM_HEADER_TIMEOUT_MS = 14_000;
 export const DEFAULT_SELF_HOSTS = ["reader.hestudy.org"];
 
 export const IMAGE_CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=604800";
+export const IMAGE_NEGATIVE_CACHE_CONTROL = "public, max-age=300";
 export const IMAGE_SECURITY_HEADERS: Record<string, string> = {
 	"Content-Security-Policy": "default-src 'none'; sandbox",
 	"X-Content-Type-Options": "nosniff",
@@ -45,6 +46,16 @@ const DOMAIN_REFERER_RULES: ReadonlyArray<{
 	{ match: (h) => h === "jianshu.io" || h.endsWith(".jianshu.io"), referers: [null, "https://www.jianshu.com/"] },
 	{ match: (h) => h === "sspai.com" || h.endsWith(".sspai.com"), referers: [null, "https://sspai.com/"] },
 	{ match: (h) => h === "csdnimg.cn" || h.endsWith(".csdnimg.cn"), referers: [null, "https://blog.csdn.net/"] },
+	{
+		match: (h) => (h === "byteimg.com" || h.endsWith(".byteimg.com")) && (h.includes("toutiao") || h.includes("-tt.")),
+		referers: [null, "https://www.toutiao.com/"],
+	},
+	{ match: (h) => h === "byteimg.com" || h.endsWith(".byteimg.com"), referers: [null, "https://juejin.cn/"] },
+	{ match: (h) => h === "pstatp.com" || h.endsWith(".pstatp.com"), referers: [null, "https://www.toutiao.com/"] },
+	{ match: (h) => h === "nlark.com" || h.endsWith(".nlark.com"), referers: [null, "https://www.yuque.com/"] },
+	{ match: (h) => h === "xhscdn.com" || h.endsWith(".xhscdn.com"), referers: ["https://www.xiaohongshu.com/", null] },
+	{ match: (h) => h === "126.net" || h.endsWith(".126.net"), referers: ["https://www.163.com/", null] },
+	{ match: (h) => h === "36krcdn.com" || h.endsWith(".36krcdn.com"), referers: [null, "https://36kr.com/"] },
 ];
 
 const EXPIRING_HOST_PATTERNS: ReadonlyArray<RegExp> = [
@@ -160,8 +171,9 @@ function startsWithAscii(bytes: Uint8Array, offset: number, expected: string): b
 function looksLikeHtmlSnippet(bytes: Uint8Array): boolean {
 	if (bytes.length === 0) return false;
 	const snippet = textDecoder
-		.decode(bytes.subarray(0, Math.min(bytes.length, 256)))
+		.decode(bytes.subarray(0, Math.min(bytes.length, 512)))
 		.replace(/^\uFEFF/, "")
+		.replace(/^(?:\s*<!--[\s\S]*?-->\s*)+/, "")
 		.trimStart()
 		.toLowerCase();
 	return (
@@ -231,7 +243,11 @@ export function sniffImageMimeType(bytes: Uint8Array, declaredContentType?: stri
 		if (looksLikeHtmlSnippet(bytes)) {
 			return null;
 		}
-		if (textStart.startsWith("<svg") || (textStart.startsWith("<?xml") && textStart.includes("<svg"))) {
+		if (
+			textStart.startsWith("<svg") ||
+			((textStart.startsWith("<?xml") || textStart.startsWith("<!--") || textStart.startsWith("<!doctype svg")) &&
+				textStart.includes("<svg"))
+		) {
 			return "image/svg+xml";
 		}
 	}
@@ -269,13 +285,14 @@ export function getRefererCandidates(targetUrl: string, refOrigin?: string): Arr
 		candidates.push(null);
 		if (normalizedRef && !candidates.includes(normalizedRef)) {
 			candidates.push(normalizedRef);
-		} else if (targetOrigin && !candidates.includes(targetOrigin)) {
+		}
+		if (targetOrigin && !candidates.includes(targetOrigin)) {
 			candidates.push(targetOrigin);
 		}
 	}
 
-	// Cap to 2 attempts: initial attempt + at most 1 retry on 401/403
-	return candidates.slice(0, 2);
+	// Cap to 3 attempts so domain rule candidates + article refOrigin are all preserved
+	return candidates.slice(0, 3);
 }
 
 export interface UpstreamImageSuccess {
@@ -289,7 +306,7 @@ export interface UpstreamImageSuccess {
 
 export interface UpstreamImageFailure {
 	ok: false;
-	status: 400 | 413 | 415 | 502;
+	status: 400 | 404 | 413 | 415 | 502;
 	errorCode: string;
 	message: string;
 	upstreamStatus?: number;
@@ -464,8 +481,18 @@ export async function fetchUpstreamImage(
 		lastResponse = step.response;
 		finalUrl = step.finalUrl;
 
-		// Retry once with alternate Referer on anti-hotlinking 401/403 responses
-		if ((lastResponse.status === 401 || lastResponse.status === 403) && i + 1 < refererCandidates.length) {
+		// Retry with alternate Referer on anti-hotlinking 401/403/404/418 or 200 text/html error pages
+		const hasMoreCandidates = i + 1 < refererCandidates.length;
+		const declaredCt = (lastResponse.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+		const isRetryableStatus =
+			lastResponse.status === 401 ||
+			lastResponse.status === 403 ||
+			lastResponse.status === 404 ||
+			lastResponse.status === 418;
+		const isHtmlAntiHotlink =
+			lastResponse.ok && (declaredCt === "text/html" || declaredCt === "application/xhtml+xml");
+
+		if (hasMoreCandidates && (isRetryableStatus || isHtmlAntiHotlink)) {
 			lastResponse.body?.cancel().catch(() => {});
 			continue;
 		}
@@ -487,9 +514,9 @@ export async function fetchUpstreamImage(
 		lastResponse.body?.cancel().catch(() => {});
 		return {
 			ok: false,
-			status: 502,
+			status: upstreamStatus === 404 ? 404 : 502,
 			errorCode: `upstream-${upstreamStatus}`,
-			message: "Upstream image unavailable",
+			message: upstreamStatus === 404 ? "Upstream image not found" : "Upstream image unavailable",
 			upstreamStatus,
 			attempts,
 		};
@@ -542,7 +569,7 @@ export async function fetchUpstreamImage(
 	let streamDone = false;
 
 	try {
-		while (peekedBytes < 64) {
+		while (peekedBytes < 512) {
 			const { value, done } = await reader.read();
 			if (done) {
 				streamDone = true;
@@ -802,9 +829,11 @@ export async function handleImageProxyRequest(
 				durationMs: Date.now() - startedAt,
 			}),
 		);
+		const errorCacheControl =
+			upstream.status === 404 || upstream.status === 415 ? IMAGE_NEGATIVE_CACHE_CONTROL : "no-store";
 		return c.text(upstream.message, upstream.status, {
 			"X-Image-Proxy-Error": upstream.errorCode,
-			"Cache-Control": "no-store",
+			"Cache-Control": errorCacheControl,
 		});
 	}
 
@@ -900,7 +929,7 @@ export async function handleCidImageRequest(c: Context<{ Bindings: Env }>): Prom
 	if (!obj || !obj.body) {
 		return c.text("Image not found", 404, {
 			"X-Image-Proxy-Error": "cid-not-found",
-			"Cache-Control": "no-store",
+			"Cache-Control": IMAGE_NEGATIVE_CACHE_CONTROL,
 		});
 	}
 
@@ -1152,7 +1181,7 @@ export interface MirrorArticleImagesResult {
 }
 
 /**
- * Mirrors up to `maxImages` (default 12) external images from article HTML into R2 (`images/cache/`
+ * Mirrors up to `maxImages` (default 30, max 40) external images from article HTML into R2 (`images/cache/`
  * or `images/pinned/` when `pin: true`) with concurrency 3. Never throws.
  */
 export async function mirrorArticleImagesToR2(
@@ -1167,7 +1196,7 @@ export async function mirrorArticleImagesToR2(
 		fetchImpl?: typeof fetch;
 	},
 ): Promise<MirrorArticleImagesResult> {
-	const maxImages = Math.max(1, Math.min(20, options.maxImages ?? 12));
+	const maxImages = Math.max(1, Math.min(40, options.maxImages ?? 30));
 	const pin = Boolean(options.pin);
 	const forceAll = Boolean(options.forceAll || pin);
 	const blockedHosts = options.blockedHosts ?? DEFAULT_SELF_HOSTS;
