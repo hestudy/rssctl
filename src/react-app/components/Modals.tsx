@@ -194,6 +194,10 @@ function ModalShell({
 	open = true,
 	title,
 	headerBadge,
+	subheader,
+	footer,
+	onSubmit,
+	scrollResetKey,
 	onClose,
 	maxWidthClass = "max-w-lg",
 	dirty = false,
@@ -204,6 +208,10 @@ function ModalShell({
 	open?: boolean;
 	title: string;
 	headerBadge?: React.ReactNode;
+	subheader?: React.ReactNode;
+	footer?: React.ReactNode;
+	onSubmit?: React.FormEventHandler<HTMLFormElement>;
+	scrollResetKey?: string | number;
 	onClose: () => void;
 	maxWidthClass?: string;
 	dirty?: boolean;
@@ -216,6 +224,7 @@ function ModalShell({
 	const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
 
 	const panelRef = useRef<HTMLDivElement | null>(null);
+	const bodyRef = useRef<HTMLDivElement | null>(null);
 	const previousFocusRef = useRef<HTMLElement | null>(
 		open && typeof document !== "undefined" && document.activeElement instanceof HTMLElement
 			? document.activeElement
@@ -238,6 +247,14 @@ function ModalShell({
 			setConfirmDiscardOpen(false);
 		}
 	}, [open]);
+
+	// Reset body scroll position when tab/section changes
+	useEffect(() => {
+		if (scrollResetKey === undefined) return;
+		if (bodyRef.current) {
+			bodyRef.current.scrollTop = 0;
+		}
+	}, [scrollResetKey]);
 
 	// Capture trigger focus on open and restore on close
 	useLayoutEffect(() => {
@@ -342,11 +359,29 @@ function ModalShell({
 		? "anim-sheet-exit sm:anim-modal-exit"
 		: "anim-sheet-enter sm:anim-modal-enter";
 
+	const bodyContent = (
+		<>
+			<div
+				ref={bodyRef}
+				className={`min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6 ${
+					footer ? "" : "pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] sm:pb-6"
+				}`}
+			>
+				{children}
+			</div>
+			{footer && (
+				<div className="shrink-0 border-t border-stone-100 bg-stone-50/70 px-5 pt-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom,0px))] sm:px-6 sm:py-4 dark:border-stone-800/80 dark:bg-stone-900/95">
+					{footer}
+				</div>
+			)}
+		</>
+	);
+
 	return (
 		<>
 			{mounted && (
 				<div
-					className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs sm:items-center sm:p-4 ${backdropAnimClass}`}
+					className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 pt-6 backdrop-blur-xs sm:items-center sm:p-6 ${backdropAnimClass}`}
 					onClick={requestClose}
 				>
 					<div
@@ -355,27 +390,40 @@ function ModalShell({
 						aria-modal="true"
 						aria-labelledby={titleId}
 						tabIndex={-1}
-						className={`safe-bottom max-h-[90dvh] w-full ${maxWidthClass} overflow-y-auto overscroll-contain rounded-t-2xl border border-stone-200/80 bg-white p-5 shadow-2xl outline-none sm:rounded-2xl sm:p-6 dark:border-stone-800 dark:bg-stone-900 ${panelAnimClass}`}
+						className={`flex max-h-[90dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-t-2xl border border-stone-200/80 bg-white shadow-2xl outline-none sm:max-h-[85dvh] sm:rounded-2xl dark:border-stone-800 dark:bg-stone-900 ${panelAnimClass}`}
 						onClick={(e) => e.stopPropagation()}
 					>
-						<div className="mb-5 flex items-center justify-between gap-3 border-b border-stone-100 pb-4 dark:border-stone-800/80">
-							<div className="flex min-w-0 flex-wrap items-center gap-2">
-								<h3 id={titleId} className="truncate text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">
-									{title}
-								</h3>
-								{headerBadge}
+						<ModalCloseContext.Provider value={requestClose}>
+							<div className="flex shrink-0 items-center justify-between gap-3 border-b border-stone-100 px-5 py-4 sm:px-6 dark:border-stone-800/80">
+								<div className="flex min-w-0 flex-wrap items-center gap-2">
+									<h3 id={titleId} className="truncate text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">
+										{title}
+									</h3>
+									{headerBadge}
+								</div>
+								<button
+									type="button"
+									onClick={requestClose}
+									disabled={busy}
+									aria-label="关闭弹窗"
+									className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-400 transition hover:bg-stone-100 hover:text-stone-700 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+								>
+									<X className="h-4 w-4" />
+								</button>
 							</div>
-							<button
-								type="button"
-								onClick={requestClose}
-								disabled={busy}
-								aria-label="关闭弹窗"
-								className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-400 transition hover:bg-stone-100 hover:text-stone-700 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 dark:hover:bg-stone-800 dark:hover:text-stone-200"
-							>
-								<X className="h-4 w-4" />
-							</button>
-						</div>
-						<ModalCloseContext.Provider value={requestClose}>{children}</ModalCloseContext.Provider>
+							{subheader && (
+								<div className="shrink-0 border-b border-stone-100 bg-stone-50/50 px-5 py-3 sm:px-6 dark:border-stone-800/80 dark:bg-stone-900/70">
+									{subheader}
+								</div>
+							)}
+							{onSubmit ? (
+								<form onSubmit={onSubmit} className="flex min-h-0 flex-1 flex-col">
+									{bodyContent}
+								</form>
+							) : (
+								<div className="flex min-h-0 flex-1 flex-col">{bodyContent}</div>
+							)}
+						</ModalCloseContext.Provider>
 					</div>
 				</div>
 			)}
@@ -445,10 +493,20 @@ export function CreateFolderModal({
 			open={open}
 			title="新建文件夹"
 			onClose={onClose}
+			onSubmit={handleSubmit}
 			busy={submitting}
 			maxWidthClass="max-w-sm"
+			footer={
+				<div className="flex items-center justify-end gap-2.5">
+					<ModalCancelButton disabled={submitting}>取消</ModalCancelButton>
+					<button type="submit" disabled={submitting} className={primaryBtnClass}>
+						{submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderPlus className="h-3.5 w-3.5" />}
+						<span>创建文件夹</span>
+					</button>
+				</div>
+			}
 		>
-			<form onSubmit={handleSubmit} className="space-y-4">
+			<div className="space-y-4">
 				<div>
 					<label htmlFor="create-folder-name" className={labelClass}>
 						文件夹名称 *
@@ -482,15 +540,7 @@ export function CreateFolderModal({
 						<span>{error}</span>
 					</div>
 				)}
-
-				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<ModalCancelButton disabled={submitting}>取消</ModalCancelButton>
-					<button type="submit" disabled={submitting} className={primaryBtnClass}>
-						{submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderPlus className="h-3.5 w-3.5" />}
-						<span>创建文件夹</span>
-					</button>
-				</div>
-			</form>
+			</div>
 		</ModalShell>
 	);
 }
@@ -557,10 +607,20 @@ export function AddFeedModal({
 			open={open}
 			title="添加 RSS / Atom / JSON Feed"
 			onClose={closeAnimated}
+			onSubmit={handleSubmit}
 			dirty={isDirty}
 			busy={submitting}
+			footer={
+				<div className="flex items-center justify-end gap-2.5">
+					<ModalCancelButton disabled={submitting}>取消</ModalCancelButton>
+					<button type="submit" disabled={submitting} className={primaryBtnClass}>
+						{submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+						<span>订阅并拉取</span>
+					</button>
+				</div>
+			}
 		>
-			<form onSubmit={handleSubmit} className="space-y-4">
+			<div className="space-y-4">
 				<div>
 					<label className={labelClass}>Feed URL *</label>
 					<input
@@ -675,15 +735,7 @@ export function AddFeedModal({
 						<span>自动翻译全文（建议仅对高价值英文精读源开启，以节省免费 AI 额度）</span>
 					</label>
 				</div>
-
-				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<ModalCancelButton disabled={submitting}>取消</ModalCancelButton>
-					<button type="submit" disabled={submitting} className={primaryBtnClass}>
-						{submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-						<span>订阅并拉取</span>
-					</button>
-				</div>
-			</form>
+			</div>
 		</ModalShell>
 	);
 }
@@ -826,11 +878,32 @@ export function EditFeedModal({
 					) : null
 				}
 				onClose={closeAnimated}
+				onSubmit={handleSave}
 				dirty={isDirty}
 				busy={isBusy}
 				disableEscape={confirmAction !== null}
+				footer={
+					<div className="flex items-center justify-between gap-2.5">
+						<button
+							type="button"
+							disabled={isBusy}
+							onClick={() => setConfirmAction("delete")}
+							className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-red-600 transition hover:bg-red-50 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
+						>
+							{deleting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+							<span>取消订阅</span>
+						</button>
+						<div className="flex items-center gap-2.5">
+							<ModalCancelButton disabled={isBusy}>取消</ModalCancelButton>
+							<button type="submit" disabled={isBusy} className={primaryBtnClass}>
+								{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+								<span>保存</span>
+							</button>
+						</div>
+					</div>
+				}
 			>
-				<form onSubmit={handleSave} className="space-y-4">
+				<div className="space-y-4">
 					<div className="rounded-xl border border-stone-200/70 bg-stone-50 px-3.5 py-2.5 font-mono text-xs break-all text-stone-500 dark:border-stone-800 dark:bg-stone-800/70 dark:text-stone-400">
 						{feed.feed_url}
 					</div>
@@ -1018,26 +1091,7 @@ export function EditFeedModal({
 							</button>
 						</div>
 					)}
-
-					<div className="flex items-center justify-between border-t border-stone-100 pt-4 dark:border-stone-800/80">
-						<button
-							type="button"
-							disabled={isBusy}
-							onClick={() => setConfirmAction("delete")}
-							className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-red-600 transition hover:bg-red-50 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
-						>
-							{deleting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-							<span>取消订阅</span>
-						</button>
-						<div className="flex items-center gap-2.5">
-							<ModalCancelButton disabled={isBusy}>取消</ModalCancelButton>
-							<button type="submit" disabled={isBusy} className={primaryBtnClass}>
-								{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-								<span>保存</span>
-							</button>
-						</div>
-					</div>
-				</form>
+				</div>
 			</ModalShell>
 
 			<ConfirmDialog
@@ -1160,8 +1214,18 @@ export function FolderPolicyModal({
 			open={open}
 			title={`分组批量策略 · ${folder.name}`}
 			onClose={closeAnimated}
+			onSubmit={handleSubmit}
 			busy={saving}
 			maxWidthClass="max-w-xl"
+			footer={
+				<div className="flex items-center justify-end gap-2.5">
+					<ModalCancelButton disabled={saving}>取消</ModalCancelButton>
+					<button type="submit" disabled={saving || feeds.length === 0} className={primaryBtnClass}>
+						{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+						<span>批量保存</span>
+					</button>
+				</div>
+			}
 		>
 			<div className="space-y-4">
 				<div className="rounded-xl border border-stone-200/70 bg-stone-50/80 px-3.5 py-2.5 text-xs text-stone-600 dark:border-stone-800 dark:bg-stone-800/50 dark:text-stone-400">
@@ -1251,7 +1315,7 @@ export function FolderPolicyModal({
 				</div>
 
 				{/* Custom Fine-tuning */}
-				<form onSubmit={handleSubmit} className="space-y-4 border-t border-stone-100 pt-4 dark:border-stone-800/80">
+				<div className="space-y-4 border-t border-stone-100 pt-4 dark:border-stone-800/80">
 					<div>
 						<label className={labelClass}>阅读分层（全组应用）</label>
 						<select
@@ -1358,15 +1422,7 @@ export function FolderPolicyModal({
 							<span>开启入库自动全文翻译</span>
 						</label>
 					</div>
-
-					<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-						<ModalCancelButton disabled={saving}>取消</ModalCancelButton>
-						<button type="submit" disabled={saving || feeds.length === 0} className={primaryBtnClass}>
-							{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-							<span>批量保存</span>
-						</button>
-					</div>
-				</form>
+				</div>
 			</div>
 		</ModalShell>
 	);
@@ -1420,6 +1476,20 @@ export function OpmlModal({
 			onClose={closeAnimated}
 			dirty={Boolean(xmlText.trim())}
 			busy={importing}
+			footer={
+				<div className="flex items-center justify-end gap-2.5">
+					<ModalCancelButton disabled={importing}>关闭</ModalCancelButton>
+					<button
+						type="button"
+						onClick={handleImport}
+						disabled={importing || !xmlText.trim()}
+						className={primaryBtnClass}
+					>
+						{importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+						<span>开始导入</span>
+					</button>
+				</div>
+			}
 		>
 			<div className="space-y-5">
 				<div className="flex items-center justify-between gap-4 rounded-xl border border-stone-200/80 bg-stone-50/80 p-4 dark:border-stone-800 dark:bg-stone-800/50">
@@ -1460,19 +1530,6 @@ export function OpmlModal({
 						placeholder='<opml version="2.0"><body>...</body></opml>'
 						className="w-full rounded-xl border border-stone-200/90 bg-stone-50/80 p-3.5 font-mono text-xs leading-relaxed text-stone-900 outline-none transition placeholder:text-stone-400 focus:border-orange-400 focus:bg-white focus:ring-2 focus:ring-orange-500/15 disabled:opacity-60 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100 dark:focus:border-orange-500 dark:focus:bg-stone-900 dark:focus:ring-orange-500/20"
 					/>
-				</div>
-
-				<div className="flex items-center justify-end gap-2.5 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-					<ModalCancelButton disabled={importing}>关闭</ModalCancelButton>
-					<button
-						type="button"
-						onClick={handleImport}
-						disabled={importing || !xmlText.trim()}
-						className={primaryBtnClass}
-					>
-						{importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-						<span>开始导入</span>
-					</button>
 				</div>
 			</div>
 		</ModalShell>
@@ -1913,13 +1970,13 @@ export function SettingsModal({
 					) : null
 				}
 				onClose={closeAnimated}
+				onSubmit={handleSave}
+				scrollResetKey={activeTab}
 				dirty={isDirty}
 				busy={saving}
 				disableEscape={Boolean(deletingRule)}
 				maxWidthClass="max-w-2xl"
-			>
-				{/* Tab Switcher */}
-				<div className="mb-5">
+				subheader={
 					<SegmentedControl<SettingsTab>
 						options={SETTINGS_TABS}
 						value={activeTab}
@@ -1928,9 +1985,42 @@ export function SettingsModal({
 						ariaLabel="设置分组"
 						className="w-full"
 					/>
-				</div>
-
-				<form onSubmit={handleSave} className="space-y-5">
+				}
+				footer={
+					<div className="flex flex-wrap items-center justify-between gap-3">
+						<div className="flex min-w-0 items-center gap-2 text-[11px]">
+							{isDirty ? (
+								<>
+									<span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
+										<span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+										<span>有未保存的配置改动</span>
+									</span>
+									<button
+										type="button"
+										disabled={saving}
+										onClick={handleResetForm}
+										className="rounded-md px-1.5 py-0.5 font-medium text-stone-500 underline-offset-2 transition hover:bg-stone-100 hover:text-stone-800 hover:underline active:scale-[0.97] disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+									>
+										还原
+									</button>
+								</>
+							) : (
+								<span className="text-stone-400 dark:text-stone-500">
+									过滤规则与测试操作即时生效；其余配置修改后点击保存
+								</span>
+							)}
+						</div>
+						<div className="flex items-center gap-2.5">
+							<ModalCancelButton disabled={saving}>{isDirty ? "取消" : "关闭"}</ModalCancelButton>
+							<button type="submit" disabled={saving} className={primaryBtnClass}>
+								{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+								<span>保存设置</span>
+							</button>
+						</div>
+					</div>
+				}
+			>
+				<div className="space-y-5">
 					{activeTab === "noise" && (
 						<div className="space-y-5">
 							{/* 1. Personal Interest Profile */}
@@ -2761,39 +2851,7 @@ export function SettingsModal({
 							</button>
 						</div>
 					)}
-
-					<div className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 pt-4 dark:border-stone-800/80">
-						<div className="flex min-w-0 items-center gap-2 text-[11px]">
-							{isDirty ? (
-								<>
-									<span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
-										<span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
-										<span>有未保存的配置改动</span>
-									</span>
-									<button
-										type="button"
-										disabled={saving}
-										onClick={handleResetForm}
-										className="rounded-md px-1.5 py-0.5 font-medium text-stone-500 underline-offset-2 transition hover:bg-stone-100 hover:text-stone-800 hover:underline active:scale-[0.97] disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-200"
-									>
-										还原
-									</button>
-								</>
-							) : (
-								<span className="text-stone-400 dark:text-stone-500">
-									过滤规则与测试操作即时生效；其余配置修改后点击保存
-								</span>
-							)}
-						</div>
-						<div className="flex items-center gap-2.5">
-							<ModalCancelButton disabled={saving}>{isDirty ? "取消" : "关闭"}</ModalCancelButton>
-							<button type="submit" disabled={saving} className={primaryBtnClass}>
-								{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-								<span>保存设置</span>
-							</button>
-						</div>
-					</div>
-				</form>
+				</div>
 			</ModalShell>
 
 			<ConfirmDialog

@@ -186,7 +186,7 @@ export function ConfirmDialog({
 				aria-labelledby={titleId}
 				aria-describedby={description ? descId : undefined}
 				onClick={(e) => e.stopPropagation()}
-				className={`w-full max-w-sm rounded-2xl border border-stone-200/80 bg-white p-5 shadow-2xl dark:border-stone-800 dark:bg-stone-900 ${
+				className={`max-h-[85dvh] w-full max-w-sm overflow-y-auto overscroll-contain rounded-2xl border border-stone-200/80 bg-white p-5 shadow-2xl sm:p-6 dark:border-stone-800 dark:bg-stone-900 ${
 					isExiting ? "anim-modal-exit" : "anim-modal-enter"
 				}`}
 			>
@@ -329,7 +329,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
 
 	return (
 		<div
-			className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs sm:items-center sm:p-4 ${
+			className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 pt-6 backdrop-blur-xs sm:items-center sm:p-6 ${
 				isExiting ? "anim-backdrop-exit" : "anim-backdrop-enter"
 			}`}
 			onClick={onClose}
@@ -340,11 +340,11 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
 				aria-modal="true"
 				aria-labelledby={titleId}
 				onClick={(e) => e.stopPropagation()}
-				className={`safe-bottom max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-stone-200/80 bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6 dark:border-stone-800 dark:bg-stone-900 ${
+				className={`flex max-h-[85dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-stone-200/80 bg-white shadow-2xl sm:rounded-2xl dark:border-stone-800 dark:bg-stone-900 ${
 					isExiting ? "anim-sheet-exit sm:anim-modal-exit" : "anim-sheet-enter sm:anim-modal-enter"
 				}`}
 			>
-				<div className="mb-4 flex items-center justify-between gap-3 border-b border-stone-100 pb-3.5 dark:border-stone-800/80">
+				<div className="flex shrink-0 items-center justify-between gap-3 border-b border-stone-100 px-5 py-4 sm:px-6 dark:border-stone-800/80">
 					<div className="flex items-center gap-2">
 						<Keyboard className="h-4 w-4 text-orange-500" />
 						<h3 id={titleId} className="text-[15px] font-bold tracking-tight text-stone-900 dark:text-stone-100">
@@ -362,31 +362,44 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
 					</button>
 				</div>
 
-				<div className="space-y-5">
-					{SHORTCUT_GROUPS.map((group) => (
-						<div key={group.title}>
-							<h4 className="mb-2 text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
-								{group.title}
-							</h4>
-							<div className="divide-y divide-stone-100 rounded-xl border border-stone-200/70 bg-stone-50/50 dark:divide-stone-800/70 dark:border-stone-800 dark:bg-stone-800/30">
-								{group.items.map((item) => (
-									<div key={item.label} className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs">
-										<span className="text-stone-700 dark:text-stone-300">{item.label}</span>
-										<span className="flex shrink-0 items-center gap-1">
-											{item.keys.map((k, idx) => (
-												<span key={`${k}-${idx}`} className="inline-flex items-center gap-1">
-													{idx > 0 && <span className="text-[10px] text-stone-400">+</span>}
-													<kbd className="inline-flex min-w-[22px] items-center justify-center rounded-md border border-stone-200/90 border-b-2 bg-white px-1.5 py-0.5 font-mono text-[11px] font-medium text-stone-700 shadow-2xs dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200">
-														{k}
-													</kbd>
-												</span>
-											))}
-										</span>
-									</div>
-								))}
+				<div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
+					<div className="space-y-5">
+						{SHORTCUT_GROUPS.map((group) => (
+							<div key={group.title}>
+								<h4 className="mb-2 text-[11px] font-semibold tracking-wider text-stone-400 uppercase dark:text-stone-500">
+									{group.title}
+								</h4>
+								<div className="divide-y divide-stone-100 rounded-xl border border-stone-200/70 bg-stone-50/50 dark:divide-stone-800/70 dark:border-stone-800 dark:bg-stone-800/30">
+									{group.items.map((item) => (
+										<div key={item.label} className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs">
+											<span className="text-stone-700 dark:text-stone-300">{item.label}</span>
+											<span className="flex shrink-0 items-center gap-1">
+												{item.keys.map((k, idx) => (
+													<span key={`${k}-${idx}`} className="inline-flex items-center gap-1">
+														{idx > 0 && <span className="text-[10px] text-stone-400">+</span>}
+														<kbd className="inline-flex min-w-[22px] items-center justify-center rounded-md border border-stone-200/90 border-b-2 bg-white px-1.5 py-0.5 font-mono text-[11px] font-medium text-stone-700 shadow-2xs dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200">
+															{k}
+														</kbd>
+													</span>
+												))}
+											</span>
+										</div>
+									))}
+								</div>
 							</div>
-						</div>
-					))}
+						))}
+					</div>
+				</div>
+
+				<div className="flex shrink-0 items-center justify-between border-t border-stone-100 bg-stone-50/70 px-5 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] text-[11px] text-stone-400 sm:px-6 sm:py-3 dark:border-stone-800/80 dark:bg-stone-900/95 dark:text-stone-500">
+					<span>按 ? 或 Esc 关闭</span>
+					<button
+						type="button"
+						onClick={onClose}
+						className="rounded-lg px-2.5 py-1 text-xs font-medium text-stone-600 transition hover:bg-stone-200/60 hover:text-stone-900 active:scale-[0.97] dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+					>
+						关闭
+					</button>
 				</div>
 			</div>
 		</div>
