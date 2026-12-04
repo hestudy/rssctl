@@ -1956,6 +1956,16 @@ svg.cf-img-invert {
 	border: 1px solid var(--reader-border);
 }
 
+.article-prose img.article-embed-thumb {
+	height: auto;
+	margin: 0;
+	padding: 0 !important;
+	object-fit: cover;
+	cursor: pointer;
+	background: var(--reader-code-bg) !important;
+	filter: none !important;
+}
+
 .article-prose .article-embed-thumb img {
 	width: 100%;
 	height: 100%;

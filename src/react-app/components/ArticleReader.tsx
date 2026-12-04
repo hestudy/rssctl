@@ -1449,7 +1449,9 @@ export function ArticleReader({
 			return;
 		}
 		const cfHeadings = Array.from(
-			container.querySelectorAll<HTMLElement>('h1[id^="cf-h-"], h2[id^="cf-h-"], h3[id^="cf-h-"], h4[id^="cf-h-"]'),
+			container.querySelectorAll<HTMLElement>(
+				'h1[id^="cf-h-"], h2[id^="cf-h-"], h3[id^="cf-h-"], h4[id^="cf-h-"], h1[id^="cf-anchor-"], h2[id^="cf-anchor-"], h3[id^="cf-anchor-"], h4[id^="cf-anchor-"]',
+			),
 		);
 		const headings =
 			cfHeadings.length > 0

@@ -342,7 +342,7 @@ function isValidLazyImageUrl(val: string | null | undefined): val is string {
 	if (!val) return false;
 	const trimmed = val.trim();
 	if (!trimmed || trimmed.length < 2) return false;
-	if (/^(?:javascript|vbscript|data:text\/html|mailto|tel):/i.test(trimmed)) return false;
+	if (/^(?:javascript:|vbscript:|data:text\/html|mailto:|tel:)/i.test(trimmed)) return false;
 	if (isPlaceholderImageSrc(trimmed)) return false;
 	if (/^(?:https?:\/\/|\/\/|\/|\.\/|\.\.\/|data:image\/)/i.test(trimmed)) return true;
 	// Reject boolean/numeric/flag tokens like original="true" or file="1"
@@ -1939,7 +1939,7 @@ export function normalizeArticleDocument(
 				}
 				continue;
 			}
-			if ((lower === "href" || lower === "src" || lower === "xlink:href") && /^\s*(?:javascript|vbscript|data:text\/html):/i.test(attr.value)) {
+			if ((lower === "href" || lower === "src" || lower === "xlink:href") && /^\s*(?:javascript:|vbscript:|data:text\/html)/i.test(attr.value)) {
 				el.removeAttribute(attr.name);
 				continue;
 			}

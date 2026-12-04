@@ -45,7 +45,7 @@ function resolveUrl(
 ): string | null {
 	const trimmed = decodeUrlEntities(raw).trim();
 	if (!trimmed) return null;
-	if (/^(javascript|vbscript|data:text\/html):/i.test(trimmed)) {
+	if (/^(?:javascript:|vbscript:|data:text\/html)/i.test(trimmed)) {
 		return null;
 	}
 	if (/^data:image\//i.test(trimmed)) {

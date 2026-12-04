@@ -3,6 +3,7 @@ import type { ArticlePipelinePayload, FulltextMode } from "../../shared/types";
 import { enrichArticleIfEligible, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
 import { hasExpiringImageUrls, mirrorArticleImagesToR2 } from "../services/image-proxy";
+import { syncArticleMetadataAfterFulltext } from "../services/rss-fetcher";
 import { getAppSettings } from "../services/settings";
 
 /**
@@ -61,10 +62,14 @@ export async function runArticlePipeline(
 				timeout: "45 seconds",
 			},
 			async () => {
-				return extractFulltextForArticle(env, articleId, {
+				const result = await extractFulltextForArticle(env, articleId, {
 					force: forceFulltext,
 					preferBrowser,
 				});
+				if (result.updated) {
+					await syncArticleMetadataAfterFulltext(env, articleId, { byline: result.byline }).catch(() => {});
+				}
+				return result;
 			},
 		);
 		// If post-fulltext redirect / rel=canonical / content_hash matched an existing canonical,
@@ -146,7 +151,7 @@ export async function runArticlePipeline(
 					articleUrl: row.url,
 					pin: isStarred,
 					forceAll: isStarred || isHighScore,
-					maxImages: 12,
+					maxImages: 30,
 				});
 				return {
 					skipped: false,

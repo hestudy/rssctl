@@ -1940,21 +1940,21 @@ export function App() {
 			const isOpeningFromDigest = !selectedArticleId;
 			const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 768;
 
-			if (options && "context" in options) {
-				setActiveDigestContext(options.context ?? null);
+			if (options?.context && (options.context.whyItMatters || options.context.readingAngle)) {
+				setActiveDigestContext(options.context);
 			} else {
 				const matchedMustRead = digestDetailQuery.data?.content_json?.must_reads?.find(
 					(item) => item.article_id === articleId,
 				);
 				if (matchedMustRead) {
 					setActiveDigestContext({
-						digestId: digestDetailQuery.data?.id,
-						digestDate: targetDate,
+						digestId: options?.context?.digestId ?? digestDetailQuery.data?.id,
+						digestDate: options?.context?.digestDate ?? targetDate,
 						whyItMatters: matchedMustRead.why_it_matters,
 						readingAngle: matchedMustRead.reading_angle,
 					});
 				} else {
-					setActiveDigestContext(null);
+					setActiveDigestContext(options?.context ?? null);
 				}
 			}
 

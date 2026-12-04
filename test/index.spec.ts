@@ -726,6 +726,41 @@ describe("Reader DOM normalization & in-place translation block engine", () => {
 		expect(hydrated).not.toContain('target="_blank"');
 		expect(hydrated).not.toContain("<script>");
 	});
+
+	it("blocks data:text/html, and data:text/html;base64, XSS payloads in normalizeArticleDocument and sanitizeHtml", async () => {
+		const rawHtml = `
+			<p>
+				<a id="a1" href="data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;">Data HTML comma</a>
+				<a id="a2" href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">Data HTML base64</a>
+				<a id="a3" href="javascript:alert(1)">JS</a>
+				<a id="a4" href="vbscript:msgbox(1)">VBS</a>
+				<a id="a5" href="https://example.com/safe">Safe Link</a>
+			</p>
+			<p>
+				<img id="i1" src="data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;" alt="bad1" />
+				<img id="i2" data-src="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==" alt="bad2" />
+				<img id="i3" data-src="https://cdn.example.com/real.jpg" alt="good" />
+			</p>
+			<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40" viewBox="0 0 120 40">
+				<a xlink:href="data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;"><rect x="0" y="0" width="120" height="40" /></a>
+			</svg>
+		`;
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${rawHtml}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike, { baseUrl: "https://example.com/post" });
+
+		const outHtml = document.body.innerHTML;
+		expect(outHtml).not.toMatch(/data:text\/html/i);
+		expect(outHtml).not.toMatch(/javascript:/i);
+		expect(outHtml).not.toMatch(/vbscript:/i);
+		expect(outHtml).toContain('href="https://example.com/safe"');
+		expect(outHtml).toContain('src="https://cdn.example.com/real.jpg"');
+
+		const sanitized = await sanitizeHtml(rawHtml, "https://example.com/post");
+		expect(sanitized).not.toMatch(/data:text\/html/i);
+		expect(sanitized).not.toMatch(/javascript:/i);
+		expect(sanitized).not.toMatch(/vbscript:/i);
+		expect(sanitized).toContain('href="https://example.com/safe"');
+	});
 });
 
 describe("Fulltext blocked/error page guard", () => {
