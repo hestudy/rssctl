@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { Feed, FeedTier, FilterRule, Folder, FulltextMode } from "../../shared/types";
 import { isSafeHttpUrl } from "../services/crypto";
+import { resolveDisplayIconUrl } from "../services/image-proxy";
 import {
 	applyFilterRulesToRecentArticles,
 	isValidRuleAction,
@@ -245,18 +246,36 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		const starred = Number(((starredRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
 		const latest_fetched_at = Number(((latestRes.results?.[0] as { latest?: number } | undefined)?.latest) ?? 0);
 
-		return c.json(
-			mergeFeedsWithUnreadCounts(feeds, unreadRows, {
-				total,
-				starred,
-				latest_fetched_at,
-			}),
+		const merged = mergeFeedsWithUnreadCounts(feeds, unreadRows, {
+			total,
+			starred,
+			latest_fetched_at,
+		});
+		const feedsWithIcons = await Promise.all(
+			merged.feeds.map(async (f) => ({
+				...f,
+				icon_url: await resolveDisplayIconUrl(f.icon_url, f.site_url || f.feed_url, c.env.IMAGE_PROXY_SECRET),
+			})),
 		);
+
+		return c.json({
+			...merged,
+			feeds: feedsWithIcons,
+		});
 	})
 	.get("/feeds/health", async (c) => {
 		const days = Number(c.req.query("days")) || 30;
 		const report = await getFeedHealthReport(c.env, days);
-		return c.json(report);
+		const feedsWithIcons = await Promise.all(
+			report.feeds.map(async (f) => ({
+				...f,
+				icon_url: await resolveDisplayIconUrl(f.icon_url, f.feed_url, c.env.IMAGE_PROXY_SECRET),
+			})),
+		);
+		return c.json({
+			...report,
+			feeds: feedsWithIcons,
+		});
 	})
 	.post("/feeds", async (c) => {
 		const body = await c.req
@@ -328,8 +347,18 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 
 		const refreshResult = await refreshFeed(c.env, created);
 		const updated = await c.env.DB.prepare("SELECT * FROM feeds WHERE id = ?").bind(id).first<Feed>();
+		const displayFeed = updated
+			? {
+					...updated,
+					icon_url: await resolveDisplayIconUrl(
+						updated.icon_url,
+						updated.site_url || updated.feed_url,
+						c.env.IMAGE_PROXY_SECRET,
+					),
+				}
+			: updated;
 
-		return c.json({ feed: updated, refresh: refreshResult }, 201);
+		return c.json({ feed: displayFeed, refresh: refreshResult }, 201);
 	})
 	.patch("/feeds/:id", async (c) => {
 		const id = c.req.param("id");
@@ -397,7 +426,11 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 
 		const feed = await c.env.DB.prepare("SELECT * FROM feeds WHERE id = ?").bind(id).first<Feed>();
 		if (!feed) return c.json({ error: "订阅源不存在" }, 404);
-		return c.json({ feed });
+		const displayFeed = {
+			...feed,
+			icon_url: await resolveDisplayIconUrl(feed.icon_url, feed.site_url || feed.feed_url, c.env.IMAGE_PROXY_SECRET),
+		};
+		return c.json({ feed: displayFeed });
 	})
 	.delete("/feeds/:id", async (c) => {
 		const id = c.req.param("id");

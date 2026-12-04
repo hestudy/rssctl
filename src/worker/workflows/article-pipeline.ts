@@ -2,6 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import type { ArticlePipelinePayload, FulltextMode } from "../../shared/types";
 import { enrichArticleIfEligible, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
+import { hasExpiringImageUrls, mirrorArticleImagesToR2 } from "../services/image-proxy";
 import { getAppSettings } from "../services/settings";
 
 /**
@@ -48,8 +49,9 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 
 		// Step 3: AI summarization, title translation, tagging, and relevance scoring
 		// Automatic runs respect `ai_min_words` and `ai_daily_limit`; manual `forceAi` bypasses both.
+		let aiScore: number | null = null;
 		if (policy.runAi) {
-			await step.do(
+			const aiResult = await step.do(
 				"ai-summarize",
 				{
 					retries: { limit: 3, delay: "10 seconds", backoff: "exponential" },
@@ -58,7 +60,7 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 				async () => {
 					const result = await enrichArticleIfEligible(this.env, articleId, { force: forceAi });
 					if (result.skipped) {
-						return { skipped: true, reason: result.reason, wordCount: result.wordCount ?? 0 };
+						return { skipped: true, reason: result.reason, wordCount: result.wordCount ?? 0, score: null as number | null };
 					}
 					return {
 						skipped: false,
@@ -70,7 +72,68 @@ export class ArticlePipelineWorkflow extends WorkflowEntrypoint<Env, ArticlePipe
 					};
 				},
 			);
+			aiScore = aiResult.score;
 		}
+
+		// Step 3.5: Single batched R2 image mirroring step for high-score, starred, or expiring-URL articles
+		await step.do(
+			"mirror-images",
+			{
+				retries: { limit: 1, delay: "5 seconds" },
+				timeout: "45 seconds",
+			},
+			async () => {
+				try {
+					const row = await this.env.DB.prepare(
+						"SELECT content_r2_key, url, ai_score, is_starred FROM articles WHERE id = ?",
+					)
+						.bind(articleId)
+						.first<{
+							content_r2_key: string | null;
+							url: string | null;
+							ai_score: number | null;
+							is_starred: number;
+						}>();
+					if (!row?.content_r2_key) {
+						return { skipped: true, reason: "no-content" };
+					}
+					const obj = await this.env.BUCKET.get(row.content_r2_key);
+					if (!obj) {
+						return { skipped: true, reason: "missing-r2-body" };
+					}
+					const html = await obj.text();
+					const isStarred = row.is_starred === 1;
+					const effectiveScore = row.ai_score ?? aiScore ?? 0;
+					const isHighScore = effectiveScore >= 4;
+					const hasExpiring = hasExpiringImageUrls(html, row.url);
+
+					if (!isStarred && !isHighScore && !hasExpiring) {
+						return { skipped: true, reason: "not-eligible" };
+					}
+
+					const result = await mirrorArticleImagesToR2(this.env, {
+						html,
+						articleUrl: row.url,
+						pin: isStarred,
+						forceAll: isStarred || isHighScore,
+						maxImages: 12,
+					});
+					return {
+						skipped: false,
+						scanned: result.scanned,
+						mirrored: result.mirrored,
+						alreadyCached: result.skipped,
+						failed: result.failed,
+					};
+				} catch (err) {
+					return {
+						skipped: true,
+						reason: "error",
+						error: err instanceof Error ? err.message : String(err),
+					};
+				}
+			},
+		);
 
 		// Step 4: Optional auto bilingual translation for priority feeds
 		if (policy.runAutoTranslate) {

@@ -1,6 +1,116 @@
-import PostalMime from "postal-mime";
+import PostalMime, { type Attachment } from "postal-mime";
+import { isSafeHttpUrl } from "./crypto";
 import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
 import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
+
+const INLINE_CID_DATA_URI_MAX_BYTES = 64 * 1024; // 64 KB
+const INLINE_CID_R2_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const MIME_TO_EXT: Record<string, string> = {
+	"image/jpeg": "jpg",
+	"image/jpg": "jpg",
+	"image/png": "png",
+	"image/gif": "gif",
+	"image/webp": "webp",
+	"image/avif": "avif",
+	"image/svg+xml": "svg",
+	"image/bmp": "bmp",
+	"image/x-icon": "ico",
+	"image/vnd.microsoft.icon": "ico",
+};
+
+function uint8ToBase64(bytes: Uint8Array): string {
+	let binary = "";
+	const chunkSize = 0x8000;
+	for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+		const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+		binary += String.fromCharCode(...slice);
+	}
+	return btoa(binary);
+}
+
+function attachmentContentToBytes(content: Attachment["content"], encoding?: Attachment["encoding"]): Uint8Array | null {
+	if (content instanceof Uint8Array) return content;
+	if (content instanceof ArrayBuffer) return new Uint8Array(content);
+	if (typeof content === "string") {
+		if (encoding === "base64") {
+			try {
+				const bin = atob(content.replace(/\s+/g, ""));
+				const bytes = new Uint8Array(bin.length);
+				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+				return bytes;
+			} catch {
+				return null;
+			}
+		}
+		return new TextEncoder().encode(content);
+	}
+	return null;
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", bytes);
+	return Array.from(new Uint8Array(digest))
+		.map((b) => b.toString(16).padStart(2, "0"))
+		.join("");
+}
+
+/**
+ * Resolves RFC 2392 inline `cid:` image attachments in newsletter HTML:
+ * - Images <= 64 KB are inlined as `data:<mime>;base64,...`.
+ * - Larger images (<= 5 MB) are persisted to R2 at `articles/<feedId>/<articleId>/cid/<sha256>.<ext>`
+ *   and rewritten to `/api/cid-image?key=...` (which `GET /api/articles/:id` signs on read).
+ */
+export async function resolveInlineCidImages(
+	bucket: R2Bucket | undefined,
+	rawHtml: string,
+	attachments: Attachment[] | undefined,
+	meta: { feedId: string; articleId: string },
+): Promise<string> {
+	if (!rawHtml || !attachments || attachments.length === 0 || !/cid:/i.test(rawHtml)) {
+		return rawHtml;
+	}
+
+	const cidMap = new Map<string, string>();
+	for (const att of attachments) {
+		if (!att.contentId) continue;
+		const mimeType = (att.mimeType || "").split(";")[0].trim().toLowerCase();
+		if (!mimeType.startsWith("image/")) continue;
+
+		const normalizedCid = att.contentId.trim().replace(/^<+|>+$/g, "").trim().toLowerCase();
+		if (!normalizedCid || cidMap.has(normalizedCid)) continue;
+
+		const bytes = attachmentContentToBytes(att.content, att.encoding);
+		if (!bytes || bytes.byteLength === 0 || bytes.byteLength > INLINE_CID_R2_MAX_BYTES) continue;
+
+		if (bytes.byteLength <= INLINE_CID_DATA_URI_MAX_BYTES) {
+			cidMap.set(normalizedCid, `data:${mimeType};base64,${uint8ToBase64(bytes)}`);
+		} else if (bucket) {
+			const hash = await sha256Hex(bytes);
+			const ext = MIME_TO_EXT[mimeType] || "bin";
+			const r2Key = `articles/${meta.feedId}/${meta.articleId}/cid/${hash}.${ext}`;
+			await bucket.put(r2Key, bytes, {
+				httpMetadata: { contentType: mimeType },
+			});
+			cidMap.set(normalizedCid, `/api/cid-image?key=${encodeURIComponent(r2Key)}`);
+		}
+	}
+
+	if (cidMap.size === 0) return rawHtml;
+
+	return rawHtml.replace(/(src\s*=\s*)(["'])cid:([^"']+)\2/gi, (full, prefix: string, quote: string, rawCid: string) => {
+		const trimmed = rawCid.trim().replace(/^<+|>+$/g, "");
+		let replacement = cidMap.get(trimmed.toLowerCase());
+		if (!replacement) {
+			try {
+				replacement = cidMap.get(decodeURIComponent(trimmed).toLowerCase());
+			} catch {
+				// ignore malformed percent encoding
+			}
+		}
+		return replacement ? `${prefix}${quote}${replacement}${quote}` : full;
+	});
+}
 
 export interface NewsletterIngestResult {
 	feedId: string;
@@ -49,8 +159,8 @@ export async function ingestNewsletterEmail(
 
 	const feedTitle = fromName || normalizedListId || fromAddress.split("@")[0] || fromAddress;
 	const domain = fromAddress.includes("@") ? fromAddress.split("@")[1] : null;
-	const siteUrl = domain ? `https://${domain}` : null;
-	const iconUrl = domain ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64` : null;
+	const siteUrl = domain && isSafeHttpUrl(`https://${domain}`) ? `https://${domain}` : null;
+	const iconUrl = siteUrl ? `${siteUrl}/favicon.ico` : null;
 
 	// Ensure default Newsletter folder exists if present
 	const newsletterFolder = await env.DB.prepare("SELECT id FROM folders WHERE id = 'folder-newsletter' LIMIT 1").first<{
@@ -108,10 +218,13 @@ export async function ingestNewsletterEmail(
 		},
 	});
 
-	// 2. Sanitize newsletter HTML (strips 1x1 open-tracking pixels, layout tables & unsafe scripts)
-	const cleanedHtml = await sanitizeHtml(rawHtml, {
+	// 2. Resolve inline MIME `cid:` images, then sanitize newsletter HTML (storing canonical URLs in R2)
+	const htmlWithCidResolved = await resolveInlineCidImages(env.BUCKET, rawHtml, parsed.attachments, {
+		feedId: feed.id,
+		articleId,
+	});
+	const cleanedHtml = await sanitizeHtml(htmlWithCidResolved, {
 		baseUrl: webUrl || siteUrl,
-		imageProxySecret: env.IMAGE_PROXY_SECRET,
 		articleTitle: title,
 	});
 	const contentKey = `articles/${feed.id}/${articleId}/content.html`;

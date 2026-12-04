@@ -676,6 +676,12 @@ function FeedNavItem({
 	onSelect: () => void;
 	onEdit: () => void;
 }) {
+	const [iconBroken, setIconBroken] = useState(false);
+
+	useEffect(() => {
+		setIconBroken(false);
+	}, [feed.icon_url]);
+
 	const isHighlighted = active || readingActive;
 	return (
 		<div
@@ -695,14 +701,15 @@ function FeedNavItem({
 				<span className="flex h-4 w-4 shrink-0 items-center justify-center">
 					{feed.type === "newsletter" ? (
 						<Mail className="h-3.5 w-3.5 text-amber-500" />
-					) : feed.icon_url ? (
+					) : feed.icon_url && !iconBroken ? (
 						<img
 							src={feed.icon_url}
 							alt=""
+							loading="lazy"
+							decoding="async"
+							referrerPolicy="no-referrer"
 							className="h-3.5 w-3.5 rounded-xs"
-							onError={(e) => {
-								e.currentTarget.style.display = "none";
-							}}
+							onError={() => setIconBroken(true)}
 						/>
 					) : (
 						<Rss className="h-3.5 w-3.5 text-stone-400" />

@@ -7,14 +7,25 @@ const TRACKER_PATTERNS = [
 	/list-manage\.com\/track\/open/i,
 	/mandrillapp\.com\/track\/open/i,
 	/sendgrid\.net\/wf\/open/i,
-	/mailgun\./i,
-	/beehiiv\.com\/.*\/open/i,
-	/convertkit-mail\d?\.com/i,
+	/mailgun\.[^/]+\/(?:o|track|open)\//i,
+	/email\.mg\.[^/]+\/o\//i,
+	/beehiiv\.com\/.*\/open(?:\/|\?|$)/i,
+	/convertkit-mail\d?\.com\/(?:o|track)\//i,
 	/pixel\.(wp|quantserve|facebook|twitter)\./i,
-	/\/track\/open/i,
-	/1x1\.(gif|png)/i,
-	/spacer\.(gif|png)/i,
+	/\/track\/open(?:\/|\?|$)/i,
+	/1x1\.(gif|png|webp)(\?|$)/i,
+	/spacer\.(gif|png|webp)(\?|$)/i,
 ];
+
+function decodeUrlEntities(raw: string): string {
+	let out = raw;
+	for (let i = 0; i < 2; i++) {
+		const next = decodeHtmlEntities(out);
+		if (next === out) break;
+		out = next;
+	}
+	return out;
+}
 
 function isTrackingPixel(src: string, width: string | null, height: string | null): boolean {
 	if ((width === "1" || width === "0") && (height === "1" || height === "0")) {
@@ -23,17 +34,52 @@ function isTrackingPixel(src: string, width: string | null, height: string | nul
 	return TRACKER_PATTERNS.some((pattern) => pattern.test(src));
 }
 
-function resolveUrl(raw: string, baseUrl?: string | null): string | null {
-	const trimmed = raw.trim();
+function isInternalCidImagePath(url: string): boolean {
+	return /^\/api\/cid-image\?key=[^&\s]+(?:&sig=[^&\s]+)?$/i.test(url);
+}
+
+function resolveUrl(
+	raw: string,
+	baseUrl?: string | null,
+	options?: { allowInternalCid?: boolean },
+): string | null {
+	const trimmed = decodeUrlEntities(raw).trim();
 	if (!trimmed) return null;
 	if (/^(javascript|vbscript|data:text\/html):/i.test(trimmed)) {
 		return null;
 	}
-	if (trimmed.startsWith("data:image/")) {
+	if (/^data:image\//i.test(trimmed)) {
 		return trimmed;
 	}
+	if (options?.allowInternalCid && isInternalCidImagePath(trimmed)) {
+		return trimmed;
+	}
+
+	const candidate = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+
+	let validBase: string | null = null;
+	if (baseUrl) {
+		try {
+			const parsedBase = new URL(decodeUrlEntities(baseUrl).trim());
+			if (parsedBase.protocol === "http:" || parsedBase.protocol === "https:") {
+				validBase = parsedBase.toString();
+			}
+		} catch {
+			validBase = null;
+		}
+	}
+
+	if (validBase) {
+		try {
+			const resolved = new URL(candidate, validBase).toString();
+			if (isSafeHttpUrl(resolved)) return resolved;
+		} catch {
+			// Fall through to absolute URL parsing so a bad baseUrl never kills absolute URLs
+		}
+	}
+
 	try {
-		const resolved = baseUrl ? new URL(trimmed, baseUrl).toString() : new URL(trimmed).toString();
+		const resolved = new URL(candidate).toString();
 		return isSafeHttpUrl(resolved) ? resolved : null;
 	} catch {
 		return null;
@@ -43,6 +89,7 @@ function resolveUrl(raw: string, baseUrl?: string | null): string | null {
 export interface SanitizeOptions {
 	baseUrl?: string | null;
 	imageProxySecret?: string;
+	proxySecret?: string;
 	articleTitle?: string | null;
 }
 
@@ -53,17 +100,18 @@ export interface SanitizeOptions {
  *    classes & legacy presentation attributes, converts safe iframes to embed cards).
  * 2. Streaming security & URL-rewrite pass via Cloudflare's native `HTMLRewriter`
  *    (strips scripts/event handlers, resolves relative URLs, strips tracking pixels,
- *    and signs images through `/api/image-proxy`).
+ *    and optionally signs images through `/api/image-proxy` when a secret is explicitly passed).
  */
 export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {}): Promise<string> {
 	if (!rawHtml || !rawHtml.trim()) return "";
 
-	const { baseUrl, imageProxySecret, articleTitle } = options;
+	const { baseUrl, imageProxySecret, proxySecret, articleTitle } = options;
+	const effectiveProxySecret = imageProxySecret || proxySecret;
 
 	let preNormalized = rawHtml;
 	try {
 		const { document } = parseHTML(`<!DOCTYPE html><html><body>${rawHtml}</body></html>`);
-		normalizeArticleDocument(document as unknown as DomDocumentLike, { articleTitle });
+		normalizeArticleDocument(document as unknown as DomDocumentLike, { articleTitle, baseUrl });
 		preNormalized = document.body?.innerHTML || rawHtml;
 	} catch {
 		preNormalized = rawHtml;
@@ -119,23 +167,35 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 					el.getAttribute("src") ||
 					el.getAttribute("data-src") ||
 					el.getAttribute("data-original") ||
+					el.getAttribute("data-original-src") ||
+					el.getAttribute("data-actualsrc") ||
 					el.getAttribute("data-lazy-src");
 				const width = el.getAttribute("width");
 				const height = el.getAttribute("height");
 
-				if (!rawSrc || isTrackingPixel(rawSrc, width, height)) {
+				if (!rawSrc) {
 					el.remove();
 					return;
 				}
 
-				const resolved = resolveUrl(rawSrc, baseUrl);
+				const decodedSrc = decodeUrlEntities(rawSrc).trim();
+				if (!decodedSrc || isTrackingPixel(decodedSrc, width, height)) {
+					el.remove();
+					return;
+				}
+
+				const resolved = resolveUrl(decodedSrc, baseUrl, { allowInternalCid: true });
 				if (!resolved) {
 					el.remove();
 					return;
 				}
 
-				if (imageProxySecret && !resolved.startsWith("data:image/")) {
-					const proxied = await buildSignedImageProxyPath(resolved, imageProxySecret);
+				if (
+					effectiveProxySecret &&
+					!/^data:image\//i.test(resolved) &&
+					!isInternalCidImagePath(resolved)
+				) {
+					const proxied = await buildSignedImageProxyPath(resolved, effectiveProxySecret);
 					el.setAttribute("src", proxied);
 					el.setAttribute("data-original-src", resolved);
 				} else {
@@ -143,11 +203,43 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 				}
 
 				el.removeAttribute("srcset");
+				el.removeAttribute("sizes");
 				el.removeAttribute("data-src");
 				el.removeAttribute("data-original");
 				el.removeAttribute("data-lazy-src");
 				el.setAttribute("loading", "lazy");
 				el.setAttribute("referrerpolicy", "no-referrer");
+			},
+		})
+		.on("video", {
+			element(el) {
+				const poster = el.getAttribute("poster");
+				if (poster) {
+					const resolvedPoster = resolveUrl(poster, baseUrl);
+					if (resolvedPoster && !/^data:image\//i.test(resolvedPoster)) {
+						el.setAttribute("poster", resolvedPoster);
+					} else if (resolvedPoster) {
+						el.setAttribute("poster", resolvedPoster);
+					} else {
+						el.removeAttribute("poster");
+					}
+				}
+				const src = el.getAttribute("src");
+				if (src) {
+					const resolvedSrc = resolveUrl(src, baseUrl);
+					if (resolvedSrc) el.setAttribute("src", resolvedSrc);
+					else el.removeAttribute("src");
+				}
+			},
+		})
+		.on("audio, source", {
+			element(el) {
+				const src = el.getAttribute("src");
+				if (src) {
+					const resolvedSrc = resolveUrl(src, baseUrl);
+					if (resolvedSrc) el.setAttribute("src", resolvedSrc);
+					else el.removeAttribute("src");
+				}
 			},
 		});
 

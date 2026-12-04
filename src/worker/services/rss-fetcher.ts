@@ -5,7 +5,7 @@ import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
 import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
 import { extractFulltextForArticle } from "./fulltext";
-import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
+import { createExcerpt, decodeHtmlEntities, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 import { getAppSettings } from "./settings";
 
 export interface ParsedFeedItem {
@@ -33,7 +33,176 @@ const xmlParser = new XMLParser({
 	trimValues: true,
 	parseTagValue: false,
 	parseAttributeValue: false,
+	stopNodes: ["feed.entry.content", "feed.entry.summary"],
 });
+
+const IMAGE_URL_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|svg|bmp|ico)(?:[?#]|$)/i;
+
+function resolveFeedUrl(raw: string | null | undefined, baseUrl: string): string | null {
+	if (!raw) return null;
+	let trimmed = decodeHtmlEntities(raw).trim();
+	if (!trimmed) return null;
+	if (trimmed.startsWith("//")) {
+		trimmed = `https:${trimmed}`;
+	}
+	if (/^https?:\/\//i.test(trimmed)) {
+		return isSafeHttpUrl(trimmed) ? trimmed : null;
+	}
+	try {
+		const resolved = new URL(trimmed, baseUrl).toString();
+		return isSafeHttpUrl(resolved) ? resolved : null;
+	} catch {
+		return null;
+	}
+}
+
+function unwrapCdata(raw: string): string {
+	const trimmed = raw.trim();
+	if (trimmed.startsWith("<![CDATA[") && trimmed.endsWith("]]>")) {
+		return trimmed.slice(9, -3).trim();
+	}
+	return trimmed;
+}
+
+function extractAtomBody(val: unknown): string {
+	if (val == null) return "";
+	if (typeof val === "string") {
+		const unwrapped = unwrapCdata(val);
+		return unwrapped !== val.trim() ? unwrapped : decodeHtmlEntities(unwrapped);
+	}
+	if (Array.isArray(val)) return extractAtomBody(val[0]);
+	if (typeof val === "object") {
+		const obj = val as Record<string, unknown>;
+		const contentType = String(obj["@_type"] || "").toLowerCase().trim();
+		const raw =
+			typeof obj["#cdata"] === "string"
+				? obj["#cdata"]
+				: typeof obj["#text"] === "string"
+					? obj["#text"]
+					: "";
+		if (!raw) return "";
+		const trimmed = raw.trim();
+		if (trimmed.startsWith("<![CDATA[") && trimmed.endsWith("]]>")) {
+			return trimmed.slice(9, -3).trim();
+		}
+		if (contentType === "xhtml") {
+			return trimmed;
+		}
+		return decodeHtmlEntities(trimmed);
+	}
+	return "";
+}
+
+function isImageMediaDescriptor(type: string | null | undefined, medium: string | null | undefined, url: string): boolean {
+	const t = (type || "").toLowerCase().trim();
+	const m = (medium || "").toLowerCase().trim();
+	if (t.startsWith("image/")) return true;
+	if (m === "image") return true;
+	if (!t && !m && IMAGE_URL_EXT_RE.test(url)) return true;
+	return false;
+}
+
+function extractMediaImagesFromNode(node: Record<string, unknown>, baseUrl: string): string[] {
+	const primary: string[] = [];
+	const secondary: string[] = [];
+
+	const push = (target: string[], rawUrl: unknown) => {
+		if (typeof rawUrl !== "string") return;
+		const resolved = resolveFeedUrl(rawUrl, baseUrl);
+		if (resolved && !primary.includes(resolved) && !secondary.includes(resolved)) {
+			target.push(resolved);
+		}
+	};
+
+	// 1. RSS <enclosure url="..." type="image/..." />
+	for (const enc of toArray(node.enclosure)) {
+		if (!enc || typeof enc !== "object") continue;
+		const obj = enc as Record<string, unknown>;
+		const url = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
+		if (url && isImageMediaDescriptor(obj["@_type"] as string | undefined, undefined, url)) {
+			push(primary, url);
+		}
+	}
+
+	// 2. Atom <link rel="enclosure" type="image/..." href="..." />
+	for (const link of toArray(node.link)) {
+		if (!link || typeof link !== "object") continue;
+		const obj = link as Record<string, unknown>;
+		const rel = String(obj["@_rel"] || "").toLowerCase().trim();
+		const href = typeof obj["@_href"] === "string" ? obj["@_href"].trim() : "";
+		if (rel === "enclosure" && href && isImageMediaDescriptor(obj["@_type"] as string | undefined, undefined, href)) {
+			push(primary, href);
+		}
+	}
+
+	// 3. <media:content> and <media:group>
+	const mediaContents = [...toArray(node["media:content"])];
+	const mediaThumbnails = [...toArray(node["media:thumbnail"])];
+	for (const grp of toArray(node["media:group"])) {
+		if (!grp || typeof grp !== "object") continue;
+		const g = grp as Record<string, unknown>;
+		mediaContents.push(...toArray(g["media:content"]));
+		mediaThumbnails.push(...toArray(g["media:thumbnail"]));
+	}
+
+	for (const mc of mediaContents) {
+		if (!mc || typeof mc !== "object") continue;
+		const obj = mc as Record<string, unknown>;
+		const url = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
+		if (url && isImageMediaDescriptor(obj["@_type"] as string | undefined, obj["@_medium"] as string | undefined, url)) {
+			push(primary, url);
+		}
+	}
+
+	for (const mt of mediaThumbnails) {
+		if (!mt || typeof mt !== "object") continue;
+		const obj = mt as Record<string, unknown>;
+		const url = typeof obj["@_url"] === "string" ? obj["@_url"].trim() : "";
+		if (url) push(secondary, url);
+	}
+
+	// 4. <itunes:image href="..." />
+	for (const itImg of toArray(node["itunes:image"])) {
+		if (typeof itImg === "string") {
+			push(secondary, itImg);
+		} else if (itImg && typeof itImg === "object") {
+			const obj = itImg as Record<string, unknown>;
+			push(secondary, obj["@_href"] || obj["@_url"] || extractText(obj));
+		}
+	}
+
+	// 5. Item-level <image>
+	if (node.image) {
+		if (typeof node.image === "string") {
+			push(secondary, node.image);
+		} else if (typeof node.image === "object") {
+			const obj = node.image as Record<string, unknown>;
+			push(secondary, extractText(obj.url) || obj["@_href"] || obj["@_url"] || extractText(obj));
+		}
+	}
+
+	return [...primary, ...secondary];
+}
+
+function contentContainsImageUrl(contentHtml: string, imageUrl: string): boolean {
+	if (!contentHtml) return false;
+	if (contentHtml.includes(imageUrl)) return true;
+	const escaped = escapeHtmlText(imageUrl);
+	if (contentHtml.includes(escaped)) return true;
+	// Also compare protocol-agnostic form (http:// vs https://)
+	const noProto = imageUrl.replace(/^https?:\/\//i, "//");
+	if (contentHtml.includes(noProto) || contentHtml.includes(escapeHtmlText(noProto))) return true;
+	return false;
+}
+
+function prependLeadImageIfMissing(contentHtml: string, imageUrls: string[], title: string): string {
+	const leadUrl = imageUrls[0];
+	if (!leadUrl || contentContainsImageUrl(contentHtml, leadUrl)) {
+		return contentHtml;
+	}
+	const figure = `<figure><img src="${escapeHtmlText(leadUrl)}" alt="${escapeHtmlText(title)}" /></figure>`;
+	return contentHtml ? `${figure}\n${contentHtml}` : figure;
+}
 
 function extractText(val: unknown): string {
 	if (val == null) return "";
@@ -85,8 +254,8 @@ function extractAtomLink(links: unknown): string | null {
 
 function buildFaviconUrl(siteUrl: string | null, feedUrl: string): string | null {
 	try {
-		const host = new URL(siteUrl || feedUrl).hostname;
-		return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`;
+		const favicon = new URL("/favicon.ico", siteUrl || feedUrl).toString();
+		return isSafeHttpUrl(favicon) ? favicon : null;
 	} catch {
 		return null;
 	}
@@ -111,6 +280,9 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 				content_html?: string;
 				content_text?: string;
 				summary?: string;
+				image?: string;
+				banner_image?: string;
+				attachments?: Array<{ url?: string; mime_type?: string; title?: string }>;
 				date_published?: string;
 				date_modified?: string;
 				author?: { name?: string };
@@ -118,11 +290,13 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			}>;
 		};
 
-		const siteUrl = json.home_page_url || null;
+		const siteUrl = resolveFeedUrl(json.home_page_url, feedUrl);
+		const docBase = siteUrl || feedUrl;
 		const items: ParsedFeedItem[] = (json.items || []).slice(0, 50).map((item, index) => {
-			const url = item.url || item.external_url || null;
+			const url = resolveFeedUrl(item.url || item.external_url, docBase);
 			const guid = item.id || url || `${feedUrl}#${index}`;
-			const contentHtml =
+			const title = (item.title || "Untitled").trim();
+			const rawContentHtml =
 				item.content_html ||
 				item.summary ||
 				(item.content_text
@@ -131,10 +305,23 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 							.map((para) => `<p>${escapeHtmlText(para).replace(/\n/g, "<br/>")}</p>`)
 							.join("\n")
 					: "");
+			const itemBase = url || docBase;
+			const mediaUrls: string[] = [];
+			for (const candidate of [
+				item.banner_image,
+				item.image,
+				...(item.attachments || [])
+					.filter((a) => a.url && isImageMediaDescriptor(a.mime_type, undefined, a.url))
+					.map((a) => a.url),
+			]) {
+				const resolved = resolveFeedUrl(candidate, itemBase);
+				if (resolved && !mediaUrls.includes(resolved)) mediaUrls.push(resolved);
+			}
+			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
 			const author = item.authors?.[0]?.name || item.author?.name || null;
 			return {
 				guid,
-				title: (item.title || "Untitled").trim(),
+				title,
 				url,
 				author,
 				publishedAt: parseDateToUnix(item.date_published || item.date_modified),
@@ -142,11 +329,16 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			};
 		});
 
+		const iconUrl =
+			resolveFeedUrl(json.favicon, docBase) ||
+			resolveFeedUrl(json.icon, docBase) ||
+			buildFaviconUrl(siteUrl, feedUrl);
+
 		return {
 			title: (json.title || feedUrl).trim(),
 			siteUrl,
 			description: json.description?.trim() || null,
-			iconUrl: json.favicon || json.icon || buildFaviconUrl(siteUrl, feedUrl),
+			iconUrl,
 			items,
 		};
 	}
@@ -157,18 +349,22 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 	// Atom
 	if (doc.feed && typeof doc.feed === "object") {
 		const feed = doc.feed as Record<string, unknown>;
-		const siteUrl = extractAtomLink(feed.link);
+		const siteUrl = resolveFeedUrl(extractAtomLink(feed.link), feedUrl);
+		const docBase = siteUrl || feedUrl;
 		const entries = toArray(feed.entry);
 		const items: ParsedFeedItem[] = entries.slice(0, 50).map((entry, index) => {
 			const e = entry as Record<string, unknown>;
-			const url = extractAtomLink(e.link);
+			const url = resolveFeedUrl(extractAtomLink(e.link), docBase);
 			const guid = extractText(e.id) || url || `${feedUrl}#${index}`;
+			const title = extractText(e.title) || "Untitled";
 			const authorObj = e.author as Record<string, unknown> | undefined;
 			const author = authorObj ? extractText(authorObj.name) || extractText(authorObj) : null;
-			const contentHtml = extractText(e.content) || extractText(e.summary) || "";
+			const rawContentHtml = extractAtomBody(e.content) || extractAtomBody(e.summary) || "";
+			const mediaUrls = extractMediaImagesFromNode(e, url || docBase);
+			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
 			return {
 				guid,
-				title: extractText(e.title) || "Untitled",
+				title,
 				url,
 				author: author || null,
 				publishedAt: parseDateToUnix(e.published || e.updated),
@@ -176,11 +372,16 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			};
 		});
 
+		const iconUrl =
+			resolveFeedUrl(extractText(feed.icon), docBase) ||
+			resolveFeedUrl(extractText(feed.logo), docBase) ||
+			buildFaviconUrl(siteUrl, feedUrl);
+
 		return {
 			title: extractText(feed.title) || feedUrl,
 			siteUrl,
 			description: extractText(feed.subtitle) || null,
-			iconUrl: extractText(feed.icon) || extractText(feed.logo) || buildFaviconUrl(siteUrl, feedUrl),
+			iconUrl,
 			items,
 		};
 	}
@@ -191,23 +392,27 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 		| Record<string, unknown>
 		| undefined;
 	if (channel) {
-		const siteUrl = extractText(channel.link) || null;
+		const siteUrl = resolveFeedUrl(extractText(channel.link), feedUrl);
+		const docBase = siteUrl || feedUrl;
 		const rawItems = toArray(channel.item ?? (doc["rdf:RDF"] as Record<string, unknown> | undefined)?.item);
 		const items: ParsedFeedItem[] = rawItems.slice(0, 50).map((entry, index) => {
 			const item = entry as Record<string, unknown>;
-			const url = extractText(item.link) || null;
+			const url = resolveFeedUrl(extractText(item.link), docBase);
 			const guid = extractText(item.guid) || url || `${feedUrl}#${index}`;
-			const contentHtml =
+			const title = extractText(item.title) || "Untitled";
+			const rawContentHtml =
 				extractText(item["content:encoded"]) ||
 				extractText(item.content) ||
 				extractText(item.description) ||
 				extractText(item.summary) ||
 				"";
+			const mediaUrls = extractMediaImagesFromNode(item, url || docBase);
+			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
 			const author =
 				extractText(item["dc:creator"]) || extractText(item.author) || extractText(item.creator) || null;
 			return {
 				guid,
-				title: extractText(item.title) || "Untitled",
+				title,
 				url,
 				author,
 				publishedAt: parseDateToUnix(item.pubDate || item["dc:date"] || item.updated),
@@ -216,7 +421,9 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 		});
 
 		const imageObj = channel.image as Record<string, unknown> | undefined;
-		const iconUrl = (imageObj ? extractText(imageObj.url) : "") || buildFaviconUrl(siteUrl, feedUrl);
+		const iconUrl =
+			resolveFeedUrl(imageObj ? extractText(imageObj.url) : "", docBase) ||
+			buildFaviconUrl(siteUrl, feedUrl);
 
 		return {
 			title: extractText(channel.title) || feedUrl,
@@ -402,7 +609,6 @@ export async function refreshFeed(
 
 				const sanitized = await sanitizeHtml(item.contentHtml, {
 					baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
-					imageProxySecret: env.IMAGE_PROXY_SECRET,
 					articleTitle: item.title,
 				});
 				const contentKey = existing.content_r2_key || `articles/${feed.id}/${existing.id}/content.html`;
@@ -497,7 +703,6 @@ export async function refreshFeed(
 			const isBoosted = ruleEval.action === "boost" ? 1 : 0;
 			const sanitized = await sanitizeHtml(item.contentHtml, {
 				baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
-				imageProxySecret: env.IMAGE_PROXY_SECRET,
 				articleTitle: item.title,
 			});
 
@@ -754,7 +959,6 @@ export async function refreshSingleArticle(env: Env, articleId: string): Promise
 				if (matched) {
 					const sanitized = await sanitizeHtml(matched.contentHtml, {
 						baseUrl: matched.url || parsed.siteUrl || row.site_url || row.feed_url,
-						imageProxySecret: env.IMAGE_PROXY_SECRET,
 						articleTitle: matched.title,
 					});
 					const contentKey = row.content_r2_key || `articles/${row.feed_id}/${row.id}/content.html`;

@@ -1,5 +1,11 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
+import {
+	type DomElementLike,
+	isPlaceholderImageSrc,
+	pickBestSrcFromSrcset,
+	promoteLazyImageElement,
+} from "../../shared/article-dom";
 import type { FulltextMode, FulltextStatus } from "../../shared/types";
 import { isSafeHttpUrl } from "./crypto";
 import { countEffectiveWords, createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
@@ -65,12 +71,111 @@ export interface FulltextResult {
 	title?: string;
 }
 
+function countHtmlImages(html: string): number {
+	const matches = html.match(/<img\b[^>]*>/gi);
+	return matches ? matches.length : 0;
+}
+
+export function shouldOverwriteWithFulltext(params: {
+	existingHtml: string;
+	extractedHtml: string;
+	force?: boolean;
+}): boolean {
+	if (params.force) return true;
+	const existingLen = htmlToPlainText(params.existingHtml).length;
+	const extractedLen = htmlToPlainText(params.extractedHtml).length;
+	if (extractedLen < existingLen * 0.9 && existingLen > 400) {
+		return false;
+	}
+	const existingImgCount = countHtmlImages(params.existingHtml);
+	const extractedImgCount = countHtmlImages(params.extractedHtml);
+	if (existingImgCount > 0 && extractedImgCount === 0) {
+		// Only overwrite an image-bearing RSS item with a 0-image scrape when RSS was just a tiny stub
+		return existingLen < 120 && extractedLen >= 600;
+	}
+	return true;
+}
+
+function queryElements(root: { querySelectorAll(sel: string): ArrayLike<unknown> }, selector: string): DomElementLike[] {
+	return Array.from(root.querySelectorAll(selector)) as DomElementLike[];
+}
+
+function applyBaseHref(document: ReturnType<typeof parseHTML>["document"], finalUrl: string): void {
+	try {
+		for (const existingBase of queryElements(document, "base")) {
+			existingBase.remove();
+		}
+		const baseEl = document.createElement("base");
+		baseEl.setAttribute("href", finalUrl);
+		if (document.head) {
+			document.head.insertBefore(baseEl, document.head.firstChild);
+		} else if (document.documentElement) {
+			const head = document.createElement("head");
+			head.appendChild(baseEl);
+			document.documentElement.insertBefore(head, document.documentElement.firstChild);
+		}
+	} catch {
+		// ignore if DOM structure doesn't permit injecting <base>
+	}
+}
+
+/**
+ * Lightweight pre-pass before `@mozilla/readability` runs:
+ * rescues `<noscript>` images and promotes lazy-load attributes (WeChat `data-src`,
+ * Jianshu `data-original-src`, Zhihu `data-actualsrc`, UEditor `_src`, etc.) so
+ * Readability preserves them instead of stripping `<noscript>` or missing non-extension URLs.
+ */
+export function preNormalizeLazyImagesForReadability(
+	document: ReturnType<typeof parseHTML>["document"],
+): void {
+	const root = document.body || document.documentElement;
+	if (!root) return;
+
+	for (const noscript of queryElements(root, "noscript")) {
+		const parent = noscript.parentNode as DomElementLike | null;
+		if (!parent || typeof parent.insertBefore !== "function") {
+			noscript.remove();
+			continue;
+		}
+		const pictures = queryElements(noscript, "picture");
+		const imgsInPictures = new Set<DomElementLike>();
+		for (const pic of pictures) {
+			for (const img of queryElements(pic, "img")) {
+				imgsInPictures.add(img);
+			}
+		}
+		const looseImgs = queryElements(noscript, "img").filter((img) => !imgsInPictures.has(img));
+		const rescueNodes = [...pictures, ...looseImgs];
+		for (const node of rescueNodes) {
+			parent.insertBefore(node, noscript);
+		}
+		noscript.remove();
+	}
+
+	for (const img of queryElements(root, "img")) {
+		promoteLazyImageElement(img);
+	}
+
+	for (const picture of queryElements(root, "picture")) {
+		const img = picture.querySelector("img");
+		if (!img) continue;
+		if (isPlaceholderImageSrc(img.getAttribute("src"))) {
+			for (const srcEl of queryElements(picture, "source")) {
+				const best = pickBestSrcFromSrcset(srcEl.getAttribute("srcset") || srcEl.getAttribute("data-srcset"));
+				if (best && !isPlaceholderImageSrc(best)) {
+					img.setAttribute("src", best);
+					break;
+				}
+			}
+		}
+	}
+}
+
 /**
  * Tier 2: Lightweight HTTP fetch + linkedom + @mozilla/readability
  */
 async function extractViaFetch(
 	url: string,
-	imageProxySecret?: string,
 	articleTitle?: string | null,
 ): Promise<string | null> {
 	if (!isSafeHttpUrl(url)) return null;
@@ -95,23 +200,18 @@ async function extractViaFetch(
 	const rawHtml = await res.text();
 	if (!rawHtml || rawHtml.length < 200) return null;
 
+	const finalUrl = res.url && isSafeHttpUrl(res.url) ? res.url : url;
 	const { document } = parseHTML(rawHtml);
-	// Provide base URI so Readability resolves relative links cleanly
-	try {
-		const baseEl = document.createElement("base");
-		baseEl.setAttribute("href", url);
-		document.head?.appendChild(baseEl);
-	} catch {
-		// ignore if document.head is unavailable
-	}
+	// Provide final post-redirect base URI & promote lazy images before Readability runs
+	applyBaseHref(document, finalUrl);
+	preNormalizeLazyImagesForReadability(document);
 
 	const reader = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0]);
 	const parsed = reader.parse();
 	if (!parsed?.content) return null;
 
 	const cleaned = await sanitizeHtml(parsed.content, {
-		baseUrl: url,
-		imageProxySecret,
+		baseUrl: finalUrl,
 		articleTitle: articleTitle || parsed.title,
 	});
 	const plain = htmlToPlainText(cleaned);
@@ -126,7 +226,6 @@ async function extractViaFetch(
 async function extractViaBrowserRun(
 	env: Env,
 	url: string,
-	imageProxySecret?: string,
 	articleTitle?: string | null,
 ): Promise<string | null> {
 	if (!isSafeHttpUrl(url) || !env.BROWSER) return null;
@@ -139,16 +238,12 @@ async function extractViaBrowserRun(
 		});
 
 		if (!res.ok) return null;
-		const json = (await res.json()) as { success?: boolean; result?: string };
+		const json = (await res.json()) as { success?: boolean; result?: string; url?: string };
 		if (json.success && typeof json.result === "string" && json.result.length > 200) {
+			const finalUrl = json.url && isSafeHttpUrl(json.url) ? json.url : url;
 			const { document } = parseHTML(json.result);
-			try {
-				const baseEl = document.createElement("base");
-				baseEl.setAttribute("href", url);
-				document.head?.appendChild(baseEl);
-			} catch {
-				// ignore if document.head is unavailable
-			}
+			applyBaseHref(document, finalUrl);
+			preNormalizeLazyImagesForReadability(document);
 			const reader = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0]);
 			const parsed = reader.parse();
 			// Never fall back to raw full-page HTML (nav/sidebar/footer); at most fall back to <article>/<main>
@@ -156,8 +251,7 @@ async function extractViaBrowserRun(
 			const candidate = parsed?.content || fallbackMain;
 			if (!candidate) return null;
 			const cleaned = await sanitizeHtml(candidate, {
-				baseUrl: url,
-				imageProxySecret,
+				baseUrl: finalUrl,
 				articleTitle: articleTitle || parsed?.title,
 			});
 			const plain = htmlToPlainText(cleaned);
@@ -217,7 +311,7 @@ export async function extractFulltextForArticle(
 
 	if (!useBrowserFirst) {
 		try {
-			extractedHtml = await extractViaFetch(row.url, env.IMAGE_PROXY_SECRET, row.title);
+			extractedHtml = await extractViaFetch(row.url, row.title);
 			if (extractedHtml) {
 				newStatus = "fetched";
 			}
@@ -235,13 +329,13 @@ export async function extractFulltextForArticle(
 
 	// Fallback to Tier 3 Browser Run when Tier 2 failed or browser mode is explicitly requested
 	if (!extractedHtml) {
-		extractedHtml = await extractViaBrowserRun(env, row.url, env.IMAGE_PROXY_SECRET, row.title);
+		extractedHtml = await extractViaBrowserRun(env, row.url, row.title);
 		if (extractedHtml) {
 			newStatus = "browser";
 		} else if (useBrowserFirst) {
 			// If browser mode was preferred but unavailable, still try lightweight fetch as fallback
 			try {
-				extractedHtml = await extractViaFetch(row.url, env.IMAGE_PROXY_SECRET, row.title);
+				extractedHtml = await extractViaFetch(row.url, row.title);
 				if (extractedHtml) {
 					newStatus = "fetched";
 				}
@@ -261,10 +355,8 @@ export async function extractFulltextForArticle(
 		return { status: row.fulltext_status, updated: false };
 	}
 
-	// Only overwrite if extracted content is meaningfully richer than RSS snippet (or forced)
-	const existingLen = htmlToPlainText(existingHtml).length;
-	const extractedLen = htmlToPlainText(extractedHtml).length;
-	if (!options.force && extractedLen < existingLen * 0.9 && existingLen > 400) {
+	// Only overwrite if extracted content is meaningfully richer and does not wipe out RSS images
+	if (!shouldOverwriteWithFulltext({ existingHtml, extractedHtml, force: options.force })) {
 		return { status: row.fulltext_status, updated: false };
 	}
 

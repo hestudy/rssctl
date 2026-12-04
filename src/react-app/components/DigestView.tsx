@@ -156,6 +156,8 @@ function ArticleFavicon({ url, title }: { url: string | null; title: string }) {
 				src={url}
 				alt={title}
 				loading="lazy"
+				decoding="async"
+				referrerPolicy="no-referrer"
 				onError={() => setBroken(true)}
 				className="h-4 w-4 shrink-0 rounded-sm object-cover ring-1 ring-black/5 dark:ring-white/10"
 			/>

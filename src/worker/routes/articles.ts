@@ -12,6 +12,13 @@ import type {
 } from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
 import { extractFulltextForArticle } from "../services/fulltext";
+import {
+	DEFAULT_SELF_HOSTS,
+	getPreviousProxySecret,
+	mirrorArticleImagesToR2,
+	resolveDisplayIconUrl,
+	rewriteHtmlImageProxyUrls,
+} from "../services/image-proxy";
 import { refreshSingleArticle } from "../services/rss-fetcher";
 
 /**
@@ -241,8 +248,22 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles").first<{ latest: number }>(),
 		]);
 
+		const iconCache = new Map<string, Promise<string | null>>();
+		const articles = await Promise.all(
+			results.map(async (row) => {
+				let iconPromise = iconCache.get(row.feed_id);
+				if (!iconPromise) {
+					iconPromise = resolveDisplayIconUrl(row.feed_icon_url, row.url, c.env.IMAGE_PROXY_SECRET);
+					iconCache.set(row.feed_id, iconPromise);
+				}
+				const mapped = mapArticleRow(row);
+				mapped.feed_icon_url = await iconPromise;
+				return mapped;
+			}),
+		);
+
 		return c.json({
-			articles: results.map(mapArticleRow),
+			articles,
 			has_more: results.length === limit,
 			synced_at: latestRow?.latest ?? 0,
 		});
@@ -300,6 +321,24 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			if (obj) contentHtml = await obj.text();
 		}
 
+		let requestHost = "";
+		try {
+			requestHost = new URL(c.req.url).hostname.toLowerCase();
+		} catch {
+			requestHost = "";
+		}
+		const blockedHosts = requestHost ? [requestHost, ...DEFAULT_SELF_HOSTS] : [...DEFAULT_SELF_HOSTS];
+
+		const [rewrittenHtml, displayIconUrl] = await Promise.all([
+			rewriteHtmlImageProxyUrls(contentHtml, {
+				secret: c.env.IMAGE_PROXY_SECRET,
+				previousSecret: getPreviousProxySecret(c.env),
+				articleUrl: row.url,
+				blockedHosts,
+			}),
+			resolveDisplayIconUrl(row.feed_icon_url, row.url, c.env.IMAGE_PROXY_SECRET),
+		]);
+
 		let translation: ArticleTranslation | null = null;
 		if (row.translation_r2_key) {
 			const tObj = await c.env.BUCKET.get(row.translation_r2_key);
@@ -314,7 +353,8 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 
 		const detail: ArticleDetail = {
 			...mapArticleRow(row),
-			content_html: contentHtml,
+			feed_icon_url: displayIconUrl,
+			content_html: rewrittenHtml,
 			translation,
 		};
 
@@ -358,6 +398,27 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			await c.env.DB.prepare(`UPDATE articles SET ${sets.join(", ")} WHERE id = ?`)
 				.bind(...vals)
 				.run();
+		}
+
+		// Pin starred article images in R2 (`images/pinned/`) so starred archive never suffers image rot
+		if (body.is_starred === true) {
+			c.executionCtx.waitUntil(
+				(async () => {
+					const row = await c.env.DB.prepare("SELECT content_r2_key, url FROM articles WHERE id = ?")
+						.bind(id)
+						.first<{ content_r2_key: string | null; url: string | null }>();
+					if (!row?.content_r2_key) return;
+					const obj = await c.env.BUCKET.get(row.content_r2_key);
+					if (!obj) return;
+					const html = await obj.text();
+					await mirrorArticleImagesToR2(c.env, {
+						html,
+						articleUrl: row.url,
+						pin: true,
+						maxImages: 12,
+					});
+				})().catch(() => {}),
+			);
 		}
 
 		return c.json({ ok: true });

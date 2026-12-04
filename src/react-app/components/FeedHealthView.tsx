@@ -155,6 +155,7 @@ function FeedFavicon({ iconUrl, title, paused }: { iconUrl: string | null; title
 					alt=""
 					loading="lazy"
 					decoding="async"
+					referrerPolicy="no-referrer"
 					onError={() => setBroken(true)}
 					className="h-5 w-5 rounded-xs object-contain"
 				/>

@@ -921,26 +921,122 @@ html.vt-back::view-transition-new(root) {
 /* Graceful Broken-Image Fallback Card */
 .article-prose .cf-rss-img-fallback {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: 0.75rem;
+	gap: 0.65rem 0.9rem;
 	margin: 1.25em 0;
-	padding: 0.7rem 0.95rem;
+	padding: 0.75rem 0.95rem;
 	border-radius: 0.75rem;
 	border: 1px dashed var(--reader-border);
 	background: var(--reader-surface);
 	font-size: 0.8rem;
-	line-height: 1.5;
+	line-height: 1.45;
 	color: var(--reader-muted);
 }
 
-.article-prose .cf-rss-img-fallback a {
-	flex-shrink: 0;
-	font-weight: 550;
-	text-decoration: none;
+.article-prose .cf-rss-img-fallback-info {
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+	min-width: 0;
+	flex: 1 1 12rem;
 }
 
-.article-prose .cf-rss-img-fallback a:hover {
+.article-prose .cf-rss-img-fallback-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 1.75rem;
+	height: 1.75rem;
+	flex-shrink: 0;
+	border-radius: 0.5rem;
+	background: var(--reader-code-bg);
+	color: var(--reader-muted);
+}
+
+.article-prose .cf-rss-img-fallback-icon svg {
+	width: 1rem;
+	height: 1rem;
+	margin: 0;
+	display: block;
+}
+
+.article-prose .cf-rss-img-fallback-text {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.article-prose .cf-rss-img-fallback-title {
+	color: var(--reader-fg);
+	font-weight: 500;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+}
+
+.article-prose .cf-rss-img-fallback-host {
+	font-size: 0.72rem;
+	color: var(--reader-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.article-prose .cf-rss-img-fallback-actions {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	flex-shrink: 0;
+}
+
+.article-prose .cf-rss-img-retry {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.3rem;
+	padding: 0.32rem 0.7rem;
+	border-radius: 0.5rem;
+	border: 1px solid var(--reader-border);
+	background: var(--reader-bg);
+	color: var(--reader-fg);
+	font-size: 0.75rem;
+	font-weight: 550;
+	line-height: 1.2;
+	cursor: pointer;
+	transition:
+		border-color var(--duration-fast) ease,
+		color var(--duration-fast) ease,
+		background-color var(--duration-fast) ease,
+		transform var(--duration-instant) ease;
+}
+
+.article-prose .cf-rss-img-retry:hover {
+	border-color: var(--reader-accent);
+	color: var(--reader-accent);
+}
+
+.article-prose .cf-rss-img-retry:active {
+	transform: scale(0.97);
+}
+
+.article-prose .cf-rss-img-open {
+	display: inline-flex;
+	align-items: center;
+	padding: 0.32rem 0.6rem;
+	border-radius: 0.5rem;
+	font-size: 0.75rem;
+	font-weight: 550;
+	line-height: 1.2;
+	color: var(--reader-accent);
+	text-decoration: none;
+	transition: background-color var(--duration-fast) ease;
+}
+
+.article-prose .cf-rss-img-open:hover {
 	text-decoration: underline;
 }
 
@@ -1177,6 +1273,21 @@ html.vt-back::view-transition-new(root) {
 
 .article-prose.article-mode-translated [data-has-translation="true"] > .cf-rss-tr {
 	display: inline;
+}
+
+/* Keep preserved media siblings neatly spaced alongside in-place translations */
+.article-prose [data-has-translation="true"] > img:not([data-inline="true"]):not([data-broken="true"]),
+.article-prose [data-has-translation="true"] > picture,
+.article-prose [data-has-translation="true"] > figure,
+.article-prose [data-has-translation="true"] > video,
+.article-prose [data-has-translation="true"] > .cf-rss-img-fallback {
+	display: block;
+	margin-top: 0.9em;
+	margin-bottom: 0.9em;
+}
+
+.article-prose [data-has-translation="true"] > .cf-rss-img-fallback {
+	display: flex;
 }
 
 /* Inline Markdown polish inside structured DigestView cards */

@@ -13,8 +13,8 @@ import type {
 	SettingsUpdate,
 } from "../../shared/types";
 import { evolveInterestProfile, generateDailyDigest } from "../services/ai";
-import { isSafeHttpUrl, verifyUrlSignature } from "../services/crypto";
 import { ingestNewsletterEmail } from "../services/email-ingest";
+import { handleCidImageRequest, handleImageProxyRequest, resolveDisplayIconUrl } from "../services/image-proxy";
 import { runLowScoreAutoDecay } from "../services/maintenance";
 import { getAppSettings, getDailyAutoAiUsage, updateAppSettings } from "../services/settings";
 
@@ -221,6 +221,7 @@ function parseDigestGenerateOptions(raw: unknown): { options?: DigestGenerateOpt
 async function hydrateDigestArticles(
 	db: D1Database,
 	rawArticleIds: string[],
+	imageProxySecret?: string,
 ): Promise<{ articles: DigestHydratedArticle[]; unread_count: number }> {
 	const orderedIds: string[] = [];
 	const seen = new Set<string>();
@@ -236,6 +237,15 @@ async function hydrateDigestArticles(
 
 	const CHUNK_SIZE = 90;
 	const byId = new Map<string, DigestHydratedArticle>();
+	const iconCache = new Map<string, Promise<string | null>>();
+	const getDisplayIcon = (feedId: string, iconUrl: string | null, articleUrl: string | null) => {
+		let pending = iconCache.get(feedId);
+		if (!pending) {
+			pending = resolveDisplayIconUrl(iconUrl, articleUrl, imageProxySecret);
+			iconCache.set(feedId, pending);
+		}
+		return pending;
+	};
 	for (let i = 0; i < orderedIds.length; i += CHUNK_SIZE) {
 		const chunk = orderedIds.slice(i, i + CHUNK_SIZE);
 		const placeholders = chunk.map(() => "?").join(", ");
@@ -267,6 +277,7 @@ async function hydrateDigestArticles(
 			.all<HydratedArticleRow>();
 
 		for (const row of results) {
+			const displayIconUrl = await getDisplayIcon(row.feed_id, row.feed_icon_url, row.url);
 			byId.set(row.id, {
 				id: row.id,
 				title: row.title,
@@ -274,7 +285,7 @@ async function hydrateDigestArticles(
 				url: row.url,
 				feed_id: row.feed_id,
 				feed_title: row.feed_title || "",
-				feed_icon_url: row.feed_icon_url,
+				feed_icon_url: displayIconUrl,
 				ai_score: row.ai_score,
 				ai_score_100: typeof row.ai_score_100 === "number" ? row.ai_score_100 : null,
 				ai_content_type: safeParseAiContentType(row.ai_content_type),
@@ -379,7 +390,11 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 
 		try {
 			const generated = await generateDailyDigest(c.env, options);
-			const { articles, unread_count } = await hydrateDigestArticles(c.env.DB, generated.article_ids);
+			const { articles, unread_count } = await hydrateDigestArticles(
+				c.env.DB,
+				generated.article_ids,
+				c.env.IMAGE_PROXY_SECRET,
+			);
 			const digest: DigestDetail = {
 				...generated,
 				content_json: generated.content_json ?? null,
@@ -407,7 +422,11 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 		if (!row) return c.json({ error: "未找到该日期的简报" }, 404);
 
 		const articleIds = safeParseStringArray(row.article_ids_json);
-		const { articles, unread_count } = await hydrateDigestArticles(c.env.DB, articleIds);
+		const { articles, unread_count } = await hydrateDigestArticles(
+			c.env.DB,
+			articleIds,
+			c.env.IMAGE_PROXY_SECRET,
+		);
 
 		const digest: DigestDetail = {
 			id: row.id,
@@ -527,55 +546,8 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 		return c.json({ result }, 201);
 	})
 	.get("/image-proxy", async (c) => {
-		const targetUrl = c.req.query("url");
-		const sig = c.req.query("sig");
-		const secret = c.env.IMAGE_PROXY_SECRET;
-
-		if (!targetUrl || !isSafeHttpUrl(targetUrl)) {
-			return c.text("Invalid image URL", 400);
-		}
-		if (secret) {
-			if (!sig || !(await verifyUrlSignature(targetUrl, sig, secret))) {
-				return c.text("Invalid signature", 403);
-			}
-		}
-
-		const cache = caches.default;
-		const cacheKey = new Request(c.req.url, { method: "GET" });
-		const cached = await cache.match(cacheKey);
-		if (cached) return cached;
-
-		try {
-			const upstream = await fetch(targetUrl, {
-				headers: {
-					"User-Agent": "Mozilla/5.0 (compatible; cf-rss-image-proxy/1.0)",
-					Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-				},
-				redirect: "follow",
-				signal: AbortSignal.timeout(10_000),
-			});
-
-			if (!upstream.ok) {
-				return c.text("Upstream image unavailable", 502);
-			}
-
-			const contentType = upstream.headers.get("content-type") || "application/octet-stream";
-			if (!contentType.startsWith("image/")) {
-				return c.text("Not an image", 415);
-			}
-
-			const response = new Response(upstream.body, {
-				status: 200,
-				headers: {
-					"Content-Type": contentType,
-					"Cache-Control": "public, max-age=604800, immutable",
-					"X-Content-Type-Options": "nosniff",
-				},
-			});
-
-			c.executionCtx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
-			return response;
-		} catch {
-			return c.text("Failed to fetch image", 502);
-		}
+		return handleImageProxyRequest(c);
+	})
+	.get("/cid-image", async (c) => {
+		return handleCidImageRequest(c);
 	});

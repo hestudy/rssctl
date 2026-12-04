@@ -12,6 +12,7 @@ import {
 	ExternalLink,
 	FileText,
 	Globe,
+	ImageOff,
 	Languages,
 	Layers,
 	List,
@@ -43,6 +44,12 @@ import { renderInline } from "../lib/markdown";
 import { scrollSmooth, usePresence } from "../lib/motion";
 import {
 	buildNormalizedArticleHtml,
+	buildRetryImageUrl,
+	extractCleanOriginalImageUrl,
+	extractImageHost,
+	isLikelyTrackerOrTinyImage,
+	isProxyImageUrl,
+	isSvgImageUrl,
 	loadReaderPreferences,
 	type ReaderFontFamily,
 	type ReaderFontSize,
@@ -66,7 +73,7 @@ interface TocItem {
 
 interface GalleryImage {
 	src: string;
-	originalSrc: string;
+	originalSrc: string | null;
 	alt: string;
 	caption: string;
 }
@@ -546,6 +553,10 @@ export function ArticleReader({
 	const [galleryImages, setGalleryImages] = useState<GalleryImage[]>([]);
 	const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 	const [lightboxZoomed, setLightboxZoomed] = useState(false);
+	const [lightboxStatus, setLightboxStatus] = useState<"loading" | "loaded" | "error">("loading");
+	const [lightboxFallbackTried, setLightboxFallbackTried] = useState(false);
+	const [lightboxRetryCount, setLightboxRetryCount] = useState(0);
+	const [lightboxRetryToken, setLightboxRetryToken] = useState<string | null>(null);
 
 	// Delayed skeleton (120ms) to avoid flashing skeleton during fast j/k switching
 	const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
@@ -659,6 +670,10 @@ export function ArticleReader({
 		setScoreBreakdownOpen(false);
 		setLightboxIndex(null);
 		setLightboxZoomed(false);
+		setLightboxStatus("loading");
+		setLightboxFallbackTried(false);
+		setLightboxRetryCount(0);
+		setLightboxRetryToken(null);
 		setActiveMenu(null);
 		setIsScrolled(false);
 		setShowStickyTitle(false);
@@ -743,8 +758,8 @@ export function ArticleReader({
 	// Normalize article HTML and index deterministic data-t-id blocks (also repairs legacy R2 HTML)
 	const baseNormalizedHtml = useMemo(() => {
 		if (!article) return "";
-		return buildNormalizedArticleHtml(article.content_html, article.title);
-	}, [article?.id, article?.content_html, article?.title]);
+		return buildNormalizedArticleHtml(article.content_html, article.title, article.url);
+	}, [article?.id, article?.content_html, article?.title, article?.url]);
 
 	const readingStats = useMemo(() => estimateReadingStats(baseNormalizedHtml), [baseNormalizedHtml]);
 
@@ -855,7 +870,16 @@ export function ArticleReader({
 		};
 	}, [article?.id, baseNormalizedHtml, tocItems]);
 
-	// Progressive DOM polish: broken-image fallback card, gallery lightbox collection, and code-block wrapper + sticky header
+	// Reset Lightbox loading/fallback state when switching images or opening
+	useEffect(() => {
+		if (lightboxIndex === null) return;
+		setLightboxStatus("loading");
+		setLightboxFallbackTried(false);
+		setLightboxRetryCount(0);
+		setLightboxRetryToken(null);
+	}, [lightboxIndex]);
+
+	// Progressive DOM polish: two-stage image recovery, broken-image fallback card, gallery lightbox collection, and code-block wrapper + sticky header
 	useEffect(() => {
 		const container = proseRef.current;
 		if (!container || isLegacyBilingualView) {
@@ -865,17 +889,27 @@ export function ArticleReader({
 
 		const cleanups: Array<() => void> = [];
 		const timers: number[] = [];
+		const fallbackCards = new Map<HTMLImageElement, HTMLElement>();
 
-		// 1. Images: broken-image fallback card, inline auto-detection, and multi-image gallery collection
+		// 1. Images: eager above-the-fold loading, two-stage proxy->direct fallback, broken-image UX, and multi-image gallery
 		const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
+
+		const removeFallbackCard = (img: HTMLImageElement) => {
+			const existing = fallbackCards.get(img);
+			if (existing) {
+				existing.remove();
+				fallbackCards.delete(img);
+			}
+		};
 
 		const rebuildGallery = () => {
 			const list: GalleryImage[] = [];
 			for (const img of images) {
 				if (img.dataset.inline === "true" || img.dataset.broken === "true") continue;
-				const src = img.currentSrc || img.src;
+				const src = img.currentSrc || img.getAttribute("src") || "";
 				if (!src) continue;
-				const originalSrc = img.getAttribute("data-original-src") || src;
+				const initialSrc = img.dataset.initialSrc || src;
+				const originalSrc = extractCleanOriginalImageUrl(initialSrc, img.getAttribute("data-original-src"));
 				const figureCaption = img.closest("figure")?.querySelector("figcaption")?.textContent?.trim() || "";
 				const alt = (img.alt || "").trim();
 				img.dataset.galleryIdx = String(list.length);
@@ -892,56 +926,210 @@ export function ArticleReader({
 		const attachBrokenFallback = (img: HTMLImageElement) => {
 			img.dataset.broken = "true";
 			delete img.dataset.galleryIdx;
-			if (img.nextElementSibling?.classList.contains("cf-rss-img-fallback")) return;
+
+			const initialSrc = img.dataset.initialSrc || img.getAttribute("src") || "";
+			const cleanOriginalUrl = extractCleanOriginalImageUrl(initialSrc, img.getAttribute("data-original-src"));
+
+			// Silently hide broken inline emojis, tiny icons/avatars (<=48px), or tracking pixels
+			if (
+				isLikelyTrackerOrTinyImage({
+					src: initialSrc,
+					originalSrc: cleanOriginalUrl,
+					isInline: img.dataset.inline === "true",
+					widthAttr: img.getAttribute("width"),
+					heightAttr: img.getAttribute("height"),
+				})
+			) {
+				removeFallbackCard(img);
+				return;
+			}
+
+			if (fallbackCards.has(img)) return;
 
 			const doc = container.ownerDocument;
 			const fallback = doc.createElement("div");
 			fallback.className = "cf-rss-img-fallback";
 
-			const label = doc.createElement("span");
-			label.textContent = img.alt ? `图片加载失败：${img.alt}` : "图片加载失败";
-			fallback.appendChild(label);
+			const info = doc.createElement("div");
+			info.className = "cf-rss-img-fallback-info";
 
-			const originalHref = (img.getAttribute("data-original-src") || img.getAttribute("src") || "").trim();
-			if (/^https?:\/\//i.test(originalHref) || originalHref.startsWith("/")) {
+			const iconWrap = doc.createElement("span");
+			iconWrap.className = "cf-rss-img-fallback-icon";
+			iconWrap.setAttribute("aria-hidden", "true");
+			const svgNs = "http://www.w3.org/2000/svg";
+			const svg = doc.createElementNS(svgNs, "svg");
+			svg.setAttribute("viewBox", "0 0 24 24");
+			svg.setAttribute("fill", "none");
+			svg.setAttribute("stroke", "currentColor");
+			svg.setAttribute("stroke-width", "1.8");
+			svg.setAttribute("stroke-linecap", "round");
+			svg.setAttribute("stroke-linejoin", "round");
+			const line = doc.createElementNS(svgNs, "line");
+			line.setAttribute("x1", "2");
+			line.setAttribute("y1", "2");
+			line.setAttribute("x2", "22");
+			line.setAttribute("y2", "22");
+			const path1 = doc.createElementNS(svgNs, "path");
+			path1.setAttribute("d", "M10.41 10.41a2 2 0 1 1-2.83-2.83");
+			const path2 = doc.createElementNS(svgNs, "path");
+			path2.setAttribute("d", "M13.5 13.5 6 21");
+			const path3 = doc.createElementNS(svgNs, "path");
+			path3.setAttribute("d", "M18 12l3 3");
+			const path4 = doc.createElementNS(svgNs, "path");
+			path4.setAttribute("d", "M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59");
+			const path5 = doc.createElementNS(svgNs, "path");
+			path5.setAttribute("d", "M21 15V5a2 2 0 0 0-2-2H9");
+			svg.append(line, path1, path2, path3, path4, path5);
+			iconWrap.appendChild(svg);
+			info.appendChild(iconWrap);
+
+			const textWrap = doc.createElement("div");
+			textWrap.className = "cf-rss-img-fallback-text";
+
+			const titleEl = doc.createElement("span");
+			titleEl.className = "cf-rss-img-fallback-title";
+			const altText = (img.alt || "").trim();
+			titleEl.textContent = altText ? `图片加载失败：${altText}` : "图片加载失败";
+			textWrap.appendChild(titleEl);
+
+			const host = extractImageHost(cleanOriginalUrl || initialSrc);
+			if (host) {
+				const hostEl = doc.createElement("span");
+				hostEl.className = "cf-rss-img-fallback-host";
+				hostEl.textContent = host;
+				textWrap.appendChild(hostEl);
+			}
+			info.appendChild(textWrap);
+			fallback.appendChild(info);
+
+			const actions = doc.createElement("div");
+			actions.className = "cf-rss-img-fallback-actions";
+
+			const retryBtn = doc.createElement("button");
+			retryBtn.type = "button";
+			retryBtn.className = "cf-rss-img-retry";
+			retryBtn.textContent = "重试";
+			const onRetryClick = (e: MouseEvent) => {
+				e.preventDefault();
+				e.stopPropagation();
+				const nextAttempt = Number(img.dataset.retryCount || "0") + 1;
+				img.dataset.retryCount = String(nextAttempt);
+				removeFallbackCard(img);
+				delete img.dataset.broken;
+				img.removeAttribute("srcset");
+				img.referrerPolicy = "no-referrer";
+				img.setAttribute("referrerpolicy", "no-referrer");
+				img.loading = "eager";
+				img.setAttribute("loading", "eager");
+
+				if (isProxyImageUrl(initialSrc) && cleanOriginalUrl) {
+					img.dataset.loadStage = "initial";
+					img.removeAttribute("src");
+					window.requestAnimationFrame(() => {
+						if (!img.isConnected) return;
+						img.src = initialSrc;
+					});
+				} else {
+					const retryTarget = cleanOriginalUrl || initialSrc;
+					img.dataset.loadStage = "fallback";
+					if (retryTarget) {
+						img.src = buildRetryImageUrl(retryTarget, nextAttempt);
+					}
+				}
+			};
+			retryBtn.addEventListener("click", onRetryClick);
+			actions.appendChild(retryBtn);
+
+			if (cleanOriginalUrl) {
 				const link = doc.createElement("a");
-				link.href = originalHref;
+				link.className = "cf-rss-img-open";
+				link.href = cleanOriginalUrl;
 				link.target = "_blank";
-				link.rel = "noopener noreferrer nofollow";
+				link.rel = "noopener noreferrer";
 				link.textContent = "查看原图 ↗";
-				fallback.appendChild(link);
+				actions.appendChild(link);
 			}
 
-			img.insertAdjacentElement("afterend", fallback);
-			cleanups.push(() => fallback.remove());
+			fallback.appendChild(actions);
+
+			// Insert after enclosing <a> if the image is wrapped in a link so we never create invalid nested <a> tags
+			const enclosingAnchor = img.closest("a");
+			const insertTarget = enclosingAnchor && container.contains(enclosingAnchor) ? enclosingAnchor : img;
+			insertTarget.insertAdjacentElement("afterend", fallback);
+			fallbackCards.set(img, fallback);
+			cleanups.push(() => {
+				retryBtn.removeEventListener("click", onRetryClick);
+				removeFallbackCard(img);
+			});
 		};
 
+		const handleImageError = (img: HTMLImageElement) => {
+			const stage = img.dataset.loadStage || "initial";
+			const currentSrc = img.getAttribute("src") || "";
+			const initialSrc = img.dataset.initialSrc || currentSrc;
+			const cleanOriginalUrl = extractCleanOriginalImageUrl(initialSrc, img.getAttribute("data-original-src"));
+
+			// Stage 1 -> Stage 2: Proxy failed -> automatically fall back to direct external URL with no-referrer
+			if (stage === "initial" && isProxyImageUrl(currentSrc) && cleanOriginalUrl && cleanOriginalUrl !== currentSrc) {
+				img.dataset.loadStage = "fallback";
+				delete img.dataset.broken;
+				removeFallbackCard(img);
+				img.removeAttribute("srcset");
+				img.referrerPolicy = "no-referrer";
+				img.setAttribute("referrerpolicy", "no-referrer");
+				img.loading = "eager";
+				img.setAttribute("loading", "eager");
+				const retryAttempt = Number(img.dataset.retryCount || "0");
+				img.src = retryAttempt > 0 ? buildRetryImageUrl(cleanOriginalUrl, retryAttempt) : cleanOriginalUrl;
+				return;
+			}
+
+			img.dataset.loadStage = "failed";
+			attachBrokenFallback(img);
+			rebuildGallery();
+		};
+
+		let eagerAssigned = 0;
 		for (const img of images) {
+			if (!img.dataset.initialSrc) {
+				img.dataset.initialSrc = img.getAttribute("src") || "";
+			}
+			if (!img.dataset.loadStage) {
+				img.dataset.loadStage = "initial";
+			}
+			img.referrerPolicy = "no-referrer";
+			img.setAttribute("referrerpolicy", "no-referrer");
+
+			// Set loading="eager" on the first 2 non-inline block images for faster above-the-fold load
+			if (
+				eagerAssigned < 2 &&
+				!isLikelyTrackerOrTinyImage({
+					src: img.dataset.initialSrc,
+					originalSrc: img.getAttribute("data-original-src"),
+					isInline: img.dataset.inline === "true",
+					widthAttr: img.getAttribute("width"),
+					heightAttr: img.getAttribute("height"),
+				})
+			) {
+				img.loading = "eager";
+				img.setAttribute("loading", "eager");
+				eagerAssigned++;
+			}
+
 			const checkInline = () => {
 				if (img.naturalWidth > 0 && img.naturalWidth <= 64 && img.naturalHeight <= 64) {
 					img.dataset.inline = "true";
 				}
 			};
 
-			if (img.complete) {
-				if (img.naturalWidth === 0) {
-					attachBrokenFallback(img);
-				} else {
-					checkInline();
-				}
-			}
-
 			const onLoad = () => {
 				delete img.dataset.broken;
-				if (img.nextElementSibling?.classList.contains("cf-rss-img-fallback")) {
-					img.nextElementSibling.remove();
-				}
+				removeFallbackCard(img);
 				checkInline();
 				rebuildGallery();
 			};
 			const onError = () => {
-				attachBrokenFallback(img);
-				rebuildGallery();
+				handleImageError(img);
 			};
 			const onClick = (e: MouseEvent) => {
 				if (img.dataset.inline === "true" || img.dataset.broken === "true") return;
@@ -965,6 +1153,19 @@ export function ArticleReader({
 				img.removeEventListener("click", onClick);
 				delete img.dataset.galleryIdx;
 			});
+
+			if (img.complete) {
+				if (img.naturalWidth === 0) {
+					// Skip SVGs without intrinsic pixel dimensions unless a real error event fires
+					const currentSrc = img.currentSrc || img.getAttribute("src") || "";
+					const cleanOriginal = extractCleanOriginalImageUrl(currentSrc, img.getAttribute("data-original-src"));
+					if (!isSvgImageUrl(currentSrc) && !isSvgImageUrl(cleanOriginal)) {
+						handleImageError(img);
+					}
+				} else {
+					checkInline();
+				}
+			}
 		}
 
 		rebuildGallery();
@@ -1557,6 +1758,42 @@ export function ArticleReader({
 
 	const activeLightboxIdx = lightboxIndex ?? lastGalleryIndexRef.current;
 	const currentLightboxImg = galleryImages[activeLightboxIdx] ?? null;
+	const lightboxOriginalUrl = currentLightboxImg
+		? extractCleanOriginalImageUrl(currentLightboxImg.src, currentLightboxImg.originalSrc)
+		: null;
+	const effectiveLightboxSrc = !currentLightboxImg
+		? ""
+		: lightboxFallbackTried && lightboxOriginalUrl
+			? lightboxRetryToken
+				? buildRetryImageUrl(lightboxOriginalUrl, lightboxRetryCount, lightboxRetryToken)
+				: lightboxOriginalUrl
+			: lightboxRetryToken && !isProxyImageUrl(currentLightboxImg.src)
+				? buildRetryImageUrl(currentLightboxImg.src, lightboxRetryCount, lightboxRetryToken)
+				: currentLightboxImg.src;
+	const lightboxHost = extractImageHost(lightboxOriginalUrl || currentLightboxImg?.src);
+
+	const handleLightboxImageError = () => {
+		if (
+			!lightboxFallbackTried &&
+			isProxyImageUrl(effectiveLightboxSrc) &&
+			lightboxOriginalUrl &&
+			lightboxOriginalUrl !== effectiveLightboxSrc
+		) {
+			setLightboxFallbackTried(true);
+			setLightboxStatus("loading");
+			return;
+		}
+		setLightboxStatus("error");
+	};
+
+	const handleLightboxRetry = () => {
+		const nextCount = lightboxRetryCount + 1;
+		setLightboxZoomed(false);
+		setLightboxFallbackTried(false);
+		setLightboxRetryCount(nextCount);
+		setLightboxRetryToken(`${nextCount}_${Date.now()}`);
+		setLightboxStatus("loading");
+	};
 
 	const translatePercent =
 		translateProgress && translateProgress.total > 0
@@ -2487,9 +2724,9 @@ export function ArticleReader({
 							>
 								{lightboxZoomed ? <ZoomOut className="h-4.5 w-4.5" /> : <ZoomIn className="h-4.5 w-4.5" />}
 							</button>
-							{currentLightboxImg.originalSrc && (
+							{lightboxOriginalUrl && (
 								<a
-									href={currentLightboxImg.originalSrc}
+									href={lightboxOriginalUrl}
 									target="_blank"
 									rel="noopener noreferrer"
 									aria-label="在新标签页打开原图"
@@ -2547,18 +2784,71 @@ export function ArticleReader({
 
 					<div
 						onClick={(e) => e.stopPropagation()}
-						className={`flex max-h-[82vh] max-w-[92vw] items-center justify-center overflow-auto ${
+						className={`relative flex max-h-[82vh] max-w-[92vw] items-center justify-center overflow-auto ${
 							lightboxPresence.state === "exiting" ? "anim-modal-exit" : "anim-modal-enter"
 						}`}
 					>
-						<img
-							src={currentLightboxImg.src}
-							alt={currentLightboxImg.alt}
-							onDoubleClick={() => setLightboxZoomed((z) => !z)}
-							className={`rounded-xl object-contain shadow-2xl transition-transform duration-200 ${
-								lightboxZoomed ? "max-h-none max-w-none scale-150 cursor-zoom-out" : "max-h-[80vh] max-w-[90vw] cursor-zoom-in"
-							}`}
-						/>
+						{lightboxStatus === "error" ? (
+							<div className="flex w-full max-w-md flex-col items-center gap-3 rounded-2xl border border-white/15 bg-stone-900/90 px-6 py-7 text-center text-stone-200 shadow-2xl">
+								<div className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-stone-300">
+									<ImageOff className="h-5 w-5" />
+								</div>
+								<div className="space-y-1">
+									<p className="text-sm font-semibold text-white">
+										{currentLightboxImg.alt ? `图片加载失败：${currentLightboxImg.alt}` : "图片加载失败"}
+									</p>
+									{lightboxHost && <p className="text-xs text-stone-400">{lightboxHost}</p>}
+								</div>
+								<div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+									<button
+										type="button"
+										onClick={handleLightboxRetry}
+										className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/15 px-3.5 text-xs font-medium text-white transition hover:bg-white/25 active:scale-[0.97]"
+									>
+										<RotateCw className="h-3.5 w-3.5" />
+										<span>重试</span>
+									</button>
+									{lightboxOriginalUrl && (
+										<a
+											href={lightboxOriginalUrl}
+											target="_blank"
+											rel="noopener noreferrer"
+											className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-orange-500 px-3.5 text-xs font-semibold text-white transition hover:bg-orange-600 active:scale-[0.97]"
+										>
+											<ExternalLink className="h-3.5 w-3.5" />
+											<span>查看原图 ↗</span>
+										</a>
+									)}
+								</div>
+							</div>
+						) : (
+							<>
+								{lightboxStatus === "loading" && (
+									<div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+										<Loader2 className="h-7 w-7 animate-spin text-white/75" />
+									</div>
+								)}
+								<img
+									key={`${activeLightboxIdx}:${effectiveLightboxSrc}:${lightboxRetryCount}`}
+									ref={(el) => {
+										if (el && el.complete && el.naturalWidth > 0 && lightboxStatus === "loading") {
+											setLightboxStatus("loaded");
+										}
+									}}
+									src={effectiveLightboxSrc}
+									alt={currentLightboxImg.alt}
+									referrerPolicy="no-referrer"
+									onLoad={() => setLightboxStatus("loaded")}
+									onError={handleLightboxImageError}
+									onDoubleClick={() => setLightboxZoomed((z) => !z)}
+									className={`rounded-xl object-contain shadow-2xl transition-all duration-200 ${
+										lightboxStatus === "loading" ? "opacity-0" : "opacity-100"
+									} ${
+										lightboxZoomed ? "max-h-none max-w-none scale-150 cursor-zoom-out" : "max-h-[80vh] max-w-[90vw] cursor-zoom-in"
+									}`}
+								/>
+							</>
+						)}
 					</div>
 
 					{currentLightboxImg.caption && (
