@@ -1761,6 +1761,8 @@ function normalizeSettingsForm(settings: AppSettings): AppSettings {
 		dedup_keep_aggregator_links: settings.dedup_keep_aggregator_links === "false" ? "false" : "true",
 		dedup_semantic_enabled: settings.dedup_semantic_enabled === "false" ? "false" : "true",
 		dedup_llm_tiebreaker_enabled: settings.dedup_llm_tiebreaker_enabled === "true" ? "true" : "false",
+		seen_decay_hours: settings.seen_decay_hours || "24",
+		seen_4star_decay_hours: settings.seen_4star_decay_hours || "72",
 		reader_prefs: JSON.stringify(resolvedPrefs),
 	};
 }
@@ -2750,6 +2752,34 @@ export function SettingsModal({
 											<option value="2">仅 1~2★ 低质文章</option>
 											<option value="3">3★ 及以下（推荐，保留 4~5★）</option>
 										</select>
+									</div>
+								</div>
+
+								<div className="grid grid-cols-1 gap-3 border-t border-stone-200/70 pt-3 sm:grid-cols-2 dark:border-stone-800">
+									<div>
+										<label className={labelClass}>已曝光未读 ≤3★ 软归档（小时，0 关闭）</label>
+										<input
+											type="number"
+											min={0}
+											max={720}
+											value={form.seen_decay_hours}
+											onChange={(e) => setForm({ ...form, seen_decay_hours: e.target.value })}
+											className={inputClass}
+										/>
+									</div>
+									<div>
+										<label className={labelClass}>已曝光未读 4★ 软归档（小时，0 关闭）</label>
+										<input
+											type="number"
+											min={0}
+											max={720}
+											value={form.seen_4star_decay_hours}
+											onChange={(e) => setForm({ ...form, seen_4star_decay_hours: e.target.value })}
+											className={inputClass}
+										/>
+										<p className="mt-1 text-[11px] text-stone-400 dark:text-stone-500">
+											仅针对列表中已看过标题却未打开的文章；永不归档 5★、星标与必看规则。
+										</p>
 									</div>
 								</div>
 							</div>

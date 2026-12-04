@@ -11,6 +11,8 @@ export const DEFAULT_AI_MIN_WORDS = 300;
 export const DEFAULT_AI_DAILY_LIMIT = 150;
 export const DEFAULT_AUTO_DECAY_HOURS = 72;
 export const DEFAULT_AUTO_DECAY_MAX_SCORE = 3;
+export const DEFAULT_SEEN_DECAY_HOURS = 24;
+export const DEFAULT_SEEN_4STAR_DECAY_HOURS = 72;
 export const DEFAULT_SUMMARY_STYLE: SummaryStyle = "sharp";
 export const DEFAULT_DIGEST_TIMEZONE = "Asia/Shanghai";
 export const MAX_SUMMARY_FOCUS_LENGTH = 200;
@@ -37,6 +39,8 @@ export const DEFAULT_SETTINGS: Readonly<Record<keyof AppSettings, string>> = {
 	auto_decay_enabled: "true",
 	auto_decay_hours: String(DEFAULT_AUTO_DECAY_HOURS),
 	auto_decay_max_score: String(DEFAULT_AUTO_DECAY_MAX_SCORE),
+	seen_decay_hours: String(DEFAULT_SEEN_DECAY_HOURS),
+	seen_4star_decay_hours: String(DEFAULT_SEEN_4STAR_DECAY_HOURS),
 	summary_style: DEFAULT_SUMMARY_STYLE,
 	summary_focus: "",
 	digest_timezone: DEFAULT_DIGEST_TIMEZONE,
@@ -122,6 +126,19 @@ export function parseBoundedInt(raw: string | undefined, fallback: number, min: 
 	return Math.min(max, Math.max(min, n));
 }
 
+export function parseOptionalDecayHours(
+	raw: string | undefined,
+	fallback: number,
+	minNonZero: number,
+	max: number,
+): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const n = Number.parseInt(raw.trim(), 10);
+	if (!Number.isFinite(n) || n < 0) return fallback;
+	if (n === 0) return 0;
+	return Math.min(max, Math.max(minNonZero, n));
+}
+
 export function getTodayUtcDateKey(nowMs = Date.now()): string {
 	return new Date(nowMs).toISOString().slice(0, 10);
 }
@@ -168,6 +185,10 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 		auto_decay_hours: String(parseBoundedInt(map.get("auto_decay_hours"), DEFAULT_AUTO_DECAY_HOURS, 12, 720)),
 		auto_decay_max_score: String(
 			parseBoundedInt(map.get("auto_decay_max_score"), DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3),
+		),
+		seen_decay_hours: String(parseOptionalDecayHours(map.get("seen_decay_hours"), DEFAULT_SEEN_DECAY_HOURS, 6, 720)),
+		seen_4star_decay_hours: String(
+			parseOptionalDecayHours(map.get("seen_4star_decay_hours"), DEFAULT_SEEN_4STAR_DECAY_HOURS, 12, 720),
 		),
 		summary_style: normalizeSummaryStyle(map.get("summary_style")),
 		summary_focus: normalizeSummaryFocus(map.get("summary_focus")),
@@ -224,6 +245,7 @@ export async function updateAppSettings(
 ): Promise<AppSettings> {
 	const statements: D1PreparedStatement[] = [];
 	const now = Math.floor(Date.now() / 1000);
+	let clearProfileDraft = false;
 	for (const [key, value] of Object.entries(updates)) {
 		if (!ALLOWED_SETTING_KEYS.has(key) || typeof value !== "string") continue;
 		let normalized = value.trim();
@@ -250,8 +272,13 @@ export async function updateAppSettings(
 			normalized = String(parseBoundedInt(normalized, DEFAULT_AUTO_DECAY_HOURS, 12, 720));
 		} else if (key === "auto_decay_max_score") {
 			normalized = String(parseBoundedInt(normalized, DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3));
+		} else if (key === "seen_decay_hours") {
+			normalized = String(parseOptionalDecayHours(normalized, DEFAULT_SEEN_DECAY_HOURS, 6, 720));
+		} else if (key === "seen_4star_decay_hours") {
+			normalized = String(parseOptionalDecayHours(normalized, DEFAULT_SEEN_4STAR_DECAY_HOURS, 12, 720));
 		} else if (key === "interest_topics" || key === "avoid_topics") {
 			normalized = normalized.slice(0, 2000);
+			clearProfileDraft = true;
 		} else if (key === "summary_style") {
 			normalized = normalizeSummaryStyle(normalized);
 		} else if (key === "summary_focus") {
@@ -267,6 +294,14 @@ export async function updateAppSettings(
 			env.DB.prepare(
 				"INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
 			).bind(key, normalized, now),
+		);
+	}
+
+	if (clearProfileDraft) {
+		statements.push(
+			env.DB.prepare(
+				"INSERT INTO settings (key, value, updated_at) VALUES ('profile_evolution_draft_json', '', ?) ON CONFLICT(key) DO UPDATE SET value = '', updated_at = excluded.updated_at",
+			).bind(now),
 		);
 	}
 

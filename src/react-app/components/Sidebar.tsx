@@ -213,13 +213,14 @@ export function Sidebar({
 		label: string;
 		icon: typeof Inbox;
 		count?: number;
+		badgeCount?: number;
 	}> = [
 		{ id: "high-score", label: "AI 精选 (4★+)", icon: Sparkles, count: counts.high_score_unread },
 		{ id: "unread", label: "全部未读", icon: Inbox, count: counts.unread },
 		{ id: "digest", label: "每日简报", icon: Newspaper },
 		{ id: "newsletters", label: "Newsletters", icon: Mail, count: counts.newsletter_unread },
 		{ id: "starred", label: "星标收藏", icon: Star, count: counts.starred },
-		{ id: "health", label: "信噪比体检", icon: Activity },
+		{ id: "health", label: "信噪比体检", icon: Activity, badgeCount: counts.health_action_count },
 		{ id: "all", label: "全部文章", icon: Rss, count: counts.total },
 	];
 
@@ -377,14 +378,24 @@ export function Sidebar({
 										<Icon className="h-4 w-4 shrink-0" />
 										<span className="truncate">{item.label}</span>
 									</span>
-									{typeof item.count === "number" && item.count > 0 && (
+									{typeof item.badgeCount === "number" && item.badgeCount > 0 ? (
 										<span
-											className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
-												active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
-											}`}
+											title={`${item.badgeCount} 项待处理体检建议`}
+											className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.2 text-[10.5px] font-semibold text-amber-800 tabular-nums dark:bg-amber-500/20 dark:text-amber-300"
 										>
-											{item.count}
+											{item.badgeCount}
 										</span>
+									) : (
+										typeof item.count === "number" &&
+										item.count > 0 && (
+											<span
+												className={`shrink-0 text-right text-[11px] font-medium tabular-nums ${
+													active ? "text-orange-600 dark:text-orange-300" : "text-stone-400 dark:text-stone-500"
+												}`}
+											>
+												{item.count}
+											</span>
+										)
 									)}
 								</button>
 							);

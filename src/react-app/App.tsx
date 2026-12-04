@@ -10,6 +10,7 @@ import { ArrowLeft, PanelLeftOpen, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
 	ArticleDetail,
+	ArticleReadSource,
 	ArticleSortMode,
 	ArticleSummarizeMode,
 	ArticleSummary,
@@ -46,6 +47,7 @@ import {
 	type RetainedArticleState,
 } from "./lib/article-list";
 import { runViewTransition, scrollSmooth, syncDocumentTheme, usePresence } from "./lib/motion";
+import { articleTelemetry } from "./lib/telemetry";
 import {
 	loadReaderPreferences,
 	parseCloudReaderPreferences,
@@ -98,7 +100,13 @@ interface ToastItem {
 }
 
 interface PendingMarkAllRead {
-	payload: { feedId?: string; folderId?: string; view?: string };
+	payload: {
+		feedId?: string;
+		folderId?: string;
+		view?: string;
+		articleIds?: string[];
+		readSource?: "catchup" | "mark_all";
+	};
 	articlesSnapshots: Array<[readonly unknown[], ArticlesInfiniteData | undefined]>;
 	feedsSnapshot: FeedsCache | undefined;
 	foldersSnapshot: FoldersCache | undefined;
@@ -170,6 +178,8 @@ export function App() {
 	const [unreadOnly, setUnreadOnly] = useState(true);
 	const [includeDuplicates, setIncludeDuplicates] = useState(false);
 	const [sortMode, setSortMode] = useState<ArticleSortMode>("latest");
+	const [readSourceFilter, setReadSourceFilter] = useState<"auto_decay" | null>(null);
+	const [windowDays, setWindowDays] = useState<3 | 7 | null>(null);
 	const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadInitialSidebarCollapsed);
 	const [focusMode, setFocusMode] = useState(false);
 	const [activeDigestContext, setActiveDigestContext] = useState<DigestArticleContext | null>(null);
@@ -224,6 +234,10 @@ export function App() {
 		if (saved) return saved === "dark";
 		return window.matchMedia("(prefers-color-scheme: dark)").matches;
 	});
+
+	useEffect(() => {
+		return articleTelemetry.startLifecycleListeners();
+	}, []);
 
 	useEffect(() => {
 		syncDocumentTheme(darkMode);
@@ -750,11 +764,13 @@ export function App() {
 			setSelection(nextSelection);
 			setUnreadOnly(true);
 			setIncludeDuplicates(false);
+			setReadSourceFilter(null);
 			setSelectedArticleId(null);
 			setActiveDigestContext(null);
 			setFocusMode(false);
 			setRetainedArticle(null);
 			setInstantSwitch(false);
+			void articleTelemetry.flush(false);
 			queryClient.invalidateQueries({ queryKey: ["articles"] });
 
 			if (currentState?.layer === "overlay") {
@@ -788,7 +804,7 @@ export function App() {
 	const isUnreadView = selection.kind === "view" && selection.view === "unread";
 	const isSingleFeedView = selection.kind === "feed";
 	const effectiveIncludeDuplicates = isSingleFeedView && includeDuplicates;
-	const isUnreadFiltered = isUnreadView || unreadOnly;
+	const isUnreadFiltered = (isUnreadView || unreadOnly) && readSourceFilter !== "auto_decay";
 	const trimmedDebouncedSearch = debouncedSearch.trim();
 	const listScopeKey = useMemo(
 		() =>
@@ -798,8 +814,10 @@ export function App() {
 				unreadOnly,
 				includeDuplicates: effectiveIncludeDuplicates,
 				sortMode,
+				readSourceFilter,
+				windowDays,
 			}),
-		[selection, trimmedDebouncedSearch, unreadOnly, effectiveIncludeDuplicates, sortMode],
+		[selection, trimmedDebouncedSearch, unreadOnly, effectiveIncludeDuplicates, sortMode, readSourceFilter, windowDays],
 	);
 
 	useEffect(() => {
@@ -825,7 +843,16 @@ export function App() {
 		readonly unknown[],
 		number
 	>({
-		queryKey: ["articles", selection, trimmedDebouncedSearch, unreadOnly, effectiveIncludeDuplicates, sortMode],
+		queryKey: [
+			"articles",
+			selection,
+			trimmedDebouncedSearch,
+			unreadOnly,
+			effectiveIncludeDuplicates,
+			sortMode,
+			readSourceFilter,
+			windowDays,
+		],
 		enabled: !isFullWidthView,
 		initialPageParam: 0,
 		placeholderData: keepPreviousData,
@@ -835,8 +862,10 @@ export function App() {
 				feedId: selection.kind === "feed" ? selection.feedId : null,
 				folderId: selection.kind === "folder" ? selection.folderId : null,
 				q: trimmedDebouncedSearch || undefined,
-				unreadOnly,
+				unreadOnly: readSourceFilter === "auto_decay" ? false : unreadOnly,
 				includeDuplicates: effectiveIncludeDuplicates || undefined,
+				readSource: readSourceFilter ?? undefined,
+				windowDays: windowDays ?? undefined,
 				sort: sortMode,
 				limit: ARTICLES_PAGE_SIZE,
 				offset: pageParam,
@@ -1300,13 +1329,16 @@ export function App() {
 	});
 
 	const markArticleReadOptimistically = useCallback(
-		async (target: {
-			id: string;
-			feed_id: string;
-			ai_score: number | null;
-			is_boosted?: boolean;
-			feed_type?: string;
-		}): Promise<boolean> => {
+		async (
+			target: {
+				id: string;
+				feed_id: string;
+				ai_score: number | null;
+				is_boosted?: boolean;
+				feed_type?: string;
+			},
+			readSource: ArticleReadSource = "manual",
+		): Promise<boolean> => {
 			const nowSec = Math.floor(Date.now() / 1000);
 			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
 			const detailSnapshot = queryClient.getQueryData<ArticleDetailCache>(["article", target.id]);
@@ -1333,7 +1365,7 @@ export function App() {
 			});
 
 			try {
-				await api.updateArticle(target.id, { is_read: true });
+				await api.updateArticle(target.id, { is_read: true, read_source: readSource });
 				queryClient.invalidateQueries({ queryKey: ["feeds"] });
 				queryClient.invalidateQueries({ queryKey: ["folders"] });
 				return true;
@@ -1397,7 +1429,7 @@ export function App() {
 			}
 
 			if (!article.is_read) {
-				const ok = await markArticleReadOptimistically(article);
+				const ok = await markArticleReadOptimistically(article, "open");
 				if (ok && isUnreadFiltered && articlesQuery.hasNextPage && !articlesQuery.isFetchingNextPage) {
 					const remainingUnread = rawArticles.filter((a) => !a.is_read && a.id !== article.id).length;
 					if (remainingUnread < 15) {
@@ -1482,7 +1514,10 @@ export function App() {
 			});
 
 			try {
-				await api.updateArticle(article.id, { is_read: nextIsRead });
+				await api.updateArticle(article.id, {
+					is_read: nextIsRead,
+					...(nextIsRead ? { read_source: "manual" as const } : {}),
+				});
 				queryClient.invalidateQueries({ queryKey: ["feeds"] });
 				queryClient.invalidateQueries({ queryKey: ["folders"] });
 			} catch (err) {
@@ -1631,6 +1666,87 @@ export function App() {
 		[selectedArticleId, queryClient, patchArticlesInCaches, notify],
 	);
 
+	const handleQuickDislike = useCallback(
+		async (article: ArticleSummary) => {
+			if (article.is_disliked) return;
+			const nowSec = Math.floor(Date.now() / 1000);
+			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
+			const detailSnapshot = queryClient.getQueryData<ArticleDetailCache>(["article", article.id]);
+			const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
+			const foldersSnapshot = queryClient.getQueryData<FoldersCache>(["folders"]);
+			const prevRetained = retainedArticle;
+
+			patchArticlesInCaches((item) =>
+				item.id === article.id
+					? {
+							...item,
+							is_disliked: true,
+							is_starred: false,
+							is_read: true,
+							read_at: item.read_at ?? nowSec,
+							read_source: "dislike",
+						}
+					: item,
+			);
+			queryClient.setQueryData<ArticleDetailCache>(["article", article.id], (old) =>
+				old
+					? {
+							article: {
+								...old.article,
+								is_disliked: true,
+								is_starred: false,
+								is_read: true,
+								read_at: old.article.read_at ?? nowSec,
+								read_source: "dislike",
+							},
+						}
+					: old,
+			);
+			if (!article.is_read) {
+				const feedType = article.feed_type ?? feedsRef.current.find((f) => f.id === article.feed_id)?.type;
+				adjustFeedAndFolderCounts({
+					feedId: article.feed_id,
+					unreadDelta: -1,
+					isHighScore: isHighScoreArticle(article),
+					isNewsletter: feedType === "newsletter",
+				});
+			}
+			if (article.is_starred) {
+				adjustFeedAndFolderCounts({
+					feedId: article.feed_id,
+					starredDelta: -1,
+				});
+			}
+			if (selectedArticleId === article.id) {
+				setRetainedArticle(null);
+			}
+			notify("已标记不感兴趣，将用于优化后续推荐");
+
+			try {
+				await api.updateArticle(article.id, { is_disliked: true, read_source: "dislike" });
+				invalidateAll();
+			} catch (err) {
+				for (const [key, data] of articlesSnapshots) {
+					queryClient.setQueryData(key, data);
+				}
+				queryClient.setQueryData(["article", article.id], detailSnapshot);
+				queryClient.setQueryData(["feeds"], feedsSnapshot);
+				queryClient.setQueryData(["folders"], foldersSnapshot);
+				setRetainedArticle(prevRetained);
+				notify(err instanceof Error ? `操作失败：${err.message}` : "操作失败，已恢复状态", "error");
+			}
+		},
+		[
+			queryClient,
+			retainedArticle,
+			selectedArticleId,
+			patchArticlesInCaches,
+			adjustFeedAndFolderCounts,
+			notify,
+			invalidateAll,
+		],
+	);
+
 	const handleToggleDislike = useCallback(
 		async (article: ArticleSummary | ArticleDetail) => {
 			const nextDisliked = !article.is_disliked;
@@ -1741,14 +1857,25 @@ export function App() {
 
 		// Optimistically mark matching articles in current view as read
 		setRetainedArticle(null);
-		const currentKey = ["articles", selection, trimmedDebouncedSearch, unreadOnly, sortMode];
+		const currentKey = [
+			"articles",
+			selection,
+			trimmedDebouncedSearch,
+			unreadOnly,
+			effectiveIncludeDuplicates,
+			sortMode,
+			readSourceFilter,
+			windowDays,
+		];
 		queryClient.setQueryData<ArticlesInfiniteData>(currentKey, (old) => {
 			if (!old?.pages) return old;
 			return {
 				...old,
 				pages: old.pages.map((page) => ({
 					...page,
-					articles: page.articles.map((item) => (item.is_read ? item : { ...item, is_read: true, read_at: nowSec })),
+					articles: page.articles.map((item) =>
+						item.is_read ? item : { ...item, is_read: true, read_at: nowSec, read_source: "mark_all" },
+					),
 				})),
 			};
 		});
@@ -1875,11 +2002,116 @@ export function App() {
 		retainedArticle,
 		trimmedDebouncedSearch,
 		unreadOnly,
+		effectiveIncludeDuplicates,
 		sortMode,
+		readSourceFilter,
+		windowDays,
 		adjustFeedAndFolderCounts,
 		listTitle,
 		notify,
 	]);
+
+	const handleCatchUpArticles = useCallback(
+		(articleIds: string[]) => {
+			const idSet = new Set(articleIds);
+			if (idSet.size === 0) return;
+
+			if (pendingMarkAllReadRef.current) {
+				void commitPendingMarkAllRead();
+			}
+
+			const targetUnread = articles.filter((a) => idSet.has(a.id) && !a.is_read);
+			if (targetUnread.length === 0) return;
+			const targetIds = targetUnread.map((a) => a.id);
+
+			const articlesSnapshots = queryClient.getQueriesData<ArticlesInfiniteData>({ queryKey: ["articles"] });
+			const feedsSnapshot = queryClient.getQueryData<FeedsCache>(["feeds"]);
+			const foldersSnapshot = queryClient.getQueryData<FoldersCache>(["folders"]);
+			const retainedSnapshot = retainedArticle;
+			const nowSec = Math.floor(Date.now() / 1000);
+
+			setRetainedArticle(null);
+			const currentKey = [
+				"articles",
+				selection,
+				trimmedDebouncedSearch,
+				unreadOnly,
+				effectiveIncludeDuplicates,
+				sortMode,
+				readSourceFilter,
+				windowDays,
+			];
+			queryClient.setQueryData<ArticlesInfiniteData>(currentKey, (old) => {
+				if (!old?.pages) return old;
+				return {
+					...old,
+					pages: old.pages.map((page) => ({
+						...page,
+						articles: page.articles.map((item) =>
+							idSet.has(item.id) && !item.is_read
+								? { ...item, is_read: true, read_at: nowSec, read_source: "catchup" }
+								: item,
+						),
+					})),
+				};
+			});
+
+			for (const item of targetUnread) {
+				const feedType = item.feed_type ?? feedsRef.current.find((f) => f.id === item.feed_id)?.type;
+				adjustFeedAndFolderCounts({
+					feedId: item.feed_id,
+					unreadDelta: -1,
+					isHighScore: isHighScoreArticle(item),
+					isNewsletter: feedType === "newsletter",
+				});
+			}
+
+			pendingMarkAllReadRef.current = {
+				payload: { articleIds: targetIds, readSource: "catchup" },
+				articlesSnapshots,
+				feedsSnapshot,
+				foldersSnapshot,
+				retainedSnapshot,
+			};
+
+			notify(`已将以上 ${targetUnread.length} 篇标为已读`, "info", {
+				durationMs: 5000,
+				onDismiss: () => {
+					void commitPendingMarkAllRead();
+				},
+				action: {
+					label: "撤销",
+					onClick: () => {
+						const currentPending = pendingMarkAllReadRef.current;
+						if (!currentPending) return;
+						pendingMarkAllReadRef.current = null;
+						for (const [key, data] of currentPending.articlesSnapshots) {
+							queryClient.setQueryData(key, data);
+						}
+						queryClient.setQueryData(["feeds"], currentPending.feedsSnapshot);
+						queryClient.setQueryData(["folders"], currentPending.foldersSnapshot);
+						setRetainedArticle(currentPending.retainedSnapshot);
+						notify("已撤销标为已读");
+					},
+				},
+			});
+		},
+		[
+			articles,
+			commitPendingMarkAllRead,
+			queryClient,
+			retainedArticle,
+			selection,
+			trimmedDebouncedSearch,
+			unreadOnly,
+			effectiveIncludeDuplicates,
+			sortMode,
+			readSourceFilter,
+			windowDays,
+			adjustFeedAndFolderCounts,
+			notify,
+		],
+	);
 
 	// Desktop list pane drag-resize handler
 	const handleStartResizeList = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -2707,6 +2939,15 @@ export function App() {
 							}}
 							onQuickToggleRead={(article) => void handleToggleRead(article)}
 							onQuickToggleStar={(article) => void handleToggleStar(article)}
+							onQuickDislike={(article) => void handleQuickDislike(article)}
+							onCatchUpArticles={handleCatchUpArticles}
+							readSourceFilter={readSourceFilter}
+							onToggleAutoArchived={() =>
+								setReadSourceFilter((prev) => (prev === "auto_decay" ? null : "auto_decay"))
+							}
+							autoArchivedCount={feedsQuery.data?.counts.auto_archived_recent_count ?? 0}
+							windowDays={windowDays}
+							onChangeWindowDays={setWindowDays}
 							onOpenAddFeed={() => openOverlay("add-feed")}
 							onOpenMobileMenu={() => openOverlay("drawer")}
 							sidebarCollapsed={sidebarCollapsed}

@@ -4,26 +4,81 @@ import type {
 	FeedHealthResponse,
 	FeedTier,
 	FeedType,
+	ProfileEvolutionDraft,
 	ScoreDistribution,
 	ScoreDistributionBucket,
 } from "../../shared/types";
 import {
 	DEFAULT_AUTO_DECAY_HOURS,
 	DEFAULT_AUTO_DECAY_MAX_SCORE,
+	DEFAULT_SEEN_4STAR_DECAY_HOURS,
+	DEFAULT_SEEN_DECAY_HOURS,
 	getAppSettings,
 	parseBoundedInt,
+	parseOptionalDecayHours,
 } from "./settings";
 
 export interface AutoDecayResult {
 	enabled: boolean;
 	archivedCount: number;
+	seenArchivedCount: number;
+	ttlArchivedCount: number;
 	cutoffHours: number;
 	maxScore: number;
 }
 
+async function markCanonicalsAndSiblingsRead(
+	db: D1Database,
+	rows: Array<{ id: string; dedup_cluster_id: string | null }>,
+	now: number,
+	readSource: "auto_decay_seen" | "auto_decay_ttl",
+): Promise<number> {
+	if (rows.length === 0) return 0;
+
+	const canonicalIds = rows.map((r) => r.id);
+	const clusterIds = Array.from(
+		new Set(rows.map((r) => r.dedup_cluster_id).filter((id): id is string => Boolean(id))),
+	);
+
+	const statements: D1PreparedStatement[] = [];
+	const CHUNK_SIZE = 80;
+	for (let i = 0; i < canonicalIds.length; i += CHUNK_SIZE) {
+		const chunk = canonicalIds.slice(i, i + CHUNK_SIZE);
+		const ph = chunk.map(() => "?").join(",");
+		statements.push(
+			db
+				.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, ?)
+					 WHERE is_read = 0 AND id IN (${ph})`,
+				)
+				.bind(now, readSource, ...chunk),
+		);
+	}
+	for (let i = 0; i < clusterIds.length; i += CHUNK_SIZE) {
+		const chunk = clusterIds.slice(i, i + CHUNK_SIZE);
+		const ph = chunk.map(() => "?").join(",");
+		statements.push(
+			db
+				.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, ?)
+					 WHERE is_read = 0 AND dedup_cluster_id IN (${ph})`,
+				)
+				.bind(now, readSource, ...chunk),
+		);
+	}
+
+	for (let i = 0; i < statements.length; i += 90) {
+		await db.batch(statements.slice(i, i + 90));
+	}
+
+	return canonicalIds.length;
+}
+
 /**
- * Automatically marks old, unread, low-score articles as read without touching `opened_at`,
- * starred items, boosted items, high-score articles, or articles still waiting for AI scoring.
+ * Automatically marks seen-and-skipped articles and old, unread, low-score articles as read
+ * without touching `opened_at`, starred items, boosted items, 5★ articles, or pending AI items.
  */
 export async function runLowScoreAutoDecay(
 	env: Env,
@@ -33,16 +88,72 @@ export async function runLowScoreAutoDecay(
 	const enabled = settings.auto_decay_enabled === "true";
 	const cutoffHours = parseBoundedInt(settings.auto_decay_hours, DEFAULT_AUTO_DECAY_HOURS, 12, 720);
 	const maxScore = parseBoundedInt(settings.auto_decay_max_score, DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3);
+	const seenDecayHours = parseOptionalDecayHours(settings.seen_decay_hours, DEFAULT_SEEN_DECAY_HOURS, 6, 720);
+	const seen4StarDecayHours = parseOptionalDecayHours(
+		settings.seen_4star_decay_hours,
+		DEFAULT_SEEN_4STAR_DECAY_HOURS,
+		12,
+		720,
+	);
 
 	if (!enabled && !options.force) {
-		return { enabled: false, archivedCount: 0, cutoffHours, maxScore };
+		return {
+			enabled: false,
+			archivedCount: 0,
+			seenArchivedCount: 0,
+			ttlArchivedCount: 0,
+			cutoffHours,
+			maxScore,
+		};
 	}
 
 	const now = Math.floor(Date.now() / 1000);
-	const cutoffTs = now - cutoffHours * 3600;
+	let seenArchivedCount = 0;
 
-	// Decay only canonical/standalone articles (skipping any cluster that has a starred or boosted member),
-	// and cascade is_read = 1 to all siblings sharing their dedup_cluster_id.
+	// Pass 1: Exposure-aware soft archive for seen-but-unopened articles (<=3★ and optional 4★; never 5★/starred/boosted)
+	if (seenDecayHours > 0 || seen4StarDecayHours > 0) {
+		const seenClauses: string[] = [];
+		const seenBinds: unknown[] = [];
+		if (seenDecayHours > 0) {
+			seenClauses.push(
+				`(a.first_impressed_at <= ? AND ((a.ai_score IS NOT NULL AND a.ai_score <= ?) OR (a.ai_status = 'skipped' AND a.feed_id IN (SELECT id FROM feeds WHERE tier != 'core'))))`,
+			);
+			seenBinds.push(now - seenDecayHours * 3600, maxScore);
+		}
+		if (seen4StarDecayHours > 0) {
+			seenClauses.push(`(a.first_impressed_at <= ? AND a.ai_score = 4)`);
+			seenBinds.push(now - seen4StarDecayHours * 3600);
+		}
+
+		const { results: seenCanonicals } = await env.DB.prepare(
+			`SELECT a.id, a.dedup_cluster_id
+			 FROM articles a
+			 WHERE a.is_read = 0
+			   AND a.is_starred = 0
+			   AND a.is_boosted = 0
+			   AND a.canonical_article_id IS NULL
+			   AND a.first_impressed_at IS NOT NULL
+			   AND a.opened_at IS NULL
+			   AND a.outbound_clicked = 0
+			   AND (${seenClauses.join(" OR ")})
+			   AND (
+			     a.dedup_cluster_id IS NULL
+			     OR NOT EXISTS (
+			       SELECT 1 FROM articles s
+			       WHERE s.dedup_cluster_id = a.dedup_cluster_id
+			         AND (s.is_starred = 1 OR s.is_boosted = 1)
+			     )
+			   )
+			 LIMIT 1000`,
+		)
+			.bind(...seenBinds)
+			.all<{ id: string; dedup_cluster_id: string | null }>();
+
+		seenArchivedCount = await markCanonicalsAndSiblingsRead(env.DB, seenCanonicals, now, "auto_decay_seen");
+	}
+
+	// Pass 2: Unseen low-score TTL decay
+	const cutoffTs = now - cutoffHours * 3600;
 	const { results: eligibleCanonicals } = await env.DB.prepare(
 		`SELECT a.id, a.dedup_cluster_id
 		 FROM articles a
@@ -68,52 +179,13 @@ export async function runLowScoreAutoDecay(
 		.bind(cutoffTs, maxScore)
 		.all<{ id: string; dedup_cluster_id: string | null }>();
 
-	if (eligibleCanonicals.length === 0) {
-		return {
-			enabled,
-			archivedCount: 0,
-			cutoffHours,
-			maxScore,
-		};
-	}
-
-	const canonicalIds = eligibleCanonicals.map((r) => r.id);
-	const clusterIds = Array.from(
-		new Set(eligibleCanonicals.map((r) => r.dedup_cluster_id).filter((id): id is string => Boolean(id))),
-	);
-
-	const statements: D1PreparedStatement[] = [];
-	const CHUNK_SIZE = 80;
-	for (let i = 0; i < canonicalIds.length; i += CHUNK_SIZE) {
-		const chunk = canonicalIds.slice(i, i + CHUNK_SIZE);
-		const ph = chunk.map(() => "?").join(",");
-		statements.push(
-			env.DB.prepare(
-				`UPDATE articles
-				 SET is_read = 1, read_at = COALESCE(read_at, ?)
-				 WHERE is_read = 0 AND id IN (${ph})`,
-			).bind(now, ...chunk),
-		);
-	}
-	for (let i = 0; i < clusterIds.length; i += CHUNK_SIZE) {
-		const chunk = clusterIds.slice(i, i + CHUNK_SIZE);
-		const ph = chunk.map(() => "?").join(",");
-		statements.push(
-			env.DB.prepare(
-				`UPDATE articles
-				 SET is_read = 1, read_at = COALESCE(read_at, ?)
-				 WHERE is_read = 0 AND dedup_cluster_id IN (${ph})`,
-			).bind(now, ...chunk),
-		);
-	}
-
-	for (let i = 0; i < statements.length; i += 90) {
-		await env.DB.batch(statements.slice(i, i + 90));
-	}
+	const ttlArchivedCount = await markCanonicalsAndSiblingsRead(env.DB, eligibleCanonicals, now, "auto_decay_ttl");
 
 	return {
 		enabled,
-		archivedCount: canonicalIds.length,
+		archivedCount: seenArchivedCount + ttlArchivedCount,
+		seenArchivedCount,
+		ttlArchivedCount,
 		cutoffHours,
 		maxScore,
 	};
@@ -128,6 +200,8 @@ export interface RawFeedHealthInput {
 	high_score_count: number;
 	avg_score: number | null;
 	opened_count: number;
+	exposed_count?: number;
+	engaged_count?: number;
 	starred_count: number;
 	disliked_count: number;
 	muted_count: number;
@@ -136,16 +210,21 @@ export interface RawFeedHealthInput {
 export function computeFeedHealthMetrics(input: RawFeedHealthInput): {
 	high_score_rate: number | null;
 	open_rate: number;
+	exposure_open_rate: number | null;
 	signal_score: number;
 	recommendation: FeedHealthRecommendation;
 	recommendation_reason: string;
 } {
 	const highScoreRate = input.scored_count > 0 ? input.high_score_count / input.scored_count : null;
 	const openRate = input.article_count > 0 ? input.opened_count / input.article_count : 0;
+	const exposedCount = Math.max(0, Number(input.exposed_count ?? 0));
+	const engagedCount = Math.max(0, Number(input.engaged_count ?? input.opened_count));
+	const exposureOpenRate = exposedCount > 0 ? Math.min(1, input.opened_count / exposedCount) : null;
+	const effectiveOpenRate = exposedCount >= 5 && exposureOpenRate !== null ? exposureOpenRate : openRate;
 
-	// Signal score (0-100): blends AI quality, user genuine opens, stars, and dislike/mute penalties
+	// Signal score (0-100): blends AI quality, user genuine opens (exposure-conditioned when available), stars, and dislike/mute penalties
 	const qualityPart = highScoreRate !== null ? highScoreRate * 50 : input.avg_score ? (input.avg_score / 5) * 40 : 25;
-	const engagePart = Math.min(35, openRate * 70) + Math.min(20, input.starred_count * 7);
+	const engagePart = Math.min(35, effectiveOpenRate * 70) + Math.min(20, input.starred_count * 7);
 	const penaltyPart = Math.min(35, input.disliked_count * 10 + (input.article_count > 0 ? (input.muted_count / input.article_count) * 20 : 0));
 	const rawScore = Math.round(Math.min(100, Math.max(0, qualityPart + engagePart - penaltyPart)));
 
@@ -153,6 +232,7 @@ export function computeFeedHealthMetrics(input: RawFeedHealthInput): {
 		return {
 			high_score_rate: highScoreRate,
 			open_rate: openRate,
+			exposure_open_rate: exposureOpenRate,
 			signal_score: Math.min(rawScore, 20),
 			recommendation: "suggest_unsubscribe",
 			recommendation_reason: `连续抓取失败 ${input.error_count} 次，建议检查链接或取消订阅`,
@@ -163,50 +243,71 @@ export function computeFeedHealthMetrics(input: RawFeedHealthInput): {
 		return {
 			high_score_rate: null,
 			open_rate: 0,
+			exposure_open_rate: null,
 			signal_score: 50,
 			recommendation: "quiet",
 			recommendation_reason: "统计周期内暂无新文章",
 		};
 	}
 
-	const highNoiseUnsubscribe =
+	const legacyUnsubscribe =
 		input.article_count >= 15 &&
 		input.opened_count === 0 &&
 		input.starred_count === 0 &&
 		(input.disliked_count >= 2 || (highScoreRate !== null && highScoreRate < 0.05));
+	const exposureUnsubscribe =
+		input.tier !== "core" &&
+		exposedCount >= 30 &&
+		input.opened_count === 0 &&
+		input.starred_count === 0 &&
+		(highScoreRate === null || highScoreRate < 0.15);
 
-	if (highNoiseUnsubscribe) {
+	if (legacyUnsubscribe || exposureUnsubscribe) {
 		return {
 			high_score_rate: highScoreRate,
 			open_rate: openRate,
+			exposure_open_rate: exposureOpenRate,
 			signal_score: rawScore,
 			recommendation: "suggest_unsubscribe",
-			recommendation_reason: `近周期发文 ${input.article_count} 篇但 0 打开且高分极少，建议暂停或退订`,
+			recommendation_reason: exposureUnsubscribe && !legacyUnsubscribe
+				? `近周期曝光 ${exposedCount} 篇但打开 0 篇，建议暂停或退订`
+				: `近周期发文 ${input.article_count} 篇但 0 打开且高分极少，建议暂停或退订`,
 		};
 	}
 
-	const noisyCandidateForFilter =
+	const legacyFilter =
 		input.tier !== "filter" &&
 		input.article_count >= 10 &&
 		input.starred_count === 0 &&
 		((highScoreRate !== null && highScoreRate < 0.25) || (openRate < 0.1 && input.disliked_count >= 1));
+	const exposureFilter =
+		input.tier !== "filter" &&
+		exposedCount >= 15 &&
+		input.starred_count === 0 &&
+		exposureOpenRate !== null &&
+		exposureOpenRate < 0.08 &&
+		engagedCount <= 1;
 
-	if (noisyCandidateForFilter) {
+	if (legacyFilter || exposureFilter) {
 		return {
 			high_score_rate: highScoreRate,
 			open_rate: openRate,
+			exposure_open_rate: exposureOpenRate,
 			signal_score: rawScore,
 			recommendation: "suggest_filter",
 			recommendation_reason:
 				highScoreRate !== null && highScoreRate < 0.25
 					? `发文 ${input.article_count} 篇但 4★+ 仅占 ${Math.round(highScoreRate * 100)}%，建议降级为「仅看精选」`
-					: `发文 ${input.article_count} 篇、打开率仅 ${Math.round(openRate * 100)}%，建议降级为「仅看精选」`,
+					: exposureFilter
+						? `近周期曝光 ${exposedCount} 篇仅打开 ${input.opened_count} 篇（${Math.round((exposureOpenRate ?? 0) * 100)}%），建议降级为「仅看精选」`
+						: `发文 ${input.article_count} 篇、打开率仅 ${Math.round(openRate * 100)}%，建议降级为「仅看精选」`,
 		};
 	}
 
 	return {
 		high_score_rate: highScoreRate,
 		open_rate: openRate,
+		exposure_open_rate: exposureOpenRate,
 		signal_score: rawScore,
 		recommendation: "healthy",
 		recommendation_reason:
@@ -236,6 +337,8 @@ interface FeedHealthSqlRow {
 	high_score_count: number;
 	avg_score: number | null;
 	opened_count: number;
+	exposed_count: number;
+	engaged_count: number;
 	starred_count: number;
 	disliked_count: number;
 	muted_count: number;
@@ -302,6 +405,37 @@ export function buildScoreDistribution(rows7: ScoreCountRow[], rows30: ScoreCoun
 	};
 }
 
+export function parseProfileEvolutionDraft(raw: string | null | undefined): ProfileEvolutionDraft | null {
+	if (!raw || !raw.trim()) return null;
+	try {
+		const parsed = JSON.parse(raw) as Partial<ProfileEvolutionDraft>;
+		if (
+			!parsed ||
+			typeof parsed !== "object" ||
+			typeof parsed.reasoning !== "string" ||
+			typeof parsed.generated_at !== "number"
+		) {
+			return null;
+		}
+		return {
+			suggested_interest_topics:
+				typeof parsed.suggested_interest_topics === "string" ? parsed.suggested_interest_topics : "",
+			suggested_avoid_topics:
+				typeof parsed.suggested_avoid_topics === "string" ? parsed.suggested_avoid_topics : "",
+			reasoning: parsed.reasoning,
+			positive_count: Number(parsed.positive_count ?? 0),
+			negative_count: Number(parsed.negative_count ?? 0),
+			implicit_positive_count:
+				typeof parsed.implicit_positive_count === "number" ? parsed.implicit_positive_count : undefined,
+			implicit_negative_count:
+				typeof parsed.implicit_negative_count === "number" ? parsed.implicit_negative_count : undefined,
+			generated_at: parsed.generated_at,
+		};
+	} catch {
+		return null;
+	}
+}
+
 export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedHealthResponse> {
 	const days = Math.min(90, Math.max(7, Math.round(rawDays || 30)));
 	const now = Math.floor(Date.now() / 1000);
@@ -309,78 +443,86 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 	const cutoff7 = now - 7 * 86400;
 	const cutoff30 = now - 30 * 86400;
 
-	const [{ results: rows }, feedbackRow, { results: scoreRows7 }, { results: scoreRows30 }] = await Promise.all([
-		env.DB.prepare(
-			`SELECT
-				f.id AS feed_id,
-				f.title,
-				f.feed_url,
-				f.icon_url,
-				f.type,
-				f.folder_id,
-				fo.name AS folder_name,
-				f.tier,
-				f.is_paused,
-				f.error_count,
-				f.last_error,
-				f.ai_summary_enabled,
-				COUNT(a.id) AS article_count,
-				SUM(CASE WHEN a.ai_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
-				SUM(CASE WHEN a.ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_count,
-				AVG(CASE WHEN a.ai_score IS NOT NULL THEN CAST(a.ai_score AS REAL) ELSE NULL END) AS avg_score,
-				SUM(CASE WHEN a.opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened_count,
-				SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred_count,
-				SUM(CASE WHEN a.is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_count,
-				SUM(CASE WHEN a.is_muted = 1 THEN 1 ELSE 0 END) AS muted_count,
-				SUM(CASE WHEN a.canonical_article_id IS NOT NULL THEN 1 ELSE 0 END) AS duplicate_count,
-				SUM(CASE
-					WHEN a.id IS NOT NULL
-					  AND a.canonical_article_id IS NULL
-					  AND a.is_read = 0
-					  AND a.is_muted = 0
-					  AND a.is_disliked = 0
-					  AND (f.tier != 'filter' OR a.is_boosted = 1 OR a.ai_score >= 4)
-					THEN 1 ELSE 0 END) AS unread_count
-			 FROM feeds f
-			 LEFT JOIN folders fo ON fo.id = f.folder_id
-			 LEFT JOIN articles a ON a.feed_id = f.id AND a.published_at >= ?
-			 GROUP BY f.id
-			 ORDER BY article_count DESC, f.title COLLATE NOCASE ASC`,
-		)
-			.bind(cutoff)
-			.all<FeedHealthSqlRow>(),
-		env.DB.prepare(
-			`SELECT
-				SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred_recent,
-				SUM(CASE WHEN is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_recent
-			 FROM articles
-			 WHERE published_at >= ? OR read_at >= ?`,
-		)
-			.bind(cutoff, cutoff)
-			.first<{ starred_recent: number | null; disliked_recent: number | null }>(),
-		env.DB.prepare(
-			`SELECT ai_score AS score, COUNT(*) AS count
-			 FROM articles
-			 WHERE ai_score IS NOT NULL AND published_at >= ?
-			 GROUP BY ai_score`,
-		)
-			.bind(cutoff7)
-			.all<ScoreCountRow>(),
-		env.DB.prepare(
-			`SELECT ai_score AS score, COUNT(*) AS count
-			 FROM articles
-			 WHERE ai_score IS NOT NULL AND published_at >= ?
-			 GROUP BY ai_score`,
-		)
-			.bind(cutoff30)
-			.all<ScoreCountRow>(),
-	]);
+	const [{ results: rows }, feedbackRow, { results: scoreRows7 }, { results: scoreRows30 }, draftRow] =
+		await Promise.all([
+			env.DB.prepare(
+				`SELECT
+					f.id AS feed_id,
+					f.title,
+					f.feed_url,
+					f.icon_url,
+					f.type,
+					f.folder_id,
+					fo.name AS folder_name,
+					f.tier,
+					f.is_paused,
+					f.error_count,
+					f.last_error,
+					f.ai_summary_enabled,
+					COUNT(a.id) AS article_count,
+					SUM(CASE WHEN a.ai_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
+					SUM(CASE WHEN a.ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_count,
+					AVG(CASE WHEN a.ai_score IS NOT NULL THEN CAST(a.ai_score AS REAL) ELSE NULL END) AS avg_score,
+					SUM(CASE WHEN a.opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened_count,
+					SUM(CASE WHEN a.first_impressed_at IS NOT NULL THEN 1 ELSE 0 END) AS exposed_count,
+					SUM(CASE WHEN a.is_starred = 1 OR a.outbound_clicked = 1 OR a.read_dwell_sec >= 15 OR (a.opened_at IS NOT NULL AND a.read_dwell_sec = 0) THEN 1 ELSE 0 END) AS engaged_count,
+					SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred_count,
+					SUM(CASE WHEN a.is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_count,
+					SUM(CASE WHEN a.is_muted = 1 THEN 1 ELSE 0 END) AS muted_count,
+					SUM(CASE WHEN a.canonical_article_id IS NOT NULL THEN 1 ELSE 0 END) AS duplicate_count,
+					SUM(CASE
+						WHEN a.id IS NOT NULL
+						  AND a.canonical_article_id IS NULL
+						  AND a.is_read = 0
+						  AND a.is_muted = 0
+						  AND a.is_disliked = 0
+						  AND (f.tier != 'filter' OR a.is_boosted = 1 OR a.ai_score >= 4)
+						THEN 1 ELSE 0 END) AS unread_count
+				 FROM feeds f
+				 LEFT JOIN folders fo ON fo.id = f.folder_id
+				 LEFT JOIN articles a ON a.feed_id = f.id AND a.published_at >= ?
+				 GROUP BY f.id
+				 ORDER BY article_count DESC, f.title COLLATE NOCASE ASC`,
+			)
+				.bind(cutoff)
+				.all<FeedHealthSqlRow>(),
+			env.DB.prepare(
+				`SELECT
+					SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred_recent,
+					SUM(CASE WHEN is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_recent
+				 FROM articles
+				 WHERE published_at >= ? OR read_at >= ?`,
+			)
+				.bind(cutoff, cutoff)
+				.first<{ starred_recent: number | null; disliked_recent: number | null }>(),
+			env.DB.prepare(
+				`SELECT ai_score AS score, COUNT(*) AS count
+				 FROM articles
+				 WHERE ai_score IS NOT NULL AND published_at >= ?
+				 GROUP BY ai_score`,
+			)
+				.bind(cutoff7)
+				.all<ScoreCountRow>(),
+			env.DB.prepare(
+				`SELECT ai_score AS score, COUNT(*) AS count
+				 FROM articles
+				 WHERE ai_score IS NOT NULL AND published_at >= ?
+				 GROUP BY ai_score`,
+			)
+				.bind(cutoff30)
+				.all<ScoreCountRow>(),
+			env.DB.prepare("SELECT value FROM settings WHERE key = 'profile_evolution_draft_json'")
+				.first<{ value: string }>()
+				.catch(() => null),
+		]);
 
 	const feeds: FeedHealthItem[] = rows.map((row) => {
 		const articleCount = Number(row.article_count ?? 0);
 		const scoredCount = Number(row.scored_count ?? 0);
 		const highScoreCount = Number(row.high_score_count ?? 0);
 		const openedCount = Number(row.opened_count ?? 0);
+		const exposedCount = Number(row.exposed_count ?? 0);
+		const engagedCount = Number(row.engaged_count ?? 0);
 		const starredCount = Number(row.starred_count ?? 0);
 		const dislikedCount = Number(row.disliked_count ?? 0);
 		const mutedCount = Number(row.muted_count ?? 0);
@@ -398,6 +540,8 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 			high_score_count: highScoreCount,
 			avg_score: avgScore,
 			opened_count: openedCount,
+			exposed_count: exposedCount,
+			engaged_count: engagedCount,
 			starred_count: starredCount,
 			disliked_count: dislikedCount,
 			muted_count: mutedCount,
@@ -421,6 +565,8 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 			high_score_count: highScoreCount,
 			avg_score: avgScore,
 			opened_count: openedCount,
+			exposed_count: exposedCount,
+			engaged_count: engagedCount,
 			starred_count: starredCount,
 			disliked_count: dislikedCount,
 			muted_count: mutedCount,
@@ -444,6 +590,8 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 		return b.article_count - a.article_count;
 	});
 
+	const profileDraft = parseProfileEvolutionDraft(draftRow?.value);
+
 	return {
 		days,
 		summary: {
@@ -458,5 +606,64 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 		},
 		feeds,
 		score_distribution: buildScoreDistribution(scoreRows7, scoreRows30),
+		profile_draft: profileDraft,
 	};
+}
+
+export async function countActionableFeedHealth(env: Env, days = 30): Promise<number> {
+	const cutoff = Math.floor(Date.now() / 1000) - Math.min(90, Math.max(7, days)) * 86400;
+	const [{ results: rows }, draftRow] = await Promise.all([
+		env.DB.prepare(
+			`SELECT
+				f.tier,
+				f.is_paused,
+				f.error_count,
+				COUNT(a.id) AS article_count,
+				SUM(CASE WHEN a.ai_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
+				SUM(CASE WHEN a.ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_count,
+				AVG(CASE WHEN a.ai_score IS NOT NULL THEN CAST(a.ai_score AS REAL) ELSE NULL END) AS avg_score,
+				SUM(CASE WHEN a.opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened_count,
+				SUM(CASE WHEN a.first_impressed_at IS NOT NULL THEN 1 ELSE 0 END) AS exposed_count,
+				SUM(CASE WHEN a.is_starred = 1 OR a.outbound_clicked = 1 OR a.read_dwell_sec >= 15 OR (a.opened_at IS NOT NULL AND a.read_dwell_sec = 0) THEN 1 ELSE 0 END) AS engaged_count,
+				SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred_count,
+				SUM(CASE WHEN a.is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_count,
+				SUM(CASE WHEN a.is_muted = 1 THEN 1 ELSE 0 END) AS muted_count
+			 FROM feeds f
+			 LEFT JOIN articles a ON a.feed_id = f.id AND a.published_at >= ?
+			 GROUP BY f.id`,
+		)
+			.bind(cutoff)
+			.all<RawFeedHealthInput>(),
+		env.DB.prepare("SELECT value FROM settings WHERE key = 'profile_evolution_draft_json'")
+			.first<{ value: string }>()
+			.catch(() => null),
+	]);
+
+	let actionable = 0;
+	for (const row of rows) {
+		const metrics = computeFeedHealthMetrics({
+			tier: row.tier || "normal",
+			is_paused: Number(row.is_paused ?? 0),
+			error_count: Number(row.error_count ?? 0),
+			article_count: Number(row.article_count ?? 0),
+			scored_count: Number(row.scored_count ?? 0),
+			high_score_count: Number(row.high_score_count ?? 0),
+			avg_score: row.avg_score !== null && row.avg_score !== undefined ? Number(row.avg_score) : null,
+			opened_count: Number(row.opened_count ?? 0),
+			exposed_count: Number(row.exposed_count ?? 0),
+			engaged_count: Number(row.engaged_count ?? 0),
+			starred_count: Number(row.starred_count ?? 0),
+			disliked_count: Number(row.disliked_count ?? 0),
+			muted_count: Number(row.muted_count ?? 0),
+		});
+		if (metrics.recommendation === "suggest_filter" || metrics.recommendation === "suggest_unsubscribe") {
+			actionable++;
+		}
+	}
+
+	if (parseProfileEvolutionDraft(draftRow?.value)) {
+		actionable++;
+	}
+
+	return actionable;
 }

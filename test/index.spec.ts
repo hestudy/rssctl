@@ -1300,6 +1300,10 @@ describe("Feed and folder unread aggregation", () => {
 				is_disliked INTEGER NOT NULL DEFAULT 0,
 				matched_rule_id TEXT,
 				opened_at INTEGER,
+				first_impressed_at INTEGER,
+				read_dwell_sec INTEGER NOT NULL DEFAULT 0,
+				outbound_clicked INTEGER NOT NULL DEFAULT 0,
+				read_source TEXT,
 				canonical_url TEXT,
 				canonical_url_hash TEXT,
 				norm_title_hash TEXT,
@@ -1421,6 +1425,8 @@ describe("Feed and folder unread aggregation", () => {
 			high_score_unread: 3,
 			newsletter_unread: 2,
 			latest_fetched_at: 1090,
+			auto_archived_recent_count: 0,
+			health_action_count: 0,
 		});
 
 		const foldersRes = await app.request("/api/folders", {}, env);
@@ -2025,6 +2031,10 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 				is_disliked INTEGER NOT NULL DEFAULT 0,
 				matched_rule_id TEXT,
 				opened_at INTEGER,
+				first_impressed_at INTEGER,
+				read_dwell_sec INTEGER NOT NULL DEFAULT 0,
+				outbound_clicked INTEGER NOT NULL DEFAULT 0,
+				read_source TEXT,
 				canonical_url TEXT,
 				canonical_url_hash TEXT,
 				norm_title_hash TEXT,

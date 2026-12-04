@@ -41,6 +41,16 @@ export type ReaderLineHeight = "compact" | "normal" | "relaxed";
 export type ReaderDarkImageMode = "auto" | "soft" | "light-bg" | "invert";
 export type ReaderDefaultTranslateMode = "original" | "bilingual" | "translated";
 export type ReaderListDensity = "comfortable" | "compact";
+export type ArticleReadSource =
+	| "open"
+	| "manual"
+	| "catchup"
+	| "mark_all"
+	| "digest"
+	| "auto_decay_seen"
+	| "auto_decay_ttl"
+	| "dislike"
+	| "mute";
 
 export interface ReaderPreferences {
 	fontFamily: ReaderFontFamily;
@@ -193,6 +203,10 @@ export interface ArticleSummary {
 	matched_rule_id: string | null;
 	opened_at: number | null;
 	read_at: number | null;
+	first_impressed_at?: number | null;
+	read_dwell_sec?: number;
+	outbound_clicked?: boolean;
+	read_source?: ArticleReadSource | null;
 	has_translation: boolean;
 	canonical_url?: string | null;
 	comments_url?: string | null;
@@ -364,6 +378,8 @@ export interface AppSettings {
 	auto_decay_enabled: string;
 	auto_decay_hours: string;
 	auto_decay_max_score: string;
+	seen_decay_hours: string;
+	seen_4star_decay_hours: string;
 	summary_style: SummaryStyle;
 	summary_focus: string;
 	digest_timezone: string;
@@ -411,6 +427,9 @@ export interface FeedHealthItem {
 	high_score_count: number;
 	avg_score: number | null;
 	opened_count: number;
+	exposed_count?: number;
+	engaged_count?: number;
+	exposure_open_rate?: number | null;
 	starred_count: number;
 	disliked_count: number;
 	muted_count: number;
@@ -452,6 +471,7 @@ export interface FeedHealthResponse {
 	};
 	feeds: FeedHealthItem[];
 	score_distribution?: ScoreDistribution;
+	profile_draft?: ProfileEvolutionDraft | null;
 }
 
 export type FeedHealthReport = FeedHealthResponse;
@@ -462,6 +482,19 @@ export interface ProfileEvolutionSuggestion {
 	reasoning: string;
 	positive_count: number;
 	negative_count: number;
+	implicit_positive_count?: number;
+	implicit_negative_count?: number;
+}
+
+export interface ProfileEvolutionDraft extends ProfileEvolutionSuggestion {
+	generated_at: number;
+}
+
+export interface TelemetryBatchItem {
+	articleId: string;
+	impressedAt?: number;
+	dwellSec?: number;
+	outboundClicked?: boolean;
 }
 
 export interface DailyAiUsage {

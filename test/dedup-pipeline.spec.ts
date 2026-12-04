@@ -5,6 +5,8 @@ import migration0002 from "../migrations/0002_noise_reduction.sql?raw";
 import migration0003 from "../migrations/0003_d1_query_indexes.sql?raw";
 import migration0004 from "../migrations/0004_ai_enrichment_v2.sql?raw";
 import migration0005 from "../migrations/0005_article_dedup.sql?raw";
+import migration0006 from "../migrations/0006_reader_display_metadata.sql?raw";
+import migration0007 from "../migrations/0007_implicit_feedback.sql?raw";
 import type { Feed } from "../src/shared/types";
 import { enrichArticleIfEligible, generateDailyDigest } from "../src/worker/services/ai";
 import { computeArticleFingerprint } from "../src/worker/services/dedup";
@@ -49,7 +51,7 @@ function splitSqlStatements(sql: string): string[] {
 }
 
 async function applyAllMigrations(db: D1Database): Promise<void> {
-	for (const sql of [migration0001, migration0002, migration0003, migration0004, migration0005]) {
+	for (const sql of [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006, migration0007]) {
 		for (const stmt of splitSqlStatements(sql)) {
 			if (/^PRAGMA\s+/i.test(stmt)) continue;
 			try {

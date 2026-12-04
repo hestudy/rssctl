@@ -5,6 +5,7 @@ import type {
 	AiContentType,
 	AiMeta,
 	ArticleDetail,
+	ArticleReadSource,
 	ArticleSortMode,
 	ArticleSummarizeMode,
 	ArticleSummary,
@@ -16,6 +17,7 @@ import type {
 	FeedTier,
 	FulltextMode,
 	SourceRole,
+	TelemetryBatchItem,
 } from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
 import { buildSignedImageProxyPath, isSafeHttpUrl } from "../services/crypto";
@@ -79,6 +81,10 @@ interface ArticleRow {
 	matched_rule_id: string | null;
 	opened_at: number | null;
 	read_at: number | null;
+	first_impressed_at?: number | null;
+	read_dwell_sec?: number | null;
+	outbound_clicked?: number | null;
+	read_source?: string | null;
 	canonical_url?: string | null;
 	content_hash?: string | null;
 	comments_url?: string | null;
@@ -146,6 +152,23 @@ const VALID_DEDUP_MATCH_REASONS = new Set<string>([
 	"manual",
 ]);
 const VALID_SOURCE_ROLES = new Set<string>(["auto", "original", "aggregator"]);
+const VALID_READ_SOURCES = new Set<string>([
+	"open",
+	"manual",
+	"catchup",
+	"mark_all",
+	"digest",
+	"auto_decay_seen",
+	"auto_decay_ttl",
+	"dislike",
+	"mute",
+]);
+
+function safeParseReadSource(raw: string | null | undefined): ArticleReadSource | null {
+	if (!raw) return null;
+	const normalized = raw.trim().toLowerCase();
+	return VALID_READ_SOURCES.has(normalized) ? (normalized as ArticleReadSource) : null;
+}
 
 function safeParseDedupState(raw: string | null | undefined): DedupState {
 	if (raw && VALID_DEDUP_STATES.has(raw)) return raw as DedupState;
@@ -280,6 +303,10 @@ function mapArticleRow(row: ArticleRow): ArticleSummary {
 		matched_rule_id: row.matched_rule_id ?? null,
 		opened_at: row.opened_at ?? null,
 		read_at: row.read_at,
+		first_impressed_at: row.first_impressed_at ?? null,
+		read_dwell_sec: typeof row.read_dwell_sec === "number" ? row.read_dwell_sec : 0,
+		outbound_clicked: row.outbound_clicked === 1,
+		read_source: safeParseReadSource(row.read_source),
 		has_translation: Boolean(row.translation_r2_key),
 		canonical_url: row.canonical_url ?? null,
 		comments_url: row.comments_url ?? null,
@@ -315,6 +342,8 @@ function buildArticleFilterSql(params: {
 	unreadOnly: boolean;
 	includeMuted?: boolean;
 	includeDuplicates?: boolean;
+	readSource?: string;
+	windowDays?: number;
 }): { joinFts: string; where: string[]; binds: unknown[] } {
 	const where: string[] = [];
 	const binds: unknown[] = [];
@@ -347,7 +376,17 @@ function buildArticleFilterSql(params: {
 		where.push("a.canonical_article_id IS NULL");
 	}
 
-	if (params.view === "unread" || params.unreadOnly) {
+	if (params.windowDays === 3 || params.windowDays === 7) {
+		const cutoff = Math.floor(Date.now() / 1000) - params.windowDays * 86400;
+		where.push("a.published_at >= ?");
+		binds.push(cutoff);
+	}
+
+	const isAutoDecayFilter = params.readSource === "auto_decay";
+	if (isAutoDecayFilter) {
+		where.push("a.read_source IN ('auto_decay_seen', 'auto_decay_ttl')");
+		where.push("a.is_disliked = 0");
+	} else if (params.view === "unread" || params.unreadOnly) {
 		where.push("a.is_read = 0");
 		// Main unread inbox and folder unread views hide disliked items and non-promoted articles from 'filter'-tier feeds
 		const applyFilterTierGate =
@@ -384,6 +423,9 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const unreadOnly = c.req.query("unreadOnly") === "true";
 		const includeMuted = c.req.query("includeMuted") === "true";
 		const includeDuplicates = c.req.query("includeDuplicates") === "true";
+		const readSource = c.req.query("readSource")?.trim() || "";
+		const rawWindowDays = Number(c.req.query("windowDays"));
+		const windowDays = rawWindowDays === 3 || rawWindowDays === 7 ? rawWindowDays : 0;
 		const sort: ArticleSortMode = c.req.query("sort") === "score" ? "score" : "latest";
 		const limit = Math.min(100, Math.max(1, Number(c.req.query("limit")) || 40));
 		const offset = Math.max(0, Number(c.req.query("offset")) || 0);
@@ -396,13 +438,17 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			unreadOnly,
 			includeMuted,
 			includeDuplicates,
+			readSource,
+			windowDays,
 		});
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
 		const orderBySql =
 			sort === "score"
 				? "ORDER BY COALESCE(a.ai_score_100, COALESCE(a.ai_score, 0) * 18) DESC, a.published_at DESC, a.id DESC"
-				: "ORDER BY a.published_at DESC, a.fetched_at DESC";
+				: readSource === "auto_decay"
+					? "ORDER BY COALESCE(a.read_at, a.published_at) DESC, a.published_at DESC"
+					: "ORDER BY a.published_at DESC, a.fetched_at DESC";
 		const sql = `
 			SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.tier AS feed_tier, f.icon_url AS feed_icon_url
 			FROM articles a
@@ -815,19 +861,96 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 
 		return c.json({ article: detail });
 	})
+	.post("/telemetry/batch", async (c) => {
+		const body = await c.req
+			.json<{ items?: TelemetryBatchItem[] }>()
+			.catch(() => ({} as { items?: TelemetryBatchItem[] }));
+		const rawItems = Array.isArray(body.items) ? body.items : [];
+		if (rawItems.length === 0) {
+			return c.json({ ok: true, updated: 0 });
+		}
+
+		const now = Math.floor(Date.now() / 1000);
+		const merged = new Map<
+			string,
+			{ articleId: string; impressedAt: number | null; dwellSec: number; outboundClicked: number }
+		>();
+
+		for (const item of rawItems) {
+			if (!item || typeof item.articleId !== "string") continue;
+			const articleId = item.articleId.trim();
+			if (!articleId || articleId.length > 128) continue;
+
+			const impressedAt =
+				typeof item.impressedAt === "number" && Number.isFinite(item.impressedAt) && item.impressedAt > 0
+					? Math.min(now + 60, Math.floor(item.impressedAt))
+					: null;
+			const dwellSec =
+				typeof item.dwellSec === "number" && Number.isFinite(item.dwellSec) && item.dwellSec > 0
+					? Math.min(3600, Math.floor(item.dwellSec))
+					: 0;
+			const outboundClicked = item.outboundClicked ? 1 : 0;
+
+			if (impressedAt === null && dwellSec === 0 && outboundClicked === 0) continue;
+
+			const prev = merged.get(articleId);
+			if (!prev) {
+				if (merged.size >= 50) break;
+				merged.set(articleId, { articleId, impressedAt, dwellSec, outboundClicked });
+			} else {
+				if (impressedAt !== null) {
+					prev.impressedAt = prev.impressedAt === null ? impressedAt : Math.min(prev.impressedAt, impressedAt);
+				}
+				prev.dwellSec = Math.max(prev.dwellSec, dwellSec);
+				prev.outboundClicked = Math.max(prev.outboundClicked, outboundClicked);
+			}
+		}
+
+		const items = Array.from(merged.values());
+		if (items.length === 0) {
+			return c.json({ ok: true, updated: 0 });
+		}
+
+		const statements = items.map((item) =>
+			c.env.DB.prepare(
+				`UPDATE articles
+				 SET first_impressed_at = COALESCE(first_impressed_at, ?),
+				     read_dwell_sec = MAX(read_dwell_sec, ?),
+				     outbound_clicked = MAX(outbound_clicked, ?)
+				 WHERE id = ?`,
+			).bind(item.impressedAt, item.dwellSec, item.outboundClicked, item.articleId),
+		);
+
+		for (let i = 0; i < statements.length; i += 80) {
+			await c.env.DB.batch(statements.slice(i, i + 80));
+		}
+
+		return c.json({ ok: true, updated: items.length });
+	})
 	.patch("/articles/:id", async (c) => {
 		const id = c.req.param("id");
 		const body = await c.req
-			.json<{ is_read?: boolean; is_starred?: boolean; is_disliked?: boolean }>()
+			.json<{ is_read?: boolean; is_starred?: boolean; is_disliked?: boolean; read_source?: ArticleReadSource }>()
 			.catch(() => ({} as Record<string, never>));
 
 		const now = Math.floor(Date.now() / 1000);
 		const sets: string[] = [];
 		const vals: unknown[] = [];
+		const requestedReadSource = safeParseReadSource(body.read_source);
+		let siblingReadSourceExpr: { sql: string; binds: unknown[] } | null = null;
 
 		if (typeof body.is_read === "boolean") {
 			sets.push("is_read = ?", "read_at = ?");
 			vals.push(body.is_read ? 1 : 0, body.is_read ? now : null);
+			if (body.is_read) {
+				const resolvedSource = requestedReadSource ?? (body.is_disliked ? "dislike" : "manual");
+				sets.push("read_source = ?");
+				vals.push(resolvedSource);
+				siblingReadSourceExpr = { sql: "is_read = ?, read_at = ?, read_source = ?", binds: [1, now, resolvedSource] };
+			} else {
+				sets.push("read_source = NULL");
+				siblingReadSourceExpr = { sql: "is_read = ?, read_at = ?, read_source = NULL", binds: [0, null] };
+			}
 		}
 		if (typeof body.is_starred === "boolean") {
 			sets.push("is_starred = ?");
@@ -842,7 +965,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			if (body.is_disliked) {
 				sets.push("is_starred = 0");
 				if (typeof body.is_read !== "boolean") {
-					sets.push("is_read = 1", "read_at = COALESCE(read_at, ?)");
+					sets.push("is_read = 1", "read_at = COALESCE(read_at, ?)", "read_source = 'dislike'");
 					vals.push(now);
 				}
 			}
@@ -861,17 +984,17 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			];
 
 			if (existing?.dedup_cluster_id) {
-				if (typeof body.is_read === "boolean") {
+				if (siblingReadSourceExpr) {
 					statements.push(
 						c.env.DB.prepare(
-							"UPDATE articles SET is_read = ?, read_at = ? WHERE dedup_cluster_id = ? AND id != ?",
-						).bind(body.is_read ? 1 : 0, body.is_read ? now : null, existing.dedup_cluster_id, id),
+							`UPDATE articles SET ${siblingReadSourceExpr.sql} WHERE dedup_cluster_id = ? AND id != ?`,
+						).bind(...siblingReadSourceExpr.binds, existing.dedup_cluster_id, id),
 					);
 				} else if (body.is_disliked === true) {
 					// Dislike stays scoped to target feed's article, while siblings in cluster are marked read
 					statements.push(
 						c.env.DB.prepare(
-							"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE dedup_cluster_id = ? AND id != ?",
+							"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'dislike') WHERE dedup_cluster_id = ? AND id != ?",
 						).bind(now, existing.dedup_cluster_id, id),
 					);
 				}
@@ -919,9 +1042,52 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 	})
 	.post("/articles/mark-all-read", async (c) => {
 		const body = await c.req
-			.json<{ feedId?: string; folderId?: string; view?: string }>()
+			.json<{
+				feedId?: string;
+				folderId?: string;
+				view?: string;
+				articleIds?: string[];
+				readSource?: "catchup" | "mark_all";
+			}>()
 			.catch(() => ({} as Record<string, never>));
 		const now = Math.floor(Date.now() / 1000);
+
+		if (Array.isArray(body.articleIds) && body.articleIds.length > 0) {
+			const targetIds = Array.from(
+				new Set(
+					body.articleIds
+						.filter((id): id is string => typeof id === "string")
+						.map((id) => id.trim())
+						.filter((id) => id.length > 0),
+				),
+			).slice(0, 500);
+			if (targetIds.length === 0) {
+				return c.json({ ok: true, updated: 0 });
+			}
+			const source = body.readSource === "mark_all" ? "mark_all" : "catchup";
+			let updated = 0;
+			for (const chunk of chunkIds(targetIds)) {
+				const ph = chunk.map(() => "?").join(", ");
+				const [siblingRes, mainRes] = await c.env.DB.batch([
+					c.env.DB.prepare(
+						`UPDATE articles
+						 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, ?)
+						 WHERE is_read = 0
+						   AND dedup_cluster_id IN (
+						     SELECT dedup_cluster_id FROM articles
+						     WHERE id IN (${ph}) AND dedup_cluster_id IS NOT NULL
+						   )`,
+					).bind(now, source, ...chunk),
+					c.env.DB.prepare(
+						`UPDATE articles
+						 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, ?)
+						 WHERE is_read = 0 AND id IN (${ph})`,
+					).bind(now, source, ...chunk),
+				]);
+				updated += (mainRes.meta?.changes ?? 0) + (siblingRes.meta?.changes ?? 0);
+			}
+			return c.json({ ok: true, updated });
+		}
 
 		if (body.feedId) {
 			// Mark siblings of clusters whose canonical belongs to this feed, plus all rows in this feed.
@@ -929,7 +1095,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			await c.env.DB.batch([
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND canonical_article_id IS NOT NULL
 					   AND dedup_cluster_id IN (
@@ -938,14 +1104,14 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 					   )`,
 				).bind(now, body.feedId),
 				c.env.DB.prepare(
-					"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE feed_id = ? AND is_read = 0",
+					"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all') WHERE feed_id = ? AND is_read = 0",
 				).bind(now, body.feedId),
 			]);
 		} else if (body.folderId) {
 			await c.env.DB.batch([
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND dedup_cluster_id IN (
 					     SELECT dedup_cluster_id FROM articles
@@ -957,7 +1123,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 				).bind(now, body.folderId),
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND canonical_article_id IS NULL
 					   AND feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)`,
@@ -967,7 +1133,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			await c.env.DB.batch([
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND dedup_cluster_id IN (
 					     SELECT dedup_cluster_id FROM articles
@@ -979,7 +1145,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 				).bind(now),
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND canonical_article_id IS NULL
 					   AND feed_id IN (SELECT id FROM feeds WHERE type = 'newsletter')`,
@@ -989,7 +1155,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			await c.env.DB.batch([
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND dedup_cluster_id IN (
 					     SELECT dedup_cluster_id FROM articles
@@ -1003,7 +1169,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 				).bind(now),
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all')
 					 WHERE is_read = 0
 					   AND canonical_article_id IS NULL
 					   AND is_muted = 0
@@ -1012,7 +1178,9 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 				).bind(now),
 			]);
 		} else {
-			await c.env.DB.prepare("UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE is_read = 0")
+			await c.env.DB.prepare(
+				"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, 'mark_all') WHERE is_read = 0",
+			)
 				.bind(now)
 				.run();
 		}

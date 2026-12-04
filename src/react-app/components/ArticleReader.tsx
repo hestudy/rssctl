@@ -56,6 +56,7 @@ import type {
 } from "../../shared/types";
 import { api, formatRelativeTime } from "../lib/api";
 import { highlightCodeBlocks, normalizeCodeLanguage } from "../lib/highlight";
+import { articleTelemetry } from "../lib/telemetry";
 import { renderInline } from "../lib/markdown";
 import { scrollSmooth, usePresence } from "../lib/motion";
 import {
@@ -958,6 +959,52 @@ export function ArticleReader({
 
 	const codeWrapRef = useRef<boolean>(Boolean(readerPrefs.codeWrap));
 	codeWrapRef.current = Boolean(readerPrefs.codeWrap);
+
+	// Track genuine active reading dwell time (pauses when tab is hidden or user idle >= 60s)
+	const activeDwellSecRef = useRef(0);
+	const lastDwellActivityRef = useRef(Date.now());
+	useEffect(() => {
+		const targetId = article?.id;
+		if (!targetId) return;
+		activeDwellSecRef.current = 0;
+		lastDwellActivityRef.current = Date.now();
+
+		const markActivity = () => {
+			lastDwellActivityRef.current = Date.now();
+		};
+		const scrollEl = scrollContainerRef.current;
+		scrollEl?.addEventListener("scroll", markActivity, { passive: true });
+		window.addEventListener("pointerdown", markActivity, { passive: true });
+		window.addEventListener("keydown", markActivity, { passive: true });
+
+		const timer = window.setInterval(() => {
+			if (document.visibilityState === "visible" && Date.now() - lastDwellActivityRef.current < 60_000) {
+				activeDwellSecRef.current += 1;
+			}
+		}, 1000);
+
+		const onVisibility = () => {
+			if (document.visibilityState === "hidden" && activeDwellSecRef.current >= 1) {
+				articleTelemetry.recordDwell(targetId, activeDwellSecRef.current);
+			}
+		};
+		document.addEventListener("visibilitychange", onVisibility);
+
+		return () => {
+			window.clearInterval(timer);
+			scrollEl?.removeEventListener("scroll", markActivity);
+			window.removeEventListener("pointerdown", markActivity);
+			window.removeEventListener("keydown", markActivity);
+			document.removeEventListener("visibilitychange", onVisibility);
+			const sec = activeDwellSecRef.current;
+			if (sec >= 1) {
+				articleTelemetry.recordDwell(targetId, sec);
+				if (sec >= 3) {
+					void articleTelemetry.flush(false);
+				}
+			}
+		};
+	}, [article?.id]);
 
 	const preferredModeRef = useRef<ReadingMode>(readerPrefs.defaultTranslateMode ?? "original");
 	const lastGalleryIndexRef = useRef<number>(0);
@@ -3104,6 +3151,7 @@ export function ArticleReader({
 								href={article.url}
 								target="_blank"
 								rel="noopener noreferrer"
+								onClick={() => articleTelemetry.recordOutboundClick(article.id)}
 								aria-label="打开原文"
 								className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--reader-text)] transition active:scale-[0.97] active:bg-[var(--reader-surface)]"
 							>
@@ -3325,6 +3373,7 @@ export function ArticleReader({
 								href={article.url}
 								target="_blank"
 								rel="noopener noreferrer"
+								onClick={() => articleTelemetry.recordOutboundClick(article.id)}
 								title="在新标签页打开原文 (o)"
 								aria-label="在新标签页打开原文"
 								className={`h-8 w-8 ${iconBtnBase}`}
@@ -3380,6 +3429,7 @@ export function ArticleReader({
 										href={canonicalOrUrl}
 										target="_blank"
 										rel="noopener noreferrer"
+										onClick={() => articleTelemetry.recordOutboundClick(article.id)}
 										title={article.canonical_url ? `规范来源：${article.canonical_url}` : `原始链接：${canonicalOrUrl}`}
 										className="inline-flex items-center gap-1 rounded-md border border-[var(--reader-border)] bg-[var(--reader-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--reader-muted)] transition hover:border-[var(--reader-accent)]/50 hover:text-[var(--reader-accent)]"
 									>
@@ -3427,6 +3477,7 @@ export function ArticleReader({
 										href={article.url}
 										target="_blank"
 										rel="noopener noreferrer"
+										onClick={() => articleTelemetry.recordOutboundClick(article.id)}
 										className="transition hover:text-[var(--reader-accent)]"
 									>
 										{displayTitle}

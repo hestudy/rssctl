@@ -11,7 +11,7 @@ import {
 	isValidRuleScope,
 	validateRulePattern,
 } from "../services/filter-rules";
-import { getFeedHealthReport } from "../services/maintenance";
+import { countActionableFeedHealth, getFeedHealthReport } from "../services/maintenance";
 import {
 	clampFetchIntervalMin,
 	generateOpml,
@@ -54,6 +54,8 @@ export interface FeedScalarStats {
 	total: number;
 	starred: number;
 	latest_fetched_at: number;
+	health_action_count?: number;
+	auto_archived_recent_count?: number;
 }
 
 /**
@@ -73,6 +75,8 @@ export function mergeFeedsWithUnreadCounts(
 		high_score_unread: number;
 		newsletter_unread: number;
 		latest_fetched_at: number;
+		health_action_count?: number;
+		auto_archived_recent_count?: number;
 	};
 } {
 	const unreadMap = new Map<string, FeedUnreadRow>();
@@ -111,6 +115,12 @@ export function mergeFeedsWithUnreadCounts(
 			high_score_unread: highScoreUnreadTotal,
 			newsletter_unread: newsletterUnread,
 			latest_fetched_at: Number(stats.latest_fetched_at ?? 0),
+			...(stats.health_action_count !== undefined
+				? { health_action_count: Number(stats.health_action_count) }
+				: {}),
+			...(stats.auto_archived_recent_count !== undefined
+				? { auto_archived_recent_count: Number(stats.auto_archived_recent_count) }
+				: {}),
 		},
 	};
 }
@@ -243,35 +253,54 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		return c.json({ ok: true });
 	})
 	.get("/feeds", async (c) => {
-		const [feedsRes, unreadRes, totalRes, starredRes, latestRes] = await c.env.DB.batch([
-			c.env.DB.prepare(
-				`SELECT * FROM feeds
-				 ORDER BY type ASC, CASE tier WHEN 'core' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, title COLLATE NOCASE ASC`,
-			),
-			c.env.DB.prepare(
-				`SELECT
-					feed_id,
-					COUNT(*) AS raw_unread,
-					SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
-				 FROM articles
-				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND canonical_article_id IS NULL
-				 GROUP BY feed_id`,
-			),
-			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL"),
-			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_starred = 1 AND is_muted = 0"),
-			c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles"),
-		]);
+		const recentCutoff = Math.floor(Date.now() / 1000) - 7 * 86400;
+		const [[feedsRes, unreadRes, totalRes, starredRes, latestRes], autoArchivedRow, healthActionCount] =
+			await Promise.all([
+				c.env.DB.batch([
+					c.env.DB.prepare(
+						`SELECT * FROM feeds
+						 ORDER BY type ASC, CASE tier WHEN 'core' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, title COLLATE NOCASE ASC`,
+					),
+					c.env.DB.prepare(
+						`SELECT
+							feed_id,
+							COUNT(*) AS raw_unread,
+							SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
+						 FROM articles
+						 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND canonical_article_id IS NULL
+						 GROUP BY feed_id`,
+					),
+					c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL"),
+					c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_starred = 1 AND is_muted = 0"),
+					c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles"),
+				]),
+				c.env.DB.prepare(
+					`SELECT COUNT(*) AS cnt
+					 FROM articles
+					 WHERE canonical_article_id IS NULL
+					   AND is_muted = 0
+					   AND read_source IN ('auto_decay_seen', 'auto_decay_ttl')
+					   AND read_at >= ?`,
+				)
+					.bind(recentCutoff)
+					.first<{ cnt: number }>()
+					.catch(() => null),
+				countActionableFeedHealth(c.env, 30).catch(() => 0),
+			]);
 
 		const feeds = (feedsRes.results ?? []) as Feed[];
 		const unreadRows = (unreadRes.results ?? []) as FeedUnreadRow[];
 		const total = Number(((totalRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
 		const starred = Number(((starredRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
 		const latest_fetched_at = Number(((latestRes.results?.[0] as { latest?: number } | undefined)?.latest) ?? 0);
+		const auto_archived_recent_count = Number(autoArchivedRow?.cnt ?? 0);
 
 		const merged = mergeFeedsWithUnreadCounts(feeds, unreadRows, {
 			total,
 			starred,
 			latest_fetched_at,
+			health_action_count: healthActionCount,
+			auto_archived_recent_count,
 		});
 		const feedsWithIcons = await Promise.all(
 			merged.feeds.map(async (f) => ({

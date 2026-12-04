@@ -3,6 +3,7 @@ import type {
 	AiMeta,
 	AppSettings,
 	ArticleDetail,
+	ArticleReadSource,
 	ArticleSortMode,
 	ArticleSummarizeMode,
 	ArticleSummary,
@@ -36,6 +37,8 @@ export interface FeedCounts {
 	high_score_unread: number;
 	newsletter_unread: number;
 	latest_fetched_at?: number;
+	health_action_count?: number;
+	auto_archived_recent_count?: number;
 }
 
 export interface Capabilities {
@@ -187,6 +190,8 @@ export const api = {
 		q?: string;
 		unreadOnly?: boolean;
 		includeDuplicates?: boolean;
+		readSource?: "auto_decay";
+		windowDays?: 3 | 7;
 		sort?: ArticleSortMode;
 		limit?: number;
 		offset?: number;
@@ -198,6 +203,8 @@ export const api = {
 		if (params.q) sp.set("q", params.q);
 		if (params.unreadOnly) sp.set("unreadOnly", "true");
 		if (params.includeDuplicates) sp.set("includeDuplicates", "true");
+		if (params.readSource) sp.set("readSource", params.readSource);
+		if (params.windowDays) sp.set("windowDays", String(params.windowDays));
 		if (params.sort) sp.set("sort", params.sort);
 		if (params.limit) sp.set("limit", String(params.limit));
 		if (params.offset) sp.set("offset", String(params.offset));
@@ -230,7 +237,10 @@ export const api = {
 	},
 
 	getArticle: (id: string) => requestJson<{ article: ArticleDetail }>(`/api/articles/${id}`),
-	updateArticle: (id: string, payload: { is_read?: boolean; is_starred?: boolean; is_disliked?: boolean }) =>
+	updateArticle: (
+		id: string,
+		payload: { is_read?: boolean; is_starred?: boolean; is_disliked?: boolean; read_source?: ArticleReadSource },
+	) =>
 		requestJson<{ ok: boolean }>(`/api/articles/${id}`, {
 			method: "PATCH",
 			body: JSON.stringify(payload),
@@ -251,8 +261,14 @@ export const api = {
 			body: JSON.stringify(opts || {}),
 		}),
 	getDedupStats: () => requestJson<DedupStatsResponse>("/api/dedup/stats"),
-	markAllRead: (payload: { feedId?: string; folderId?: string; view?: string }) =>
-		requestJson<{ ok: boolean }>("/api/articles/mark-all-read", {
+	markAllRead: (payload: {
+		feedId?: string;
+		folderId?: string;
+		view?: string;
+		articleIds?: string[];
+		readSource?: "catchup" | "mark_all";
+	}) =>
+		requestJson<{ ok: boolean; updated?: number }>("/api/articles/mark-all-read", {
 			method: "POST",
 			body: JSON.stringify(payload),
 		}),
@@ -413,11 +429,21 @@ export const api = {
 		requestJson<{ suggestion: ProfileEvolutionSuggestion }>("/api/profile/evolve", {
 			method: "POST",
 		}),
+	dismissProfileDraft: () =>
+		requestJson<{ ok: boolean }>("/api/profile/draft/dismiss", {
+			method: "POST",
+		}),
 	runAutoDecay: () =>
-		requestJson<{ result: { enabled: boolean; archivedCount: number; cutoffHours: number; maxScore: number } }>(
-			"/api/maintenance/decay",
-			{ method: "POST" },
-		),
+		requestJson<{
+			result: {
+				enabled: boolean;
+				archivedCount: number;
+				seenArchivedCount?: number;
+				ttlArchivedCount?: number;
+				cutoffHours: number;
+				maxScore: number;
+			};
+		}>("/api/maintenance/decay", { method: "POST" }),
 
 	simulateNewsletter: (payload?: { from?: string; subject?: string; html?: string }) =>
 		requestJson<{ result: { feedId: string; articleId: string; title: string; sender: string } }>(

@@ -469,7 +469,7 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 			const [siblingRes, mainRes] = await c.env.DB.batch([
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, unixepoch())
+					 SET is_read = 1, read_at = COALESCE(read_at, unixepoch()), read_source = COALESCE(read_source, 'digest')
 					 WHERE is_read = 0
 					   AND dedup_cluster_id IN (
 					     SELECT dedup_cluster_id FROM articles
@@ -478,7 +478,7 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 				).bind(...chunk),
 				c.env.DB.prepare(
 					`UPDATE articles
-					 SET is_read = 1, read_at = COALESCE(read_at, unixepoch())
+					 SET is_read = 1, read_at = COALESCE(read_at, unixepoch()), read_source = COALESCE(read_source, 'digest')
 					 WHERE is_read = 0 AND id IN (${placeholders})`,
 				).bind(...chunk),
 			]);
@@ -514,6 +514,16 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 		} catch (err) {
 			return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
 		}
+	})
+	.post("/profile/draft/dismiss", async (c) => {
+		const now = Math.floor(Date.now() / 1000);
+		await c.env.DB.prepare(
+			`INSERT INTO settings (key, value, updated_at) VALUES ('profile_evolution_draft_json', '', ?)
+			 ON CONFLICT(key) DO UPDATE SET value = '', updated_at = excluded.updated_at`,
+		)
+			.bind(now)
+			.run();
+		return c.json({ ok: true });
 	})
 	.post("/maintenance/decay", async (c) => {
 		const result = await runLowScoreAutoDecay(c.env, { force: true });

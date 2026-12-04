@@ -1400,6 +1400,31 @@ export async function enrichArticleWithAi(
 
 		const starredExamples = starredRes.results.map((r) => r.title_zh || r.title);
 		const dislikedExamples = dislikedRes.results.map((r) => r.title_zh || r.title);
+		if (dislikedExamples.length < 3) {
+			const needed = 3 - dislikedExamples.length;
+			const cutoff30d = nowSec - 30 * 86400;
+			const cutoff24h = nowSec - 86400;
+			const implicitNegRes = await env.DB.prepare(
+				`SELECT title, title_zh FROM articles
+				 WHERE id != ?
+				   AND is_disliked = 0
+				   AND is_starred = 0
+				   AND is_muted = 0
+				   AND outbound_clicked = 0
+				   AND (
+				     (opened_at IS NOT NULL AND opened_at >= ? AND read_dwell_sec > 0 AND read_dwell_sec < 6 AND COALESCE(word_count, 400) >= 150)
+				     OR (ai_score >= 4 AND first_impressed_at IS NOT NULL AND first_impressed_at <= ? AND first_impressed_at >= ? AND opened_at IS NULL AND COALESCE(ai_content_type, '') NOT IN ('news', 'release', 'roundup') AND COALESCE(word_count, 400) >= 300)
+				   )
+				 ORDER BY COALESCE(opened_at, first_impressed_at, published_at) DESC
+				 LIMIT ?`,
+			)
+				.bind(articleId, cutoff30d, cutoff24h, cutoff30d, needed)
+				.all<{ title: string; title_zh: string | null }>()
+				.catch(() => ({ results: [] as Array<{ title: string; title_zh: string | null }> }));
+			for (const r of implicitNegRes.results) {
+				dislikedExamples.push(`(隐式跳过，仅用于校准相关度) ${r.title_zh || r.title}`);
+			}
+		}
 
 		const result = await summarizeArticleContent(env, {
 			id: article.id,
@@ -3007,60 +3032,167 @@ export async function generateDailyDigest(
 	};
 }
 
+interface ProfileSampleRow {
+	id: string;
+	title: string;
+	title_zh: string | null;
+	ai_tags_json: string | null;
+	feed_title: string;
+	signal_kind: "starred" | "deep_read" | "opened" | "disliked" | "quick_bounce" | "seen_skipped";
+}
+
+const SIGNAL_KIND_LABELS: Record<ProfileSampleRow["signal_kind"], string> = {
+	starred: "星标",
+	deep_read: "精读",
+	opened: "打开",
+	disliked: "无感",
+	quick_bounce: "秒退",
+	seen_skipped: "曝光跳过4★长文",
+};
+
 /**
- * Analyzes recent starred/boosted/engaged articles (positive) and disliked articles (negative)
+ * Analyzes recent starred/deep-read/outbound articles (positive) and disliked/quick-bounce/seen-skipped articles (negative)
  * to propose an updated personal interest profile for user review & one-click adoption.
  */
 export async function evolveInterestProfile(env: Env): Promise<ProfileEvolutionSuggestion> {
 	const settings = await getAppSettings(env);
 	const targetLang = settings.target_language || "zh-CN";
+	const nowSec = Math.floor(Date.now() / 1000);
+	const cutoff30d = nowSec - 30 * 86400;
+	const cutoff24h = nowSec - 86400;
 
 	const [starredRes, dislikedRes] = await Promise.all([
 		env.DB.prepare(
-			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			`SELECT a.id, a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
 			 FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
 			 WHERE a.is_starred = 1
 			 ORDER BY a.published_at DESC
 			 LIMIT 25`,
-		).all<{ title: string; title_zh: string | null; ai_tags_json: string | null; feed_title: string }>(),
+		).all<Omit<ProfileSampleRow, "signal_kind">>(),
 		env.DB.prepare(
-			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			`SELECT a.id, a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
 			 FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
 			 WHERE a.is_disliked = 1
 			 ORDER BY COALESCE(a.read_at, a.published_at) DESC
 			 LIMIT 25`,
-		).all<{ title: string; title_zh: string | null; ai_tags_json: string | null; feed_title: string }>(),
+		).all<Omit<ProfileSampleRow, "signal_kind">>(),
 	]);
 
-	let positives = starredRes.results;
-	// Supplement with boosted or genuinely opened articles (NO circular ai_score >= 4 filter!)
-	if (positives.length < 5) {
-		const extra = await env.DB.prepare(
-			`SELECT a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+	const positives: ProfileSampleRow[] = starredRes.results.map((r) => ({ ...r, signal_kind: "starred" }));
+	const positiveSeenIds = new Set(positives.map((r) => r.id));
+
+	if (positives.length < 25) {
+		const deepReadRes = await env.DB.prepare(
+			`SELECT a.id, a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
 			 FROM articles a
 			 JOIN feeds f ON f.id = a.feed_id
 			 WHERE a.is_starred = 0
 			   AND a.is_disliked = 0
 			   AND a.is_muted = 0
-			   AND (a.is_boosted = 1 OR a.opened_at IS NOT NULL)
+			   AND (a.is_boosted = 1 OR a.read_dwell_sec >= 25 OR a.outbound_clicked = 1)
 			 ORDER BY a.is_boosted DESC,
-			          CASE WHEN a.read_at IS NOT NULL AND a.opened_at IS NOT NULL THEN (a.read_at - a.opened_at) ELSE 0 END DESC,
+			          a.read_dwell_sec DESC,
+			          a.outbound_clicked DESC,
 			          COALESCE(a.opened_at, a.published_at) DESC
 			 LIMIT ?`,
 		)
+			.bind(25 - positives.length)
+			.all<Omit<ProfileSampleRow, "signal_kind">>();
+		for (const row of deepReadRes.results) {
+			if (positiveSeenIds.has(row.id)) continue;
+			positiveSeenIds.add(row.id);
+			positives.push({ ...row, signal_kind: "deep_read" });
+		}
+	}
+
+	if (positives.length < 5) {
+		const openedFallbackRes = await env.DB.prepare(
+			`SELECT a.id, a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_starred = 0
+			   AND a.is_disliked = 0
+			   AND a.is_muted = 0
+			   AND a.opened_at IS NOT NULL
+			 ORDER BY a.opened_at DESC
+			 LIMIT ?`,
+		)
 			.bind(15 - positives.length)
-			.all<{ title: string; title_zh: string | null; ai_tags_json: string | null; feed_title: string }>();
-		positives = [...positives, ...extra.results];
+			.all<Omit<ProfileSampleRow, "signal_kind">>();
+		for (const row of openedFallbackRes.results) {
+			if (positiveSeenIds.has(row.id)) continue;
+			positiveSeenIds.add(row.id);
+			positives.push({ ...row, signal_kind: "opened" });
+		}
 	}
 
-	const negatives = dislikedRes.results;
+	const negatives: ProfileSampleRow[] = dislikedRes.results.map((r) => ({ ...r, signal_kind: "disliked" }));
+	const negativeSeenIds = new Set(negatives.map((r) => r.id));
+
+	if (negatives.length < 25) {
+		const bounceRes = await env.DB.prepare(
+			`SELECT a.id, a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_disliked = 0
+			   AND a.is_starred = 0
+			   AND a.is_muted = 0
+			   AND a.outbound_clicked = 0
+			   AND a.opened_at IS NOT NULL
+			   AND a.opened_at >= ?
+			   AND a.read_dwell_sec > 0
+			   AND a.read_dwell_sec < 6
+			   AND COALESCE(a.word_count, 400) >= 150
+			 ORDER BY a.opened_at DESC
+			 LIMIT ?`,
+		)
+			.bind(cutoff30d, 25 - negatives.length)
+			.all<Omit<ProfileSampleRow, "signal_kind">>();
+		for (const row of bounceRes.results) {
+			if (negativeSeenIds.has(row.id)) continue;
+			negativeSeenIds.add(row.id);
+			negatives.push({ ...row, signal_kind: "quick_bounce" });
+		}
+	}
+
+	if (negatives.length < 25) {
+		const skippedRes = await env.DB.prepare(
+			`SELECT a.id, a.title, a.title_zh, a.ai_tags_json, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.is_disliked = 0
+			   AND a.is_starred = 0
+			   AND a.is_muted = 0
+			   AND a.outbound_clicked = 0
+			   AND a.opened_at IS NULL
+			   AND a.ai_score >= 4
+			   AND a.first_impressed_at IS NOT NULL
+			   AND a.first_impressed_at <= ?
+			   AND a.first_impressed_at >= ?
+			   AND COALESCE(a.ai_content_type, '') NOT IN ('news', 'release', 'roundup')
+			   AND COALESCE(a.word_count, 400) >= 300
+			 ORDER BY a.first_impressed_at DESC
+			 LIMIT ?`,
+		)
+			.bind(cutoff24h, cutoff30d, 25 - negatives.length)
+			.all<Omit<ProfileSampleRow, "signal_kind">>();
+		for (const row of skippedRes.results) {
+			if (negativeSeenIds.has(row.id)) continue;
+			negativeSeenIds.add(row.id);
+			negatives.push({ ...row, signal_kind: "seen_skipped" });
+		}
+	}
+
 	if (positives.length === 0 && negatives.length === 0) {
-		throw new Error("暂时没有足够的反馈样本（请先对喜欢的文章点 ⭐ 或对不感兴趣的文章点 👎）");
+		throw new Error("暂时没有足够的反馈样本（请先阅读文章、点 ⭐ 或积累更多浏览曝光数据）");
 	}
 
-	const formatSample = (rows: typeof positives) =>
+	const implicitPositiveCount = positives.filter((r) => r.signal_kind !== "starred").length;
+	const implicitNegativeCount = negatives.filter((r) => r.signal_kind !== "disliked").length;
+
+	const formatSample = (rows: ProfileSampleRow[]) =>
 		rows
 			.map((r, i) => {
 				let tags = "";
@@ -3074,12 +3206,13 @@ export async function evolveInterestProfile(env: Env): Promise<ProfileEvolutionS
 						// ignore
 					}
 				}
-				return `${i + 1}. [${r.feed_title}] ${r.title_zh || r.title}${tags}`;
+				return `${i + 1}. [${SIGNAL_KIND_LABELS[r.signal_kind]}] [${r.feed_title}] ${r.title_zh || r.title}${tags}`;
 			})
 			.join("\n");
 
 	const systemPrompt = `You are a personal RSS reading curator.
-Based on the reader's existing profile and their recent positive (starred / engaged) and negative (disliked) articles, synthesize a clean, concise updated reading profile in ${targetLang}.
+Based on the reader's existing profile and their recent positive (starred / deep-read / outbound-clicked) and negative (disliked / quick-bounce / seen-and-skipped high-score long-form) articles, synthesize a clean, concise updated reading profile in ${targetLang}.
+Weight explicit signals ([星标], [无感]) highest. Treat implicit signals ([秒退], [曝光跳过4★长文]) conservatively: only add a topic to avoid_topics when a recurring pattern appears across multiple skipped items, and never over-block broad domains from 1-2 skips.
 Return ONLY a valid JSON object (no markdown fences):
 {
   "suggested_interest_topics": "concise comma/顿号-separated list of topics, themes, and article styles the reader enjoys (<= 200 chars)",
@@ -3126,8 +3259,66 @@ Preserve still-valid parts of the reader's existing profile while refining and d
 		reasoning:
 			typeof parsed.reasoning === "string" && parsed.reasoning.trim()
 				? parsed.reasoning.trim()
-				: "已结合近期星标与不感兴趣反馈提炼偏好建议。",
+				: "已结合近期阅读行为与显式反馈提炼偏好建议。",
 		positive_count: positives.length,
 		negative_count: negatives.length,
+		implicit_positive_count: implicitPositiveCount,
+		implicit_negative_count: implicitNegativeCount,
 	};
+}
+
+export async function maybeRunWeeklyProfileDraft(
+	env: Env,
+): Promise<{ ran: boolean; skippedReason?: string }> {
+	const settings = await getAppSettings(env);
+	if (settings.ai_enabled !== "true") {
+		return { ran: false, skippedReason: "ai_disabled" };
+	}
+
+	const now = Math.floor(Date.now() / 1000);
+	const lastRunRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'profile_evolution_last_run_at'")
+		.first<{ value: string }>()
+		.catch(() => null);
+	const lastRun = Number.parseInt(lastRunRow?.value ?? "0", 10) || 0;
+	if (lastRun > 0 && now - lastRun < 7 * 86400) {
+		return { ran: false, skippedReason: "cooldown" };
+	}
+
+	const cutoff30d = now - 30 * 86400;
+	const cutoff24h = now - 86400;
+	const countsRow = await env.DB.prepare(
+		`SELECT
+			SUM(CASE WHEN is_muted = 0 AND is_disliked = 0 AND (is_starred = 1 OR is_boosted = 1 OR read_dwell_sec >= 25 OR outbound_clicked = 1) THEN 1 ELSE 0 END) AS pos_cnt,
+			SUM(CASE WHEN is_muted = 0 AND is_starred = 0 AND (
+				is_disliked = 1
+				OR (outbound_clicked = 0 AND opened_at IS NOT NULL AND opened_at >= ? AND read_dwell_sec > 0 AND read_dwell_sec < 6 AND COALESCE(word_count, 400) >= 150)
+				OR (outbound_clicked = 0 AND opened_at IS NULL AND ai_score >= 4 AND first_impressed_at IS NOT NULL AND first_impressed_at <= ? AND first_impressed_at >= ? AND COALESCE(ai_content_type, '') NOT IN ('news', 'release', 'roundup') AND COALESCE(word_count, 400) >= 300)
+			) THEN 1 ELSE 0 END) AS neg_cnt
+		 FROM articles
+		 WHERE published_at >= ? OR read_at >= ?`,
+	)
+		.bind(cutoff30d, cutoff24h, cutoff30d, cutoff30d, cutoff30d)
+		.first<{ pos_cnt: number | null; neg_cnt: number | null }>();
+
+	const posCnt = Number(countsRow?.pos_cnt ?? 0);
+	const negCnt = Number(countsRow?.neg_cnt ?? 0);
+	if (posCnt < 5 || negCnt < 5) {
+		return { ran: false, skippedReason: "insufficient_signals" };
+	}
+
+	const suggestion = await evolveInterestProfile(env);
+	const draftJson = JSON.stringify({ ...suggestion, generated_at: now });
+
+	await env.DB.batch([
+		env.DB.prepare(
+			`INSERT INTO settings (key, value, updated_at) VALUES ('profile_evolution_draft_json', ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		).bind(draftJson, now),
+		env.DB.prepare(
+			`INSERT INTO settings (key, value, updated_at) VALUES ('profile_evolution_last_run_at', ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		).bind(String(now), now),
+	]);
+
+	return { ran: true };
 }

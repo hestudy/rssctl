@@ -1,5 +1,6 @@
 import {
 	AlertCircle,
+	Archive,
 	ArrowUp,
 	CheckCheck,
 	CheckCircle2,
@@ -22,6 +23,7 @@ import {
 	Search,
 	Sparkles,
 	Star,
+	ThumbsDown,
 	X,
 } from "lucide-react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
@@ -36,6 +38,7 @@ import type {
 } from "../../shared/types";
 import { formatRelativeTime } from "../lib/api";
 import { prefersReducedMotion } from "../lib/motion";
+import { articleTelemetry } from "../lib/telemetry";
 import { SegmentedControl } from "./ui";
 
 type ListDensity = ReaderListDensity;
@@ -66,6 +69,14 @@ const HIGH_SIGNAL_FLAG_BADGES: Partial<
 			"bg-sky-50 text-sky-700 ring-1 ring-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-500/30",
 	},
 };
+
+function getDateBucketLabel(unixSec: number, todayStartSec: number): string {
+	const diffDays = Math.floor((todayStartSec - unixSec) / 86400);
+	if (unixSec >= todayStartSec) return "今天";
+	if (diffDays === 0) return "昨天";
+	if (diffDays === 1) return "前天";
+	return "更早";
+}
 
 function escapeRegExp(str: string): string {
 	return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -241,6 +252,13 @@ interface ArticleListProps {
 	onLoadMore?: () => void;
 	onQuickToggleRead?: (article: ArticleSummary) => void;
 	onQuickToggleStar?: (article: ArticleSummary) => void;
+	onQuickDislike?: (article: ArticleSummary) => void;
+	onCatchUpArticles?: (articleIds: string[]) => void;
+	readSourceFilter?: "auto_decay" | null;
+	onToggleAutoArchived?: () => void;
+	autoArchivedCount?: number;
+	windowDays?: 3 | 7 | null;
+	onChangeWindowDays?: (days: 3 | 7 | null) => void;
 	onOpenAddFeed?: () => void;
 	onOpenMobileMenu: () => void;
 	sidebarCollapsed?: boolean;
@@ -288,6 +306,13 @@ export function ArticleList({
 	onLoadMore,
 	onQuickToggleRead,
 	onQuickToggleStar,
+	onQuickDislike,
+	onCatchUpArticles,
+	readSourceFilter = null,
+	onToggleAutoArchived,
+	autoArchivedCount = 0,
+	windowDays = null,
+	onChangeWindowDays,
 	onOpenAddFeed,
 	onOpenMobileMenu,
 	sidebarCollapsed = false,
@@ -302,6 +327,8 @@ export function ArticleList({
 	const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 	const internalScrollRef = useRef<HTMLDivElement | null>(null);
 	const activeScrollRef = scrollContainerRef ?? internalScrollRef;
+	const touchSwipeRef = useRef<{ id: string; x: number; y: number } | null>(null);
+	const lastSwipeAtRef = useRef(0);
 
 	const density: ListDensity = controlledListDensity ?? internalDensity;
 
@@ -378,8 +405,121 @@ export function ArticleList({
 		return () => observer.disconnect();
 	}, [hasMore, onLoadMore, isLoadingMore, isLoading, activeScrollRef, articles.length]);
 
+	// Implicit impression observer: records confirmed visibility (>=50% visible for >=1s on active tab)
+	useEffect(() => {
+		if (
+			isLoading ||
+			readSourceFilter === "auto_decay" ||
+			typeof IntersectionObserver === "undefined"
+		) {
+			return;
+		}
+		const rootEl = activeScrollRef.current;
+		if (!rootEl) return;
+
+		const unreadNeedImpression = new Set<string>();
+		for (const item of articles) {
+			if (!item.is_read && !item.first_impressed_at) {
+				unreadNeedImpression.add(item.id);
+			}
+		}
+		if (unreadNeedImpression.size === 0) return;
+
+		const timers = new Map<string, number>();
+		const clearTimer = (id: string) => {
+			const t = timers.get(id);
+			if (t !== undefined) {
+				window.clearTimeout(t);
+				timers.delete(id);
+			}
+		};
+
+		const observer = new IntersectionObserver(
+			(entries) => {
+				const visibleTab = document.visibilityState === "visible";
+				for (const entry of entries) {
+					const el = entry.target as HTMLElement;
+					const id = el.dataset.articleId;
+					if (!id) continue;
+
+					if (entry.isIntersecting && entry.intersectionRatio >= 0.5 && visibleTab) {
+						if (!timers.has(id)) {
+							const timer = window.setTimeout(() => {
+								timers.delete(id);
+								articleTelemetry.recordImpression(id);
+								observer.unobserve(el);
+							}, 1000);
+							timers.set(id, timer);
+						}
+					} else {
+						clearTimer(id);
+					}
+				}
+			},
+			{
+				root: rootEl,
+				threshold: [0, 0.5],
+			},
+		);
+
+		for (const id of unreadNeedImpression) {
+			const el = cardRefs.current.get(id);
+			if (el) observer.observe(el);
+		}
+
+		const onVisibilityChange = () => {
+			if (document.visibilityState !== "visible") {
+				for (const timer of timers.values()) {
+					window.clearTimeout(timer);
+				}
+				timers.clear();
+			}
+		};
+		document.addEventListener("visibilitychange", onVisibilityChange);
+
+		return () => {
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+			for (const timer of timers.values()) {
+				window.clearTimeout(timer);
+			}
+			timers.clear();
+			observer.disconnect();
+		};
+	}, [articles, isLoading, readSourceFilter, activeScrollRef]);
+
+	const showDateDividers = sortMode === "latest" && readSourceFilter !== "auto_decay";
+	const dateGroupsMeta = useMemo(() => {
+		if (!showDateDividers || articles.length === 0) {
+			return new Map<number, { label: string; unreadAboveIds: string[] }>();
+		}
+		const now = new Date();
+		const todayStartSec = Math.floor(
+			new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000,
+		);
+		const map = new Map<number, { label: string; unreadAboveIds: string[] }>();
+		const unreadAbove: string[] = [];
+		let prevLabel: string | null = null;
+		for (let i = 0; i < articles.length; i++) {
+			const item = articles[i];
+			const label = getDateBucketLabel(item.published_at, todayStartSec);
+			if (label !== prevLabel) {
+				map.set(i, {
+					label,
+					unreadAboveIds: i > 0 ? [...unreadAbove] : [],
+				});
+				prevLabel = label;
+			}
+			if (!item.is_read) {
+				unreadAbove.push(item.id);
+			}
+		}
+		return map;
+	}, [articles, showDateDividers]);
+
 	const hasActiveSearch = searchQuery.trim().length > 0;
-	const showUnreadFilterBadge = unreadOnly && !isUnreadView;
+	const showUnreadFilterBadge = unreadOnly && !isUnreadView && readSourceFilter !== "auto_decay";
+	const showAutoArchivedChip = Boolean(onToggleAutoArchived) && (autoArchivedCount > 0 || readSourceFilter === "auto_decay");
+	const showWindowChips = Boolean(onChangeWindowDays) && readSourceFilter !== "auto_decay";
 	const showDuplicatesToggle =
 		Boolean(isSingleFeedView && onToggleIncludeDuplicates) && (hiddenDuplicateCount > 0 || includeDuplicates);
 	const canMarkAllRead = articles.length > 0 && !isLoading;
@@ -527,7 +667,12 @@ export function ArticleList({
 					)}
 				</div>
 
-				{(hasActiveSearch || showUnreadFilterBadge || showDuplicatesToggle || onSortModeChange) && (
+				{(hasActiveSearch ||
+					showUnreadFilterBadge ||
+					showAutoArchivedChip ||
+					showWindowChips ||
+					showDuplicatesToggle ||
+					onSortModeChange) && (
 					<div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
 						<div className="flex min-w-0 flex-wrap items-center gap-1.5">
 							{hasActiveSearch && (
@@ -555,6 +700,46 @@ export function ArticleList({
 										<X className="h-2.5 w-2.5" />
 									</button>
 								</span>
+							)}
+							{showWindowChips && onChangeWindowDays && (
+								<>
+									{([3, 7] as const).map((days) => {
+										const activeWindow = windowDays === days;
+										return (
+											<button
+												key={days}
+												type="button"
+												onClick={() => onChangeWindowDays(activeWindow ? null : days)}
+												aria-pressed={activeWindow}
+												className={`inline-flex items-center rounded-full px-2 py-0.5 font-medium transition active:scale-[0.97] ${
+													activeWindow
+														? "bg-orange-500/15 text-orange-700 ring-1 ring-orange-400/40 dark:bg-orange-500/20 dark:text-orange-300"
+														: "border border-stone-200/90 bg-white text-stone-600 hover:border-orange-300 hover:text-orange-600 dark:border-stone-700/80 dark:bg-stone-900 dark:text-stone-300"
+												}`}
+											>
+												近 {days} 天
+											</button>
+										);
+									})}
+								</>
+							)}
+							{showAutoArchivedChip && onToggleAutoArchived && (
+								<button
+									type="button"
+									onClick={onToggleAutoArchived}
+									aria-pressed={readSourceFilter === "auto_decay"}
+									title="查看系统近期自动软归档的文章，可随时标回未读或收藏"
+									className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition active:scale-[0.97] ${
+										readSourceFilter === "auto_decay"
+											? "bg-amber-500/15 text-amber-800 ring-1 ring-amber-400/50 dark:bg-amber-500/20 dark:text-amber-300"
+											: "border border-stone-200/90 bg-white text-stone-600 hover:border-amber-300 hover:text-amber-700 dark:border-stone-700/80 dark:bg-stone-900 dark:text-stone-300"
+									}`}
+								>
+									<Archive className="h-2.5 w-2.5 shrink-0" />
+									<span>
+										近期自动归档{autoArchivedCount > 0 ? ` (${autoArchivedCount})` : ""}
+									</span>
+								</button>
 							)}
 							{showDuplicatesToggle && onToggleIncludeDuplicates && (
 								includeDuplicates ? (
@@ -728,7 +913,20 @@ export function ArticleList({
 						</div>
 					) : (
 						<div className={density === "compact" ? "space-y-1.5" : "space-y-2"}>
-							{articles.map((article) => {
+							{readSourceFilter === "auto_decay" && onToggleAutoArchived && (
+								<div className="flex items-center justify-between gap-2 rounded-xl border border-amber-200/80 bg-amber-50/75 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
+									<span>以下为系统自动软归档文章，随时可点回未读或加星标。</span>
+									<button
+										type="button"
+										onClick={onToggleAutoArchived}
+										className="shrink-0 font-semibold text-amber-700 hover:underline dark:text-amber-300"
+									>
+										返回列表
+									</button>
+								</div>
+							)}
+							{articles.map((article, articleIndex) => {
+								const dividerMeta = dateGroupsMeta.get(articleIndex);
 								const active = article.id === selectedId;
 								const primaryTitle = article.title_zh || article.title;
 								const secondaryTitle = article.title_zh && article.title_zh !== article.title ? article.title : null;
@@ -764,79 +962,137 @@ export function ArticleList({
 								);
 
 								return (
-									<div
-										key={article.id}
-										ref={(el) => registerCardRef(article.id, el)}
-										role="button"
-										tabIndex={0}
-										aria-current={active ? "true" : undefined}
-										onClick={() => onSelect(article)}
-										onKeyDown={(e) => {
-											if (e.key === "Enter" || e.key === " ") {
-												e.preventDefault();
-												onSelect(article);
-											}
-										}}
-										className={`group relative block w-full cursor-pointer rounded-xl border text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-orange-500/40 ${
-											density === "compact" ? "px-3 py-2.5" : "p-3.5"
-										} ${
-											active
-												? "border-orange-200/90 bg-orange-50/90 shadow-2xs dark:border-orange-500/35 dark:bg-orange-950/35"
-												: isMergedDuplicate
-													? "border-stone-200/50 bg-stone-50/80 opacity-85 hover:border-stone-300/80 hover:bg-white hover:opacity-100 dark:border-stone-800/60 dark:bg-stone-900/35 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/80"
-													: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
-										}`}
-									>
-										{/* Desktop Hover Quick Actions */}
-										{(onQuickToggleRead || onQuickToggleStar || article.url) && (
+									<div key={article.id}>
+										{dividerMeta && (
 											<div
-												onClick={(e) => e.stopPropagation()}
-												className="pointer-events-none absolute top-2 right-2 z-10 hidden items-center gap-0.5 rounded-lg border border-stone-200/80 bg-white/95 p-0.5 opacity-0 shadow-xs backdrop-blur-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 md:flex dark:border-stone-700/80 dark:bg-stone-900/95"
+												className={`flex items-center justify-between gap-2 px-1 text-[11px] font-medium text-stone-400 dark:text-stone-500 ${
+													articleIndex === 0 ? "pt-0.5 pb-1.5" : "pt-2.5 pb-1.5"
+												}`}
 											>
-												{onQuickToggleRead && (
+												<span>{dividerMeta.label}</span>
+												{dividerMeta.unreadAboveIds.length > 0 && onCatchUpArticles && (
 													<button
 														type="button"
-														onClick={() => onQuickToggleRead(article)}
-														title={article.is_read ? "标为未读 (m)" : "标为已读 (m)"}
-														aria-label={article.is_read ? "标为未读" : "标为已读"}
-														className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+														onClick={() => onCatchUpArticles(dividerMeta.unreadAboveIds)}
+														className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-stone-500 transition hover:bg-stone-200/80 hover:text-orange-600 active:scale-[0.97] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-orange-400"
 													>
-														{article.is_read ? (
-															<Circle className="h-3.5 w-3.5 text-orange-500" />
-														) : (
-															<CheckCircle2 className="h-3.5 w-3.5" />
-														)}
+														<CheckCheck className="h-3 w-3" />
+														<span>标以上已读 ({dividerMeta.unreadAboveIds.length})</span>
 													</button>
-												)}
-												{onQuickToggleStar && (
-													<button
-														type="button"
-														onClick={() => onQuickToggleStar(article)}
-														title={article.is_starred ? "取消星标 (s)" : "加入星标 (s)"}
-														aria-label={article.is_starred ? "取消星标" : "加入星标"}
-														className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-amber-500 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800"
-													>
-														<Star
-															className={`h-3.5 w-3.5 ${
-																article.is_starred ? "anim-icon-pop fill-amber-400 text-amber-400" : ""
-															}`}
-														/>
-													</button>
-												)}
-												{article.url && (
-													<a
-														href={article.url}
-														target="_blank"
-														rel="noopener noreferrer"
-														title="新标签打开原文 (o)"
-														aria-label="新标签打开原文"
-														className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
-													>
-														<ExternalLink className="h-3.5 w-3.5" />
-													</a>
 												)}
 											</div>
 										)}
+										<div
+											data-article-id={article.id}
+											ref={(el) => registerCardRef(article.id, el)}
+											role="button"
+											tabIndex={0}
+											aria-current={active ? "true" : undefined}
+											onTouchStart={(e) => {
+												if (e.touches.length !== 1) return;
+												touchSwipeRef.current = {
+													id: article.id,
+													x: e.touches[0].clientX,
+													y: e.touches[0].clientY,
+												};
+											}}
+											onTouchEnd={(e) => {
+												const start = touchSwipeRef.current;
+												touchSwipeRef.current = null;
+												if (!start || start.id !== article.id || e.changedTouches.length !== 1) return;
+												const dx = e.changedTouches[0].clientX - start.x;
+												const dy = e.changedTouches[0].clientY - start.y;
+												if (Math.abs(dy) <= 24 && Math.abs(dx) >= 68) {
+													lastSwipeAtRef.current = Date.now();
+													if (dx > 0) {
+														onQuickToggleStar?.(article);
+													} else {
+														onQuickToggleRead?.(article);
+													}
+												}
+											}}
+											onClick={() => {
+												if (Date.now() - lastSwipeAtRef.current < 350) return;
+												onSelect(article);
+											}}
+											onKeyDown={(e) => {
+												if (e.key === "Enter" || e.key === " ") {
+													e.preventDefault();
+													onSelect(article);
+												}
+											}}
+											className={`group relative block w-full cursor-pointer rounded-xl border text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-orange-500/40 ${
+												density === "compact" ? "px-3 py-2.5" : "p-3.5"
+											} ${
+												active
+													? "border-orange-200/90 bg-orange-50/90 shadow-2xs dark:border-orange-500/35 dark:bg-orange-950/35"
+													: isMergedDuplicate
+														? "border-stone-200/50 bg-stone-50/80 opacity-85 hover:border-stone-300/80 hover:bg-white hover:opacity-100 dark:border-stone-800/60 dark:bg-stone-900/35 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/80"
+														: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
+											}`}
+										>
+											{/* Desktop Hover Quick Actions */}
+											{(onQuickToggleRead || onQuickToggleStar || onQuickDislike || article.url) && (
+												<div
+													onClick={(e) => e.stopPropagation()}
+													className="pointer-events-none absolute top-2 right-2 z-10 hidden items-center gap-0.5 rounded-lg border border-stone-200/80 bg-white/95 p-0.5 opacity-0 shadow-xs backdrop-blur-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 md:flex dark:border-stone-700/80 dark:bg-stone-900/95"
+												>
+													{onQuickToggleRead && (
+														<button
+															type="button"
+															onClick={() => onQuickToggleRead(article)}
+															title={article.is_read ? "标为未读 (m)" : "标为已读 (m)"}
+															aria-label={article.is_read ? "标为未读" : "标为已读"}
+															className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+														>
+															{article.is_read ? (
+																<Circle className="h-3.5 w-3.5 text-orange-500" />
+															) : (
+																<CheckCircle2 className="h-3.5 w-3.5" />
+															)}
+														</button>
+													)}
+													{onQuickToggleStar && (
+														<button
+															type="button"
+															onClick={() => onQuickToggleStar(article)}
+															title={article.is_starred ? "取消星标 (s)" : "加入星标 (s)"}
+															aria-label={article.is_starred ? "取消星标" : "加入星标"}
+															className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-amber-500 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800"
+														>
+															<Star
+																className={`h-3.5 w-3.5 ${
+																	article.is_starred ? "anim-icon-pop fill-amber-400 text-amber-400" : ""
+																}`}
+															/>
+														</button>
+													)}
+													{onQuickDislike && (
+														<button
+															type="button"
+															onClick={() => onQuickDislike(article)}
+															title="无感，减少这类推荐"
+															aria-label="无感"
+															className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-rose-50 hover:text-rose-600 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+														>
+															<ThumbsDown className="h-3.5 w-3.5" />
+														</button>
+													)}
+													{article.url && (
+														<a
+															href={article.url}
+															target="_blank"
+															rel="noopener noreferrer"
+															onClick={() => articleTelemetry.recordOutboundClick(article.id)}
+															title="新标签打开原文 (o)"
+															aria-label="新标签打开原文"
+															className="flex h-6 w-6 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 active:scale-[0.95] dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+														>
+															<ExternalLink className="h-3.5 w-3.5" />
+														</a>
+													)}
+												</div>
+											)}
 
 										{/* Top Meta Row: kept lean so feed title never gets crushed on narrow 320px panes */}
 										<div
@@ -1021,7 +1277,10 @@ export function ArticleList({
 														href={discussionUrl}
 														target="_blank"
 														rel="noopener noreferrer"
-														onClick={(e) => e.stopPropagation()}
+														onClick={(e) => {
+															e.stopPropagation();
+															articleTelemetry.recordOutboundClick(article.id);
+														}}
 														title="打开社区讨论串"
 														aria-label="打开社区讨论串"
 														className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-stone-400 transition hover:bg-stone-200/80 hover:text-orange-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-orange-400"
@@ -1069,6 +1328,7 @@ export function ArticleList({
 												)}
 											</div>
 										)}
+										</div>
 									</div>
 								);
 							})}

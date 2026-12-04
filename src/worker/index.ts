@@ -1,5 +1,5 @@
 import app from "./app";
-import { drainPendingBatchTitleTranslations, generateDailyDigest } from "./services/ai";
+import { drainPendingBatchTitleTranslations, generateDailyDigest, maybeRunWeeklyProfileDraft } from "./services/ai";
 import {
 	pruneExpiredDedupVectors,
 	runSemanticDedupBatch,
@@ -41,6 +41,15 @@ export default {
 					return { deletedCount: 0, skippedReason: "error" };
 				}),
 			]);
+			const profileDraftRes = await maybeRunWeeklyProfileDraft(env).catch((draftErr) => {
+				console.error(
+					JSON.stringify({
+						message: "weekly profile draft generation failed",
+						error: draftErr instanceof Error ? draftErr.message : String(draftErr),
+					}),
+				);
+				return { ran: false, skippedReason: "error" };
+			});
 			console.log(
 				JSON.stringify({
 					message: "daily digest generated",
@@ -50,7 +59,10 @@ export default {
 					usedFallback: digest.meta?.used_fallback ?? false,
 					timezone: digest.meta?.timezone ?? null,
 					autoDecayed: decay.archivedCount,
+					seenAutoDecayed: decay.seenArchivedCount,
+					ttlAutoDecayed: decay.ttlArchivedCount,
 					prunedVectors: vectorPrune.deletedCount,
+					weeklyProfileDraftRan: profileDraftRes.ran,
 				}),
 			);
 			return;

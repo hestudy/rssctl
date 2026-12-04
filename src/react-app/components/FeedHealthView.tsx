@@ -251,7 +251,11 @@ export function FeedHealthView({
 	const [batchBusy, setBatchBusy] = useState(false);
 	const [evolving, setEvolving] = useState(false);
 	const [suggestion, setSuggestion] = useState<ProfileEvolutionSuggestion | null>(null);
+	const [draftDismissed, setDraftDismissed] = useState(false);
 	const [adopting, setAdopting] = useState(false);
+
+	const activeSuggestion = suggestion ?? (!draftDismissed ? (report?.profile_draft ?? null) : null);
+	const isAutoDraft = !suggestion && Boolean(!draftDismissed && report?.profile_draft);
 
 	const feeds = report?.feeds ?? [];
 
@@ -398,6 +402,7 @@ export function FeedHealthView({
 		try {
 			const { suggestion: next } = await api.evolveProfile();
 			setSuggestion(next);
+			setDraftDismissed(false);
 			onNotify("已生成兴趣画像优化建议，请预览确认");
 		} catch (err) {
 			onNotify(err instanceof Error ? err.message : "提炼兴趣画像失败", "error");
@@ -406,15 +411,32 @@ export function FeedHealthView({
 		}
 	};
 
+	const handleDismissSuggestion = async () => {
+		if (suggestion) {
+			setSuggestion(null);
+			return;
+		}
+		if (report?.profile_draft) {
+			setDraftDismissed(true);
+			try {
+				await api.dismissProfileDraft();
+				onFeedMutated();
+			} catch (err) {
+				onNotify(err instanceof Error ? err.message : "忽略建议失败", "error");
+			}
+		}
+	};
+
 	const handleAdoptSuggestion = async () => {
-		if (!suggestion) return;
+		if (!activeSuggestion) return;
 		setAdopting(true);
 		try {
 			await api.updateSettings({
-				interest_topics: suggestion.suggested_interest_topics,
-				avoid_topics: suggestion.suggested_avoid_topics,
+				interest_topics: activeSuggestion.suggested_interest_topics,
+				avoid_topics: activeSuggestion.suggested_avoid_topics,
 			});
 			setSuggestion(null);
+			setDraftDismissed(true);
 			onNotify("已采纳新的个人兴趣画像，将用于后续 AI 打分");
 			onFeedMutated();
 		} catch (err) {
@@ -727,32 +749,33 @@ export function FeedHealthView({
 							</div>
 						</div>
 
-						{suggestion && (
+						{activeSuggestion && (
 							<div className="mt-4 space-y-3 rounded-xl border border-orange-200/90 bg-white/90 p-3.5 text-xs dark:border-orange-500/30 dark:bg-stone-900/90">
 								<div className="flex items-center justify-between gap-2">
 									<span className="font-semibold text-stone-900 dark:text-stone-100">
-										AI 画像建议（基于 {suggestion.positive_count} 条正向 + {suggestion.negative_count} 条负向反馈）
+										{isAutoDraft ? "本周 AI 自动提炼建议" : "AI 画像建议"}
+										（基于 {activeSuggestion.positive_count} 条正向 + {activeSuggestion.negative_count} 条负向反馈）
 									</span>
 									<button
 										type="button"
-										onClick={() => setSuggestion(null)}
+										onClick={handleDismissSuggestion}
 										className="text-stone-400 transition hover:text-stone-700 dark:hover:text-stone-200"
 									>
 										忽略
 									</button>
 								</div>
-								<p className="leading-relaxed text-stone-600 dark:text-stone-300">{suggestion.reasoning}</p>
+								<p className="leading-relaxed text-stone-600 dark:text-stone-300">{activeSuggestion.reasoning}</p>
 								<div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
 									<div className="rounded-lg bg-emerald-50/70 p-2.5 dark:bg-emerald-950/30">
 										<div className="font-semibold text-emerald-800 dark:text-emerald-300">建议关注主题</div>
 										<p className="mt-1 leading-relaxed text-stone-700 dark:text-stone-200">
-											{suggestion.suggested_interest_topics || "（无变更）"}
+											{activeSuggestion.suggested_interest_topics || "（无变更）"}
 										</p>
 									</div>
 									<div className="rounded-lg bg-rose-50/70 p-2.5 dark:bg-rose-950/30">
 										<div className="font-semibold text-rose-800 dark:text-rose-300">建议屏蔽偏好</div>
 										<p className="mt-1 leading-relaxed text-stone-700 dark:text-stone-200">
-											{suggestion.suggested_avoid_topics || "（无变更）"}
+											{activeSuggestion.suggested_avoid_topics || "（无变更）"}
 										</p>
 									</div>
 								</div>
@@ -1010,12 +1033,20 @@ export function FeedHealthView({
 															midThreshold={0.25}
 														/>
 														<MetricProgressBar
-															label="打开率"
-															ratio={feed.article_count > 0 ? feed.open_rate : null}
+															label={(feed.exposed_count ?? 0) > 0 ? "曝光打开率" : "打开率"}
+															ratio={
+																(feed.exposed_count ?? 0) > 0
+																	? (feed.exposure_open_rate ?? feed.open_rate)
+																	: feed.article_count > 0
+																		? feed.open_rate
+																		: null
+															}
 															detailText={
-																feed.article_count > 0
-																	? `(${feed.opened_count}/${feed.article_count})`
-																	: undefined
+																(feed.exposed_count ?? 0) > 0
+																	? `(${feed.opened_count}/${feed.exposed_count})`
+																	: feed.article_count > 0
+																		? `(${feed.opened_count}/${feed.article_count})`
+																		: undefined
 															}
 															highThreshold={0.35}
 															midThreshold={0.15}
