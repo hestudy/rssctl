@@ -30,6 +30,7 @@ export interface AppHistoryState {
 	inApp?: true;
 }
 
+const DEFAULT_SMART_VIEW: SmartView = "high-score";
 const VALID_SMART_VIEWS = new Set<string>(["unread", "all", "high-score", "starred", "newsletters", "digest", "health"]);
 const ARTICLE_SUPPORTED_VIEWS = new Set<string>(["unread", "all", "high-score", "starred", "newsletters"]);
 
@@ -43,8 +44,8 @@ function safeDecodeSegment(segment: string): string {
 
 /**
  * Parses path-based routes into list selection + optional articleId:
- * - `/` or `/unread` -> unread view
- * - `/all`, `/high-score`, `/starred`, `/newsletters`, `/digest` -> smart views
+ * - `/` or `/high-score` -> AI 精选 (default view)
+ * - `/unread`, `/all`, `/starred`, `/newsletters`, `/digest`, `/health` -> smart views
  * - `/articles/:id` or `/:view/articles/:id` -> view + article
  * - `/folders/:folderId` or `/folders/:folderId/articles/:id` -> folder + optional article
  * - `/feeds/:feedId` or `/feeds/:feedId/articles/:id` -> feed + optional article
@@ -57,12 +58,12 @@ export function parseRoutePath(pathname: string): ParsedRoute {
 		.map(safeDecodeSegment);
 
 	if (segments.length === 0) {
-		return { selection: { kind: "view", view: "unread" }, articleId: null };
+		return { selection: { kind: "view", view: DEFAULT_SMART_VIEW }, articleId: null };
 	}
 
-	// /articles/:articleId (canonical short URL for default unread view or direct link)
+	// /articles/:articleId (canonical short URL for default high-score view or direct link)
 	if (segments.length === 2 && segments[0] === "articles" && segments[1]) {
-		return { selection: { kind: "view", view: "unread" }, articleId: segments[1] };
+		return { selection: { kind: "view", view: DEFAULT_SMART_VIEW }, articleId: segments[1] };
 	}
 
 	// /:view
@@ -95,7 +96,7 @@ export function parseRoutePath(pathname: string): ParsedRoute {
 		}
 	}
 
-	return { selection: { kind: "view", view: "unread" }, articleId: null };
+	return { selection: { kind: "view", view: DEFAULT_SMART_VIEW }, articleId: null };
 }
 
 /**
@@ -111,7 +112,7 @@ export function buildRoutePath(selection: NavSelection, articleId: string | null
 		if (selection.view === "health") {
 			return "/health";
 		}
-		if (selection.view === "unread") {
+		if (selection.view === DEFAULT_SMART_VIEW) {
 			return encodedArticle ? `/articles/${encodedArticle}` : "/";
 		}
 		return encodedArticle ? `/${selection.view}/articles/${encodedArticle}` : `/${selection.view}`;
@@ -146,7 +147,7 @@ export function getCurrentHistoryState(): AppHistoryState | null {
 
 export function readCurrentRoute(): ParsedRoute {
 	if (typeof window === "undefined") {
-		return { selection: { kind: "view", view: "unread" }, articleId: null };
+		return { selection: { kind: "view", view: DEFAULT_SMART_VIEW }, articleId: null };
 	}
 	return parseRoutePath(window.location.pathname);
 }

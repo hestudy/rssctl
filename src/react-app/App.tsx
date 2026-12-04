@@ -121,6 +121,8 @@ export function App() {
 	}
 
 	const [selection, setSelection] = useState<NavSelection>(() => initialRouteRef.current!.selection);
+	const selectionRef = useRef<NavSelection>(selection);
+	selectionRef.current = selection;
 	const [selectedArticleId, setSelectedArticleId] = useState<string | null>(() => initialRouteRef.current!.articleId);
 	const [retainedArticle, setRetainedArticle] = useState<RetainedArticleState | null>(null);
 	const [instantSwitch, setInstantSwitch] = useState(false);
@@ -131,7 +133,7 @@ export function App() {
 	const isComposingRef = useRef(false);
 	const searchDebounceTimerRef = useRef<number | null>(null);
 
-	const [unreadOnly, setUnreadOnly] = useState(false);
+	const [unreadOnly, setUnreadOnly] = useState(true);
 	const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadInitialSidebarCollapsed);
 	const [listWidth, setListWidth] = useState<number | undefined>(loadInitialListWidth);
 	const [isResizingList, setIsResizingList] = useState(false);
@@ -397,7 +399,10 @@ export function App() {
 				savedListScrollTopRef.current = listScrollRef.current.scrollTop;
 			}
 
-			setSelection((prev) => (isSameSelection(prev, parsed.selection) ? prev : parsed.selection));
+			if (!isSameSelection(selectionRef.current, parsed.selection)) {
+				setSelection(parsed.selection);
+				setUnreadOnly(true);
+			}
 			const isMobileReturningToList =
 				Boolean(prevArticleIdRef.current) &&
 				!parsed.articleId &&
@@ -561,6 +566,7 @@ export function App() {
 			const currentState = getCurrentHistoryState();
 
 			setSelection(nextSelection);
+			setUnreadOnly(true);
 			setSelectedArticleId(null);
 			setRetainedArticle(null);
 			setInstantSwitch(false);
@@ -1305,6 +1311,30 @@ export function App() {
 					folders: old.folders.map((folder) => ({ ...folder, unread_count: 0 })),
 				};
 			});
+		} else if (selection.kind === "view" && selection.view === "high-score") {
+			queryClient.setQueryData<FeedsCache>(["feeds"], (old) => {
+				if (!old) return old;
+				return {
+					...old,
+					counts: {
+						...old.counts,
+						unread: Math.max(0, old.counts.unread - old.counts.high_score_unread),
+						high_score_unread: 0,
+					},
+				};
+			});
+		} else if (selection.kind === "view" && selection.view === "newsletters") {
+			queryClient.setQueryData<FeedsCache>(["feeds"], (old) => {
+				if (!old) return old;
+				return {
+					feeds: old.feeds.map((f) => (f.type === "newsletter" ? { ...f, unread_count: 0 } : f)),
+					counts: {
+						...old.counts,
+						unread: Math.max(0, old.counts.unread - old.counts.newsletter_unread),
+						newsletter_unread: 0,
+					},
+				};
+			});
 		}
 
 		pendingMarkAllReadRef.current = {
@@ -1386,6 +1416,7 @@ export function App() {
 			const targetSelection: NavSelection = { kind: "view", view: "all" };
 			const nextPath = buildRoutePath(targetSelection, articleId);
 			setSelection(targetSelection);
+			setUnreadOnly(true);
 			setRetainedArticle(null);
 			setInstantSwitch(false);
 			pushHistoryEntry({ __cfRss: true, layer: "article", inApp: true }, nextPath);

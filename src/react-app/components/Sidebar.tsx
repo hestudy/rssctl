@@ -213,10 +213,9 @@ export function Sidebar({
 		label: string;
 		icon: typeof Inbox;
 		count?: number;
-		accent?: boolean;
 	}> = [
+		{ id: "high-score", label: "AI 精选 (4★+)", icon: Sparkles, count: counts.high_score_unread },
 		{ id: "unread", label: "全部未读", icon: Inbox, count: counts.unread },
-		{ id: "high-score", label: "AI 精选 (4★+)", icon: Sparkles, count: counts.high_score_unread, accent: true },
 		{ id: "digest", label: "每日简报", icon: Newspaper },
 		{ id: "newsletters", label: "Newsletters", icon: Mail, count: counts.newsletter_unread },
 		{ id: "starred", label: "星标收藏", icon: Star, count: counts.starred },
@@ -366,6 +365,7 @@ export function Sidebar({
 								<button
 									key={item.id}
 									type="button"
+									aria-current={active ? "page" : undefined}
 									onClick={() => onSelect({ kind: "view", view: item.id })}
 									className={`flex h-10 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13.5px] transition-colors duration-150 active:scale-[0.99] md:h-9 ${
 										active
@@ -374,7 +374,7 @@ export function Sidebar({
 									}`}
 								>
 									<span className="flex min-w-0 items-center gap-2.5">
-										<Icon className={`h-4 w-4 shrink-0 ${item.accent && !active ? "text-orange-500" : ""}`} />
+										<Icon className="h-4 w-4 shrink-0" />
 										<span className="truncate">{item.label}</span>
 									</span>
 									{typeof item.count === "number" && item.count > 0 && (
@@ -504,6 +504,7 @@ export function Sidebar({
 												</button>
 												<button
 													type="button"
+													aria-current={folderActive ? "page" : undefined}
 													onClick={() => onSelect({ kind: "folder", folderId: folder.id, name: folder.name })}
 													className="flex min-w-0 flex-1 items-center gap-2 text-left"
 												>

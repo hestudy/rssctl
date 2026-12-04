@@ -136,10 +136,14 @@ function buildArticleFilterSql(params: {
 
 	if (params.view === "unread" || params.unreadOnly) {
 		where.push("a.is_read = 0");
-		// Main unread inbox hides disliked items and non-promoted articles from 'filter'-tier feeds
-		if (!params.feedId) {
+		// Main unread inbox and folder unread views hide disliked items and non-promoted articles from 'filter'-tier feeds
+		const applyFilterTierGate =
+			!params.feedId &&
+			params.view !== "starred" &&
+			params.view !== "newsletters";
+		if (applyFilterTierGate) {
 			where.push(INBOX_VISIBLE_SQL);
-		} else {
+		} else if (params.view !== "starred") {
 			where.push("a.is_disliked = 0");
 		}
 	}

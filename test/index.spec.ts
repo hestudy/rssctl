@@ -214,12 +214,17 @@ describe("AI quota guardrails: word count, title translation, and fast-news fold
 
 describe("Path-based SPA navigation routes", () => {
 	it("parses and builds smart view & article paths cleanly", () => {
-		expect(parseRoutePath("/")).toEqual({ selection: { kind: "view", view: "unread" }, articleId: null });
-		expect(parseRoutePath("/unread")).toEqual({ selection: { kind: "view", view: "unread" }, articleId: null });
+		expect(parseRoutePath("/")).toEqual({ selection: { kind: "view", view: "high-score" }, articleId: null });
+		expect(parseRoutePath("/high-score")).toEqual({ selection: { kind: "view", view: "high-score" }, articleId: null });
 		expect(parseRoutePath("/articles/art-123")).toEqual({
-			selection: { kind: "view", view: "unread" },
+			selection: { kind: "view", view: "high-score" },
 			articleId: "art-123",
 		});
+		expect(parseRoutePath("/high-score/articles/art-123")).toEqual({
+			selection: { kind: "view", view: "high-score" },
+			articleId: "art-123",
+		});
+		expect(parseRoutePath("/unread")).toEqual({ selection: { kind: "view", view: "unread" }, articleId: null });
 		expect(parseRoutePath("/unread/articles/art-123")).toEqual({
 			selection: { kind: "view", view: "unread" },
 			articleId: "art-123",
@@ -231,9 +236,10 @@ describe("Path-based SPA navigation routes", () => {
 		expect(parseRoutePath("/digest")).toEqual({ selection: { kind: "view", view: "digest" }, articleId: null });
 		expect(parseRoutePath("/health")).toEqual({ selection: { kind: "view", view: "health" }, articleId: null });
 
-		expect(buildRoutePath({ kind: "view", view: "unread" }, null)).toBe("/");
-		expect(buildRoutePath({ kind: "view", view: "unread" }, "art-123")).toBe("/articles/art-123");
-		expect(buildRoutePath({ kind: "view", view: "high-score" }, "art-123")).toBe("/high-score/articles/art-123");
+		expect(buildRoutePath({ kind: "view", view: "high-score" }, null)).toBe("/");
+		expect(buildRoutePath({ kind: "view", view: "high-score" }, "art-123")).toBe("/articles/art-123");
+		expect(buildRoutePath({ kind: "view", view: "unread" }, null)).toBe("/unread");
+		expect(buildRoutePath({ kind: "view", view: "unread" }, "art-123")).toBe("/unread/articles/art-123");
 		expect(buildRoutePath({ kind: "view", view: "digest" }, "ignored")).toBe("/digest");
 		expect(buildRoutePath({ kind: "view", view: "health" }, "ignored")).toBe("/health");
 	});
@@ -259,9 +265,9 @@ describe("Path-based SPA navigation routes", () => {
 		});
 	});
 
-	it("falls back to default unread view for unrecognized paths and validates history state", () => {
+	it("falls back to default high-score view for unrecognized paths and validates history state", () => {
 		expect(parseRoutePath("/not-a-valid/route/here")).toEqual({
-			selection: { kind: "view", view: "unread" },
+			selection: { kind: "view", view: "high-score" },
 			articleId: null,
 		});
 		expect(
@@ -1054,5 +1060,57 @@ describe("Feed and folder unread aggregation", () => {
 		expect(planText(eqpFolders)).toContain("COVERING INDEX idx_articles_unread_feed_signal");
 		expect(planText(eqpLatest)).toContain("idx_articles_fetched_at");
 		expect(planText(eqpStarred)).toContain("COVERING INDEX idx_articles_starred_unmuted");
+	});
+
+	it("filters unread articles consistently across high-score, newsletters, and starred views", async () => {
+		await env.DB.batch([
+			env.DB.prepare("DELETE FROM articles"),
+			env.DB.prepare("DELETE FROM feeds"),
+			env.DB.prepare("DELETE FROM folders"),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-normal', NULL, 'rss', 'Normal RSS', 'https://normal.example.com/rss', 'normal')",
+			),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-filter', NULL, 'rss', 'Filter RSS', 'https://filter.example.com/rss', 'filter')",
+			),
+			env.DB.prepare(
+				"INSERT INTO feeds (id, folder_id, type, title, feed_url, tier) VALUES ('f-news-filter', NULL, 'newsletter', 'Filtered Newsletter', 'mailto:news@example.com', 'filter')",
+			),
+			// High-score unread vs read
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_boosted) VALUES ('hs-unread', 'f-normal', 'hs-1', 'High Unread', 200, 200, 4, 0, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_boosted) VALUES ('hs-boosted', 'f-filter', 'hs-2', 'Boosted Unread', 201, 201, 2, 0, 1)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_boosted) VALUES ('hs-read', 'f-normal', 'hs-3', 'High Read', 202, 202, 5, 1, 0)",
+			),
+			// Newsletter from a 'filter'-tier feed (low score, unread)
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('nl-unread', 'f-news-filter', 'nl-1', 'Filter Newsletter Unread', 203, 203, 2, 0)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read) VALUES ('nl-read', 'f-news-filter', 'nl-2', 'Filter Newsletter Read', 204, 204, 5, 1)",
+			),
+			// Starred unread from a 'filter'-tier feed (low score) vs starred read
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_starred) VALUES ('st-unread', 'f-filter', 'st-1', 'Starred Filter Unread', 205, 205, 1, 0, 1)",
+			),
+			env.DB.prepare(
+				"INSERT INTO articles (id, feed_id, guid, title, published_at, fetched_at, ai_score, is_read, is_starred) VALUES ('st-read', 'f-normal', 'st-2', 'Starred Normal Read', 206, 206, 5, 1, 1)",
+			),
+		]);
+
+		const fetchIds = async (query: string) => {
+			const res = await app.request(`/api/articles?${query}`, {}, env);
+			expect(res.status).toBe(200);
+			const payload = (await res.json()) as { articles: Array<{ id: string }> };
+			return payload.articles.map((a) => a.id);
+		};
+
+		expect(await fetchIds("view=high-score&unreadOnly=true")).toEqual(["hs-boosted", "hs-unread"]);
+		expect(await fetchIds("view=newsletters&unreadOnly=true")).toEqual(["nl-unread"]);
+		expect(await fetchIds("view=starred&unreadOnly=true")).toEqual(["st-unread"]);
 	});
 });
