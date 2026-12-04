@@ -16,9 +16,65 @@ export const DEFAULT_DIGEST_TIMEZONE = "Asia/Shanghai";
 export const MAX_SUMMARY_FOCUS_LENGTH = 200;
 export const DEFAULT_DEDUP_SENSITIVITY: DedupSensitivity = "balanced";
 export const DEFAULT_DEDUP_WINDOW_HOURS = 72;
+export const DEFAULT_READER_PREFS = "";
+export const MAX_READER_PREFS_BYTES = 4096;
+
+export const DEFAULT_SETTINGS: Readonly<Record<keyof AppSettings, string>> = {
+	ai_enabled: "true",
+	ai_provider: "workers-ai",
+	ai_model: "@cf/zai-org/glm-4.7-flash",
+	external_ai_base_url: "",
+	external_ai_model: "",
+	target_language: "zh-CN",
+	digest_min_score: "4",
+	default_fulltext_mode: "auto",
+	newsletter_address: "news@yourdomain.com",
+	ai_min_words: String(DEFAULT_AI_MIN_WORDS),
+	ai_daily_limit: String(DEFAULT_AI_DAILY_LIMIT),
+	batch_title_translate: "true",
+	interest_topics: "",
+	avoid_topics: "",
+	auto_decay_enabled: "true",
+	auto_decay_hours: String(DEFAULT_AUTO_DECAY_HOURS),
+	auto_decay_max_score: String(DEFAULT_AUTO_DECAY_MAX_SCORE),
+	summary_style: DEFAULT_SUMMARY_STYLE,
+	summary_focus: "",
+	digest_timezone: DEFAULT_DIGEST_TIMEZONE,
+	dedup_enabled: "true",
+	dedup_sensitivity: DEFAULT_DEDUP_SENSITIVITY,
+	dedup_window_hours: String(DEFAULT_DEDUP_WINDOW_HOURS),
+	dedup_keep_aggregator_links: "true",
+	dedup_semantic_enabled: "true",
+	dedup_llm_tiebreaker_enabled: "false",
+	reader_prefs: DEFAULT_READER_PREFS,
+};
+
+export const ALLOWED_SETTING_KEYS = new Set<string>(Object.keys(DEFAULT_SETTINGS));
 
 const VALID_SUMMARY_STYLES = new Set<string>(["sharp", "deep", "plain"]);
 const VALID_DEDUP_SENSITIVITIES = new Set<string>(["strict", "balanced", "aggressive"]);
+const utf8Encoder = new TextEncoder();
+
+export function isValidReaderPrefs(raw: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed) return true;
+	if (utf8Encoder.encode(trimmed).byteLength > MAX_READER_PREFS_BYTES) {
+		return false;
+	}
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+	} catch {
+		return false;
+	}
+}
+
+export function normalizeReaderPrefs(raw: string | undefined): string {
+	if (!raw) return DEFAULT_READER_PREFS;
+	const trimmed = raw.trim();
+	if (!trimmed) return DEFAULT_READER_PREFS;
+	return isValidReaderPrefs(trimmed) ? trimmed : DEFAULT_READER_PREFS;
+}
 
 export function normalizeDedupSensitivity(raw: string | undefined): DedupSensitivity {
 	const trimmed = raw?.trim().toLowerCase() ?? "";
@@ -122,6 +178,7 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 		dedup_keep_aggregator_links: map.get("dedup_keep_aggregator_links") === "false" ? "false" : "true",
 		dedup_semantic_enabled: map.get("dedup_semantic_enabled") === "false" ? "false" : "true",
 		dedup_llm_tiebreaker_enabled: map.get("dedup_llm_tiebreaker_enabled") === "true" ? "true" : "false",
+		reader_prefs: normalizeReaderPrefs(map.get("reader_prefs")),
 	};
 }
 
@@ -165,39 +222,10 @@ export async function updateAppSettings(
 	env: Env,
 	updates: SettingsUpdate,
 ): Promise<AppSettings> {
-	const allowedKeys = new Set<string>([
-		"ai_enabled",
-		"ai_provider",
-		"ai_model",
-		"external_ai_base_url",
-		"external_ai_model",
-		"target_language",
-		"digest_min_score",
-		"default_fulltext_mode",
-		"newsletter_address",
-		"ai_min_words",
-		"ai_daily_limit",
-		"batch_title_translate",
-		"interest_topics",
-		"avoid_topics",
-		"auto_decay_enabled",
-		"auto_decay_hours",
-		"auto_decay_max_score",
-		"summary_style",
-		"summary_focus",
-		"digest_timezone",
-		"dedup_enabled",
-		"dedup_sensitivity",
-		"dedup_window_hours",
-		"dedup_keep_aggregator_links",
-		"dedup_semantic_enabled",
-		"dedup_llm_tiebreaker_enabled",
-	]);
-
 	const statements: D1PreparedStatement[] = [];
 	const now = Math.floor(Date.now() / 1000);
 	for (const [key, value] of Object.entries(updates)) {
-		if (!allowedKeys.has(key) || typeof value !== "string") continue;
+		if (!ALLOWED_SETTING_KEYS.has(key) || typeof value !== "string") continue;
 		let normalized = value.trim();
 		if (key === "ai_min_words") {
 			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_MIN_WORDS, 20_000));
@@ -230,6 +258,10 @@ export async function updateAppSettings(
 			normalized = normalizeSummaryFocus(normalized);
 		} else if (key === "digest_timezone") {
 			normalized = normalizeDigestTimezone(normalized);
+		} else if (key === "reader_prefs") {
+			if (!isValidReaderPrefs(normalized)) {
+				continue;
+			}
 		}
 		statements.push(
 			env.DB.prepare(

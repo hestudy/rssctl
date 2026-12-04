@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { escapeHtmlText } from "../../shared/article-dom";
 import type {
 	AiContentType,
 	AiMeta,
@@ -17,6 +18,7 @@ import type {
 	SourceRole,
 } from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
+import { buildSignedImageProxyPath, isSafeHttpUrl } from "../services/crypto";
 import {
 	isAggregatorDiscussionUrl,
 	promoteClusterCanonical,
@@ -25,12 +27,15 @@ import {
 import { extractFulltextForArticle } from "../services/fulltext";
 import {
 	DEFAULT_SELF_HOSTS,
+	decodeStrayHtmlEntities,
+	extractRefOrigin,
 	getPreviousProxySecret,
 	mirrorArticleImagesToR2,
+	normalizeImageTargetUrl,
 	resolveDisplayIconUrl,
 	rewriteHtmlImageProxyUrls,
 } from "../services/image-proxy";
-import { refreshSingleArticle } from "../services/rss-fetcher";
+import { refreshSingleArticle, syncArticleMetadataAfterFulltext } from "../services/rss-fetcher";
 
 /**
  * Shared predicate for articles that belong in the main unread inbox & unread counters:
@@ -83,6 +88,12 @@ interface ArticleRow {
 	dedup_sibling_count?: number | null;
 	dedup_match_reason?: string | null;
 	dedup_score?: number | null;
+	word_count?: number | null;
+	reading_time_min?: number | null;
+	cover_image_url?: string | null;
+	enclosure_url?: string | null;
+	enclosure_type?: string | null;
+	enclosure_duration?: number | null;
 }
 
 interface ClusterSiblingListRow {
@@ -201,6 +212,40 @@ function safeParseAiMeta(raw: string | null | undefined): AiMeta | null {
 	}
 }
 
+async function resolveDisplayCoverImageUrl(
+	coverUrl: string | null | undefined,
+	articleUrl: string | null | undefined,
+	secret: string | null | undefined,
+	blockedHosts: string[],
+): Promise<string | null> {
+	if (!coverUrl) return null;
+	let candidate = decodeStrayHtmlEntities(coverUrl.trim());
+	if (!candidate) return null;
+	if (candidate.startsWith("/api/image-proxy?") || candidate.startsWith("/api/cid-image?")) {
+		return candidate;
+	}
+	if (candidate.startsWith("//")) {
+		candidate = `https:${candidate}`;
+	}
+	if (!/^https?:\/\//i.test(candidate)) {
+		if (!articleUrl) return null;
+		try {
+			candidate = new URL(candidate, articleUrl).toString();
+		} catch {
+			return null;
+		}
+	}
+	if (!isSafeHttpUrl(candidate, blockedHosts)) {
+		return null;
+	}
+	const normalized = normalizeImageTargetUrl(candidate);
+	const trimmedSecret = secret?.trim();
+	if (trimmedSecret) {
+		return buildSignedImageProxyPath(normalized, trimmedSecret, extractRefOrigin(articleUrl));
+	}
+	return normalized;
+}
+
 function mapArticleRow(row: ArticleRow): ArticleSummary {
 	return {
 		id: row.id,
@@ -244,6 +289,12 @@ function mapArticleRow(row: ArticleRow): ArticleSummary {
 		dedup_sibling_count: Number(row.dedup_sibling_count ?? 0),
 		dedup_match_reason: safeParseDedupMatchReason(row.dedup_match_reason),
 		dedup_score: typeof row.dedup_score === "number" ? row.dedup_score : null,
+		word_count: typeof row.word_count === "number" ? row.word_count : null,
+		reading_time_min: typeof row.reading_time_min === "number" ? row.reading_time_min : null,
+		cover_image_url: row.cover_image_url ?? null,
+		enclosure_url: row.enclosure_url ?? null,
+		enclosure_type: row.enclosure_type ?? null,
+		enclosure_duration: typeof row.enclosure_duration === "number" ? row.enclosure_duration : null,
 	};
 }
 
@@ -465,6 +516,14 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			})(),
 		]);
 
+		let listRequestHost = "";
+		try {
+			listRequestHost = new URL(c.req.url).hostname.toLowerCase();
+		} catch {
+			listRequestHost = "";
+		}
+		const listBlockedHosts = listRequestHost ? [listRequestHost, ...DEFAULT_SELF_HOSTS] : [...DEFAULT_SELF_HOSTS];
+
 		const iconCache = new Map<string, Promise<string | null>>();
 		const articles = await Promise.all(
 			results.map(async (row) => {
@@ -474,7 +533,12 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 					iconCache.set(row.feed_id, iconPromise);
 				}
 				const mapped = mapArticleRow(row);
-				mapped.feed_icon_url = await iconPromise;
+				const [displayIconUrl, displayCoverUrl] = await Promise.all([
+					iconPromise,
+					resolveDisplayCoverImageUrl(row.cover_image_url, row.url, c.env.IMAGE_PROXY_SECRET, listBlockedHosts),
+				]);
+				mapped.feed_icon_url = displayIconUrl;
+				mapped.cover_image_url = displayCoverUrl;
 
 				const clusterMembers = row.dedup_cluster_id ? (clusterSiblingsMap.get(row.dedup_cluster_id) ?? []) : [];
 				const siblingFeeds: string[] = [];
@@ -596,13 +660,27 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 
 		// Fallback to canonical's R2 body if duplicate skipped R2 put
 		const effectiveContentR2Key = row.content_r2_key || canonicalRow?.content_r2_key || null;
-		let contentHtml = `<p>${row.excerpt}</p>`;
+		let contentHtml = `<p>${escapeHtmlText(row.excerpt)}</p>`;
 		if (effectiveContentR2Key) {
 			const obj = await c.env.BUCKET.get(effectiveContentR2Key);
 			if (obj) contentHtml = await obj.text();
 		}
 
 		const mapped = mapArticleRow(row);
+		if (canonicalRow) {
+			if (mapped.word_count == null && typeof canonicalRow.word_count === "number") {
+				mapped.word_count = canonicalRow.word_count;
+			}
+			if (mapped.reading_time_min == null && typeof canonicalRow.reading_time_min === "number") {
+				mapped.reading_time_min = canonicalRow.reading_time_min;
+			}
+			if (!mapped.enclosure_url && canonicalRow.enclosure_url) {
+				mapped.enclosure_url = canonicalRow.enclosure_url;
+				mapped.enclosure_type = canonicalRow.enclosure_type ?? null;
+				mapped.enclosure_duration =
+					typeof canonicalRow.enclosure_duration === "number" ? canonicalRow.enclosure_duration : null;
+			}
+		}
 		let aiReusedFromCanonical = false;
 		let effectiveTranslationR2Key = row.translation_r2_key;
 
@@ -649,7 +727,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			return pending;
 		};
 
-		const [rewrittenHtml, displayIconUrl, clusterSiblings] = await Promise.all([
+		const [rewrittenHtml, displayIconUrl, displayCoverImageUrl, clusterSiblings] = await Promise.all([
 			rewriteHtmlImageProxyUrls(contentHtml, {
 				secret: c.env.IMAGE_PROXY_SECRET,
 				previousSecret: getPreviousProxySecret(c.env),
@@ -657,6 +735,12 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 				blockedHosts,
 			}),
 			getDisplayIcon(row.feed_id, row.feed_icon_url, row.url),
+			resolveDisplayCoverImageUrl(
+				row.cover_image_url || canonicalRow?.cover_image_url || null,
+				row.url || canonicalRow?.url || null,
+				c.env.IMAGE_PROXY_SECRET,
+				blockedHosts,
+			),
 			Promise.all(
 				clusterRows.map(async (s): Promise<DedupSibling> => ({
 					id: s.id,
@@ -721,6 +805,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const detail: ArticleDetail = {
 			...mapped,
 			feed_icon_url: displayIconUrl,
+			cover_image_url: displayCoverImageUrl,
 			content_html: rewrittenHtml,
 			translation,
 			cluster_siblings: clusterSiblings,
@@ -824,7 +909,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 						html,
 						articleUrl: row.url,
 						pin: true,
-						maxImages: 12,
+						maxImages: 30,
 					});
 				})().catch(() => {}),
 			);
@@ -1007,6 +1092,9 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const id = c.req.param("id");
 		const preferBrowser = c.req.query("browser") === "true";
 		const result = await extractFulltextForArticle(c.env, id, { force: true, preferBrowser });
+		if (result.updated) {
+			await syncArticleMetadataAfterFulltext(c.env, id, { byline: result.byline }).catch(() => {});
+		}
 		return c.json({ result });
 	})
 	.post("/articles/:id/summarize", async (c) => {

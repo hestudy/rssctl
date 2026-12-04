@@ -1,6 +1,7 @@
 import { parseHTML } from "linkedom";
 import {
 	type DomDocumentLike,
+	escapeHtmlText,
 	hydrateTranslatedInline,
 	indexTranslatableBlocks,
 	needsBlockTranslation,
@@ -47,6 +48,68 @@ import {
 	normalizeSummaryStyle,
 	parseNonNegativeInt,
 } from "./settings";
+
+export const MAX_TRANSLATABLE_BLOCKS = 240;
+
+function looksLikeJsonPayload(input: string): boolean {
+	const trimmed = input.trim();
+	if (!trimmed) return false;
+	if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("```")) {
+		return true;
+	}
+	if (/"(?:tldr|points|tags|score|title_zh|subscores|verdict|entities|content_type)"\s*:/i.test(trimmed)) {
+		return true;
+	}
+	return false;
+}
+
+export function normalizeAiTldr(rawTldr: unknown, rawCompletionText?: string): string {
+	if (typeof rawTldr === "string") {
+		const trimmed = rawTldr.trim();
+		if (trimmed && !looksLikeJsonPayload(trimmed)) {
+			return trimmed;
+		}
+	}
+	if (typeof rawCompletionText === "string") {
+		const trimmedText = rawCompletionText.trim();
+		if (trimmedText && !looksLikeJsonPayload(trimmedText)) {
+			return trimmedText.slice(0, 300);
+		}
+	}
+	return "";
+}
+
+export function cleanAiPoint(raw: string): string {
+	let s = raw.trim();
+	if (!s) return "";
+	for (let i = 0; i < 3; i++) {
+		const next = s.replace(/^(?:[-*•·▪▸–—]\s+|\d+[.)、]\s+)/u, "").trim();
+		if (next === s) break;
+		s = next;
+	}
+	// Collapse accidental empty ****
+	s = s.replace(/\*{4,}/g, "").trim();
+	const boldMatches = s.match(/\*\*/g);
+	if (boldMatches && boldMatches.length % 2 === 1) {
+		if (/\*\*\s*$/.test(s)) {
+			s = s.replace(/\*\*\s*$/, "").trim();
+		} else if (/^\s*\*\*/.test(s)) {
+			s = s.replace(/^\s*\*\*/, "").trim();
+		} else {
+			const lastIdx = s.lastIndexOf("**");
+			if (lastIdx !== -1) {
+				s = `${s.slice(0, lastIdx)}${s.slice(lastIdx + 2)}`.trim();
+			}
+		}
+	}
+	return s;
+}
+
+export function normalizeAiPoints(rawPoints: unknown, maxPoints = 4): string[] {
+	if (!Array.isArray(rawPoints)) return [];
+	const cleaned = rawPoints.map((p) => cleanAiPoint(String(p))).filter(Boolean);
+	return Array.from(new Set(cleaned)).slice(0, maxPoints);
+}
 
 interface ChatMessage {
 	role: "system" | "user" | "assistant";
@@ -1157,9 +1220,7 @@ export async function summarizeArticleContent(
 	}
 
 	const maxPoints = mode === "deep" ? 5 : 4;
-	const points = Array.isArray(parsed.points)
-		? Array.from(new Set(parsed.points.map((p) => String(p).trim()).filter(Boolean))).slice(0, maxPoints)
-		: [];
+	const points = normalizeAiPoints(parsed.points, maxPoints);
 	const tags = Array.isArray(parsed.tags)
 		? Array.from(new Set(parsed.tags.map((t) => String(t).trim()).filter(Boolean))).slice(0, 4)
 		: [];
@@ -1170,8 +1231,7 @@ export async function summarizeArticleContent(
 		typeof parsed.title_zh === "string" && parsed.title_zh.trim() && parsed.title_zh.trim() !== article.title.trim()
 			? parsed.title_zh.trim()
 			: null;
-	const tldr =
-		typeof parsed.tldr === "string" && parsed.tldr.trim() ? parsed.tldr.trim() : text.slice(0, 300);
+	const tldr = normalizeAiTldr(parsed.tldr, text);
 	const contentType = normalizeContentType(parsed.content_type);
 	const verdict =
 		typeof parsed.verdict === "string" && parsed.verdict.trim() ? parsed.verdict.trim().slice(0, 240) : undefined;
@@ -1295,8 +1355,8 @@ export async function enrichArticleWithAi(
 			options.preloadedHtml !== undefined
 				? options.preloadedHtml
 				: article.content_r2_key
-					? (await (await env.BUCKET.get(article.content_r2_key))?.text()) || `<p>${article.excerpt}</p>`
-					: `<p>${article.excerpt}</p>`;
+					? (await (await env.BUCKET.get(article.content_r2_key))?.text()) || `<p>${escapeHtmlText(article.excerpt)}</p>`
+					: `<p>${escapeHtmlText(article.excerpt)}</p>`;
 
 		const wordCount = countEffectiveWords(contentHtml);
 		const nowSec = Math.floor(Date.now() / 1000);
@@ -1453,7 +1513,7 @@ export async function enrichArticleIfEligible(
 	}
 
 	const obj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
-	const contentHtml = obj ? await obj.text() : `<p>${article.excerpt}</p>`;
+	const contentHtml = obj ? await obj.text() : `<p>${escapeHtmlText(article.excerpt)}</p>`;
 	const wordCount = countEffectiveWords(contentHtml);
 	const minWords = parseNonNegativeInt(settings.ai_min_words, DEFAULT_AI_MIN_WORDS, 20_000);
 
@@ -1627,7 +1687,7 @@ export async function translateArticleBilingual(
 	const targetLanguage = settings.target_language || "zh-CN";
 
 	const article = await env.DB.prepare(
-		"SELECT id, feed_id, title, content_r2_key, translation_r2_key, excerpt FROM articles WHERE id = ?",
+		"SELECT id, feed_id, title, content_r2_key, translation_r2_key, excerpt, canonical_article_id FROM articles WHERE id = ?",
 	)
 		.bind(articleId)
 		.first<{
@@ -1637,6 +1697,7 @@ export async function translateArticleBilingual(
 			content_r2_key: string | null;
 			translation_r2_key: string | null;
 			excerpt: string;
+			canonical_article_id: string | null;
 		}>();
 
 	if (!article) throw new Error(`Article ${articleId} not found`);
@@ -1655,16 +1716,25 @@ export async function translateArticleBilingual(
 		}
 	}
 
-	const contentObj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
-	const html = contentObj ? await contentObj.text() : `<p>${article.excerpt}</p>`;
+	let effectiveContentR2Key = article.content_r2_key;
+	if (!effectiveContentR2Key && article.canonical_article_id) {
+		const canonical = await env.DB.prepare("SELECT content_r2_key FROM articles WHERE id = ?")
+			.bind(article.canonical_article_id)
+			.first<{ content_r2_key: string | null }>();
+		effectiveContentR2Key = canonical?.content_r2_key ?? null;
+	}
+
+	const contentObj = effectiveContentR2Key ? await env.BUCKET.get(effectiveContentR2Key) : null;
+	const html = contentObj ? await contentObj.text() : `<p>${escapeHtmlText(article.excerpt)}</p>`;
 
 	const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
 	const doc = document as unknown as DomDocumentLike;
 	normalizeArticleDocument(doc, { articleTitle: article.title });
 	const allBlocks = indexTranslatableBlocks(doc);
-	const translatable = allBlocks
-		.filter((block) => needsBlockTranslation(block.plainText, targetLanguage))
-		.slice(0, 160);
+	const translatableBlocks = allBlocks.filter((block) => needsBlockTranslation(block.plainText, targetLanguage));
+	const totalBlocks = translatableBlocks.length;
+	const truncated = totalBlocks > MAX_TRANSLATABLE_BLOCKS;
+	const translatable = translatableBlocks.slice(0, MAX_TRANSLATABLE_BLOCKS);
 
 	if (translatable.length === 0) {
 		const emptyTranslation: ArticleTranslation = {
@@ -1674,6 +1744,8 @@ export async function translateArticleBilingual(
 			translated_at: Math.floor(Date.now() / 1000),
 			blocks: {},
 			segments: [],
+			total_blocks: 0,
+			truncated: false,
 		};
 		return emptyTranslation;
 	}
@@ -1736,7 +1808,7 @@ Rules:
 			}
 		}
 
-		if (Object.keys(mapLookup).length === 0 && arrayFallback.length === 0) {
+		if (!parsed && Object.keys(mapLookup).length === 0 && arrayFallback.length === 0) {
 			arrayFallback = text
 				.split(/\n{2,}/)
 				.map((s) => s.replace(/^\[?b\d+\]?\s*[:：]?\s*/i, "").trim())
@@ -1745,10 +1817,12 @@ Rules:
 
 		for (let i = 0; i < batch.length; i++) {
 			const block = batch[i];
-			const rawTranslated = mapLookup[block.id] || arrayFallback[i] || "";
-			const hydrated = rawTranslated
-				? hydrateTranslatedInline(rawTranslated, block.inlineMap)
-				: hydrateTranslatedInline(block.hasInlineMarkup ? block.taggedText : block.plainText, block.inlineMap);
+			const rawTranslated = (mapLookup[block.id] || arrayFallback[i] || "").trim();
+			completed++;
+			if (!rawTranslated) {
+				continue;
+			}
+			const hydrated = hydrateTranslatedInline(rawTranslated, block.inlineMap);
 
 			blocksMap[block.id] = hydrated;
 			const segment: TranslationSegment = {
@@ -1758,7 +1832,6 @@ Rules:
 				translated: hydrated,
 			};
 			segments.push(segment);
-			completed++;
 			if (options.onSegment) {
 				await options.onSegment(segment, completed - 1, translatable.length);
 			}
@@ -1772,6 +1845,8 @@ Rules:
 		translated_at: Math.floor(Date.now() / 1000),
 		blocks: blocksMap,
 		segments,
+		total_blocks: totalBlocks,
+		truncated,
 	};
 
 	const translationKey = `articles/${article.feed_id}/${article.id}/translation-${targetLanguage}.json`;
