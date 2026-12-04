@@ -70,6 +70,72 @@ export interface FulltextResult {
 	html: string;
 	status: FulltextStatus;
 	title?: string;
+	byline?: string | null;
+	dir?: string | null;
+}
+
+function parseCharsetFromContentType(contentType: string): string | null {
+	const match = /charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;,]+))/i.exec(contentType);
+	const raw = (match?.[1] || match?.[2] || match?.[3] || "").trim();
+	return raw || null;
+}
+
+function sniffCharsetFromHtmlPrefix(bytes: Uint8Array): string | null {
+	if (bytes.length === 0) return null;
+	// Check BOM first
+	if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+		return "utf-8";
+	}
+	if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+		return "utf-16le";
+	}
+	if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+		return "utf-16be";
+	}
+
+	const headBytes = bytes.subarray(0, Math.min(bytes.length, 4096));
+	let headAscii = "";
+	for (let i = 0; i < headBytes.length; i++) {
+		headAscii += String.fromCharCode(headBytes[i]);
+	}
+
+	// Matches <meta charset="gbk"> and <meta http-equiv="Content-Type" content="text/html; charset=gb2312">
+	const metaRe = /<meta\b[^>]*>/gi;
+	for (const match of headAscii.matchAll(metaRe)) {
+		const tag = match[0];
+		const directCharset = /\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>;/]+))/i.exec(tag);
+		if (directCharset) {
+			const candidate = (directCharset[1] || directCharset[2] || directCharset[3] || "").trim();
+			if (candidate) return candidate;
+		}
+		if (/\bhttp-equiv\s*=\s*(?:"content-type"|'content-type'|content-type)\b/i.test(tag)) {
+			const contentAttr = /\bcontent\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+			const contentVal = contentAttr?.[1] || contentAttr?.[2] || "";
+			const fromHttpEquiv = parseCharsetFromContentType(contentVal);
+			if (fromHttpEquiv) return fromHttpEquiv;
+		}
+	}
+	return null;
+}
+
+/**
+ * Decodes an HTML response ArrayBuffer using charset sniffed from the HTTP
+ * `Content-Type` header and/or initial `<meta charset>` / `http-equiv="content-type"`,
+ * falling back cleanly to UTF-8.
+ */
+export function decodeHtmlResponse(buffer: ArrayBuffer, contentTypeHeader = ""): string {
+	const bytes = new Uint8Array(buffer);
+	if (bytes.byteLength === 0) return "";
+
+	const headerCharset = parseCharsetFromContentType(contentTypeHeader);
+	const metaCharset = headerCharset ? null : sniffCharsetFromHtmlPrefix(bytes);
+	const chosen = (headerCharset || metaCharset || "utf-8").trim().toLowerCase();
+
+	try {
+		return new TextDecoder(chosen).decode(bytes);
+	} catch {
+		return new TextDecoder("utf-8").decode(bytes);
+	}
 }
 
 function countHtmlImages(html: string): number {
@@ -122,7 +188,8 @@ function applyBaseHref(document: ReturnType<typeof parseHTML>["document"], final
 
 /**
  * Lightweight pre-pass before `@mozilla/readability` runs:
- * rescues `<noscript>` images and promotes lazy-load attributes (WeChat `data-src`,
+ * unlocks hidden WeChat `#js_content` / `.rich_media_content` containers,
+ * rescues `<noscript>` images, and promotes lazy-load attributes (WeChat `data-src`,
  * Jianshu `data-original-src`, Zhihu `data-actualsrc`, UEditor `_src`, etc.) so
  * Readability preserves them instead of stripping `<noscript>` or missing non-extension URLs.
  */
@@ -131,6 +198,24 @@ export function preNormalizeLazyImagesForReadability(
 ): void {
 	const root = document.body || document.documentElement;
 	if (!root) return;
+
+	// Unlock WeChat Official Account content containers that ship with visibility:hidden / opacity:0
+	for (const wxEl of queryElements(root, "#js_content, .rich_media_content")) {
+		wxEl.removeAttribute("hidden");
+		const style = wxEl.getAttribute("style");
+		if (style) {
+			const cleaned = style
+				.replace(/(?:^|;)\s*visibility\s*:\s*hidden\s*(?:!important)?\s*(?=;|$)/gi, "")
+				.replace(/(?:^|;)\s*opacity\s*:\s*0+(?:\.0+)?\s*(?:!important)?\s*(?=;|$)/gi, "")
+				.replace(/^\s*;+\s*|\s*;+\s*$/g, "")
+				.trim();
+			if (cleaned) {
+				wxEl.setAttribute("style", cleaned);
+			} else {
+				wxEl.removeAttribute("style");
+			}
+		}
+	}
 
 	for (const noscript of queryElements(root, "noscript")) {
 		const parent = noscript.parentNode as DomElementLike | null;
@@ -176,6 +261,8 @@ interface ExtractedFulltextPayload {
 	html: string;
 	finalUrl: string;
 	canonicalLink: string | null;
+	byline?: string | null;
+	dir?: string | null;
 }
 
 function extractCanonicalLinkFromDocument(
@@ -239,7 +326,7 @@ async function extractViaFetch(
 		return null;
 	}
 
-	const rawHtml = await res.text();
+	const rawHtml = decodeHtmlResponse(await res.arrayBuffer(), contentType);
 	if (!rawHtml || rawHtml.length < 200) return null;
 
 	const finalUrl = res.url && isSafeHttpUrl(res.url) ? res.url : url;
@@ -249,7 +336,10 @@ async function extractViaFetch(
 	applyBaseHref(document, finalUrl);
 	preNormalizeLazyImagesForReadability(document);
 
-	const reader = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0]);
+	const reader = new Readability(
+		document as unknown as ConstructorParameters<typeof Readability>[0],
+		{ keepClasses: true },
+	);
 	const parsed = reader.parse();
 	if (!parsed?.content) return null;
 
@@ -259,7 +349,9 @@ async function extractViaFetch(
 	});
 	const plain = htmlToPlainText(cleaned);
 	if (isBlockedOrErrorPage(plain, parsed.title || document.title)) return null;
-	return plain.length >= 180 ? { html: cleaned, finalUrl, canonicalLink } : null;
+	const byline = parsed.byline?.trim() || null;
+	const dir = parsed.dir?.trim() || null;
+	return plain.length >= 180 ? { html: cleaned, finalUrl, canonicalLink, byline, dir } : null;
 }
 
 /**
@@ -288,7 +380,10 @@ async function extractViaBrowserRun(
 			const canonicalLink = extractCanonicalLinkFromDocument(document, finalUrl);
 			applyBaseHref(document, finalUrl);
 			preNormalizeLazyImagesForReadability(document);
-			const reader = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0]);
+			const reader = new Readability(
+				document as unknown as ConstructorParameters<typeof Readability>[0],
+				{ keepClasses: true },
+			);
 			const parsed = reader.parse();
 			// Never fall back to raw full-page HTML (nav/sidebar/footer); at most fall back to <article>/<main>
 			const fallbackMain = !parsed?.content ? document.querySelector("article, main")?.innerHTML || null : null;
@@ -300,7 +395,9 @@ async function extractViaBrowserRun(
 			});
 			const plain = htmlToPlainText(cleaned);
 			if (!isBlockedOrErrorPage(plain, parsed?.title || document.title) && plain.length >= 150) {
-				return { html: cleaned, finalUrl, canonicalLink };
+				const byline = parsed?.byline?.trim() || null;
+				const dir = parsed?.dir?.trim() || null;
+				return { html: cleaned, finalUrl, canonicalLink, byline, dir };
 			}
 		}
 	} catch (err) {
@@ -324,6 +421,8 @@ export async function extractFulltextForArticle(
 	status: FulltextStatus;
 	updated: boolean;
 	excerpt?: string;
+	byline?: string | null;
+	dir?: string | null;
 	foldedAsDuplicate?: boolean;
 	canonicalArticleId?: string | null;
 }> {
@@ -448,5 +547,13 @@ export async function extractFulltextForArticle(
 		);
 	}
 
-	return { status: newStatus, updated: true, excerpt, foldedAsDuplicate, canonicalArticleId };
+	return {
+		status: newStatus,
+		updated: true,
+		excerpt,
+		byline: extracted.byline ?? null,
+		dir: extracted.dir ?? null,
+		foldedAsDuplicate,
+		canonicalArticleId,
+	};
 }

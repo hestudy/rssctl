@@ -86,6 +86,158 @@ function resolveUrl(
 	}
 }
 
+function isSafeMailtoHref(href: string): boolean {
+	if (!/^mailto:/i.test(href)) return false;
+	if (/[\u0000-\u001f\u007f]/.test(href)) return false;
+	const rest = href.slice("mailto:".length).trim();
+	if (!rest) return false;
+	try {
+		const parsed = new URL(href);
+		return parsed.protocol === "mailto:";
+	} catch {
+		return false;
+	}
+}
+
+function isSafeFragmentHref(href: string): boolean {
+	return href.startsWith("#") && !/[\u0000-\u001f\u007f\s"'<>]/.test(href);
+}
+
+function isDangerousUriValue(value: string): boolean {
+	const compact = decodeUrlEntities(value)
+		.replace(/[\u0000-\u0020\u007f]+/g, "")
+		.toLowerCase();
+	return (
+		compact.startsWith("javascript:") ||
+		compact.startsWith("vbscript:") ||
+		compact.startsWith("data:text/html")
+	);
+}
+
+function isSafeScopedId(id: string): boolean {
+	const trimmed = id.trim();
+	return /^cf-(?:anchor|h|svg)-[^\s"'<>]+$/i.test(trimmed);
+}
+
+const TRAILING_ADDRESS_OR_COPYRIGHT_RE =
+	/(?:©|&copy;|copyright\b|\ball\s+rights\s+reserved\b|\b(?:street|st\.|avenue|ave\.|boulevard|blvd\.|road|rd\.|suite|ste\.|pmb|p\.?o\.?\s*box)\b.*\b\d{4,6}\b|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b|sent\s+to\s+[^\s@]+@[^\s@]+|mailing\s+address|privacy\s+policy|terms\s+of\s+(?:service|use))/i;
+
+const NEWSLETTER_FOOTER_LINK_RE =
+	/(?:unsubscribe|manage\s+(?:your\s+)?(?:subscription|preferences|email)|update\s+(?:your\s+)?(?:preferences|subscription)|email\s+preferences|view\s+(?:this\s+(?:post|email)\s+)?(?:on\s+the\s+web|in\s+(?:your\s+)?browser)|退订|取消订阅)/i;
+
+function stripTrailingNewsletterFooterDom(body: {
+	children: ArrayLike<unknown>;
+}): void {
+	type Elem = {
+		tagName: string;
+		textContent: string | null;
+		children: ArrayLike<Elem>;
+		querySelector(sel: string): Elem | null;
+		remove(): void;
+	};
+
+	let container = body as { children: ArrayLike<Elem> };
+	// Descend into a single outer wrapper (e.g. <div> or <article>) if present
+	for (let depth = 0; depth < 3; depth++) {
+		const kids = Array.from(container.children);
+		if (kids.length !== 1) break;
+		const only = kids[0];
+		const tag = (only.tagName || "").toLowerCase();
+		if (tag === "div" || tag === "section" || tag === "article" || tag === "main") {
+			container = only;
+		} else {
+			break;
+		}
+	}
+
+	const children = Array.from(container.children);
+	if (children.length < 2) return;
+
+	const hasDisqualifyingStructure = (el: Elem): boolean =>
+		Boolean(el.querySelector("h1, h2, h3, pre, article, main, blockquote, video, audio"));
+
+	const isStrongFooterBlock = (el: Elem): boolean => {
+		const tag = (el.tagName || "").toLowerCase();
+		if (tag === "hr") return false;
+		if (hasDisqualifyingStructure(el)) return false;
+		const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+		if (!text || text.length > 420) return false;
+		if (!NEWSLETTER_BOILERPLATE_RE.test(text)) return false;
+		// For container blocks, ensure we don't strip a multi-paragraph body wrapper unless it is a compact footer
+		if (tag === "div" || tag === "section") {
+			const subKids = Array.from(el.children);
+			if (subKids.length > 6) return false;
+			if (text.length > 360 && !NEWSLETTER_FOOTER_LINK_RE.test(text)) return false;
+		}
+		return true;
+	};
+
+	const isAuxiliaryFooterBlock = (el: Elem): boolean => {
+		const tag = (el.tagName || "").toLowerCase();
+		if (tag === "hr") return false;
+		if (hasDisqualifyingStructure(el)) return false;
+		const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+		if (!text || text.length > 220) return false;
+		return TRAILING_ADDRESS_OR_COPYRIGHT_RE.test(text);
+	};
+
+	const toRemove: Elem[] = [];
+	const pendingAux: Elem[] = [];
+	let matchedStrongFooter = false;
+
+	for (let i = children.length - 1; i >= 0; i--) {
+		// Always leave at least one substantive leading block intact
+		if (i === 0) break;
+		const el = children[i];
+		const tag = (el.tagName || "").toLowerCase();
+
+		if (tag === "hr") {
+			if (matchedStrongFooter) {
+				toRemove.push(el);
+			} else {
+				pendingAux.push(el);
+			}
+			continue;
+		}
+
+		if (isStrongFooterBlock(el)) {
+			matchedStrongFooter = true;
+			if (pendingAux.length > 0) {
+				toRemove.push(...pendingAux);
+				pendingAux.length = 0;
+			}
+			toRemove.push(el);
+			continue;
+		}
+
+		if (isAuxiliaryFooterBlock(el)) {
+			if (matchedStrongFooter) {
+				toRemove.push(el);
+			} else {
+				pendingAux.push(el);
+			}
+			continue;
+		}
+
+		break;
+	}
+
+	if (!matchedStrongFooter || toRemove.length === 0) return;
+
+	// Final safety check: ensure remaining siblings still contain meaningful content
+	const removedSet = new Set(toRemove);
+	const remainingMeaningful = children.some((el) => {
+		if (removedSet.has(el)) return false;
+		const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+		return text.length > 0 || Boolean(el.querySelector("img, svg, pre, table, video, audio, math"));
+	});
+	if (!remainingMeaningful) return;
+
+	for (const el of toRemove) {
+		el.remove();
+	}
+}
+
 export interface SanitizeOptions {
 	baseUrl?: string | null;
 	imageProxySecret?: string;
@@ -94,56 +246,102 @@ export interface SanitizeOptions {
 }
 
 /**
- * Two-stage HTML sanitizer:
- * 1. Structural DOM normalization via `linkedom` (unwraps newsletter layout tables,
- *    rescues `<noscript>` / lazy images, collapses code-highlight tables, strips polluting
- *    classes & legacy presentation attributes, converts safe iframes to embed cards).
- * 2. Streaming security & URL-rewrite pass via Cloudflare's native `HTMLRewriter`
- *    (strips scripts/event handlers, resolves relative URLs, strips tracking pixels,
- *    and optionally signs images through `/api/image-proxy` when a secret is explicitly passed).
+ * Stage 2 streaming security & URL-rewrite pass via Cloudflare `HTMLRewriter`.
+ * Exported so tests can verify the coordination contract with `article-dom.ts` directly.
  */
-export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {}): Promise<string> {
-	if (!rawHtml || !rawHtml.trim()) return "";
-
-	const { baseUrl, imageProxySecret, proxySecret, articleTitle } = options;
+export async function applySecurityRewriter(html: string, options: SanitizeOptions = {}): Promise<string> {
+	if (!html || !html.trim()) return "";
+	const { baseUrl, imageProxySecret, proxySecret } = options;
 	const effectiveProxySecret = imageProxySecret || proxySecret;
 
-	let preNormalized = rawHtml;
-	try {
-		const { document } = parseHTML(`<!DOCTYPE html><html><body>${rawHtml}</body></html>`);
-		normalizeArticleDocument(document as unknown as DomDocumentLike, { articleTitle, baseUrl });
-		preNormalized = document.body?.innerHTML || rawHtml;
-	} catch {
-		preNormalized = rawHtml;
-	}
-
 	const rewriter = new HTMLRewriter()
-		.on("script, style, iframe, object, embed, form, input, button, textarea, select, meta, link, base, noscript", {
-			element(el) {
-				el.remove();
+		.on(
+			"script, style, iframe, object, embed, form, input, button, textarea, select, meta, link, base, noscript, foreignobject",
+			{
+				element(el) {
+					el.remove();
+				},
 			},
-		})
+		)
 		.on("*", {
 			element(el) {
+				const tag = el.tagName.toLowerCase();
 				const attrsToRemove: string[] = [];
+				const attrsToSet: Array<[string, string]> = [];
 				for (const [name, value] of el.attributes) {
 					const lower = name.toLowerCase();
 					if (
 						lower.startsWith("on") ||
 						lower === "style" ||
 						lower === "srcdoc" ||
-						lower === "formaction" ||
-						lower === "xmlns"
+						lower === "formaction"
 					) {
 						attrsToRemove.push(name);
 						continue;
 					}
-					if ((lower === "href" || lower === "src" || lower === "xlink:href") && /^\s*javascript:/i.test(value)) {
-						attrsToRemove.push(name);
+					if (lower === "xmlns") {
+						const trimmedNs = value.trim();
+						const isAllowedNs =
+							(tag === "svg" && trimmedNs === "http://www.w3.org/2000/svg") ||
+							(tag === "math" && trimmedNs === "http://www.w3.org/1998/Math/MathML");
+						if (!isAllowedNs) {
+							attrsToRemove.push(name);
+						}
+						continue;
+					}
+					if (lower === "id") {
+						if (!isSafeScopedId(value)) {
+							attrsToRemove.push(name);
+						}
+						continue;
+					}
+					if (lower === "dir") {
+						const dirVal = value.trim().toLowerCase();
+						if (dirVal !== "ltr" && dirVal !== "rtl" && dirVal !== "auto") {
+							attrsToRemove.push(name);
+						}
+						continue;
+					}
+					if (lower === "lang") {
+						if (!/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(value.trim())) {
+							attrsToRemove.push(name);
+						}
+						continue;
+					}
+					if (lower === "data-align") {
+						const alignVal = value.trim().toLowerCase();
+						if ((tag !== "td" && tag !== "th") || (alignVal !== "left" && alignVal !== "center" && alignVal !== "right")) {
+							attrsToRemove.push(name);
+						}
+						continue;
+					}
+					if (lower === "data-thumb") {
+						const resolvedThumb = resolveUrl(value, baseUrl);
+						if (!resolvedThumb) {
+							attrsToRemove.push(name);
+						} else if (resolvedThumb !== value) {
+							attrsToSet.push([name, resolvedThumb]);
+						}
+						continue;
+					}
+					if (lower === "href" || lower === "src" || lower === "xlink:href" || lower === "action") {
+						if (isDangerousUriValue(value)) {
+							attrsToRemove.push(name);
+							continue;
+						}
+						// On non-<a> elements (e.g. SVG <use>), only allow safe in-document fragment refs
+						if (tag !== "a" && (lower === "href" || lower === "xlink:href")) {
+							if (!isSafeFragmentHref(decodeUrlEntities(value).trim())) {
+								attrsToRemove.push(name);
+							}
+						}
 					}
 				}
 				for (const attr of attrsToRemove) {
 					el.removeAttribute(attr);
+				}
+				for (const [attr, val] of attrsToSet) {
+					el.setAttribute(attr, val);
 				}
 			},
 		})
@@ -151,7 +349,31 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 			element(el) {
 				const href = el.getAttribute("href");
 				if (!href) return;
-				const resolved = resolveUrl(href, baseUrl);
+				const trimmed = decodeUrlEntities(href).trim();
+				if (!trimmed) {
+					el.removeAttribute("href");
+					return;
+				}
+				if (trimmed.startsWith("#")) {
+					if (isSafeFragmentHref(trimmed)) {
+						el.setAttribute("href", trimmed);
+						el.removeAttribute("target");
+						el.removeAttribute("rel");
+					} else {
+						el.removeAttribute("href");
+					}
+					return;
+				}
+				if (/^mailto:/i.test(trimmed)) {
+					if (isSafeMailtoHref(trimmed)) {
+						el.setAttribute("href", trimmed);
+						el.removeAttribute("target");
+					} else {
+						el.removeAttribute("href");
+					}
+					return;
+				}
+				const resolved = resolveUrl(trimmed, baseUrl);
 				if (!resolved) {
 					el.removeAttribute("href");
 					return;
@@ -216,9 +438,7 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 				const poster = el.getAttribute("poster");
 				if (poster) {
 					const resolvedPoster = resolveUrl(poster, baseUrl);
-					if (resolvedPoster && !/^data:image\//i.test(resolvedPoster)) {
-						el.setAttribute("poster", resolvedPoster);
-					} else if (resolvedPoster) {
+					if (resolvedPoster) {
 						el.setAttribute("poster", resolvedPoster);
 					} else {
 						el.removeAttribute("poster");
@@ -230,9 +450,33 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 					if (resolvedSrc) el.setAttribute("src", resolvedSrc);
 					else el.removeAttribute("src");
 				}
+				if (!el.hasAttribute("controls")) {
+					el.setAttribute("controls", "");
+				}
+				if (!el.getAttribute("preload")) {
+					el.setAttribute("preload", "metadata");
+				}
+				el.removeAttribute("autoplay");
 			},
 		})
-		.on("audio, source", {
+		.on("audio", {
+			element(el) {
+				const src = el.getAttribute("src");
+				if (src) {
+					const resolvedSrc = resolveUrl(src, baseUrl);
+					if (resolvedSrc) el.setAttribute("src", resolvedSrc);
+					else el.removeAttribute("src");
+				}
+				if (!el.hasAttribute("controls")) {
+					el.setAttribute("controls", "");
+				}
+				if (!el.getAttribute("preload")) {
+					el.setAttribute("preload", "metadata");
+				}
+				el.removeAttribute("autoplay");
+			},
+		})
+		.on("source", {
 			element(el) {
 				const src = el.getAttribute("src");
 				if (src) {
@@ -244,9 +488,38 @@ export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {
 		});
 
 	const transformed = rewriter.transform(
-		new Response(preNormalized, { headers: { "content-type": "text/html; charset=utf-8" } }),
+		new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } }),
 	);
 	return transformed.text();
+}
+
+/**
+ * Two-stage HTML sanitizer:
+ * 1. Structural DOM normalization via `linkedom` (unwraps newsletter layout tables,
+ *    rescues `<noscript>` / lazy images, collapses code-highlight tables, strips polluting
+ *    classes & legacy presentation attributes, converts safe iframes to embed cards).
+ * 2. Streaming security & URL-rewrite pass via Cloudflare's native `HTMLRewriter`
+ *    (strips scripts/event handlers, resolves relative URLs, strips tracking pixels,
+ *    and optionally signs images through `/api/image-proxy` when a secret is explicitly passed).
+ */
+export async function sanitizeHtml(rawHtml: string, options: SanitizeOptions = {}): Promise<string> {
+	if (!rawHtml || !rawHtml.trim()) return "";
+
+	const { baseUrl, articleTitle } = options;
+
+	let preNormalized = rawHtml;
+	try {
+		const { document } = parseHTML(`<!DOCTYPE html><html><body>${rawHtml}</body></html>`);
+		normalizeArticleDocument(document as unknown as DomDocumentLike, { articleTitle, baseUrl });
+		if (document.body) {
+			stripTrailingNewsletterFooterDom(document.body);
+		}
+		preNormalized = document.body?.innerHTML || rawHtml;
+	} catch {
+		preNormalized = rawHtml;
+	}
+
+	return applySecurityRewriter(preNormalized, options);
 }
 
 export function htmlToPlainText(html: string): string {

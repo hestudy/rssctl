@@ -1,4 +1,7 @@
+import { Readability } from "@mozilla/readability";
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { parseHTML } from "linkedom";
+import type { Attachment } from "postal-mime";
 import { describe, expect, it } from "vitest";
 import app from "../src/worker/app";
 import {
@@ -8,6 +11,11 @@ import {
 	verifyCidSignature,
 	verifyImageProxySignature,
 } from "../src/worker/services/crypto";
+import { resolveInlineCidImages } from "../src/worker/services/email-ingest";
+import {
+	decodeHtmlResponse,
+	preNormalizeLazyImagesForReadability,
+} from "../src/worker/services/fulltext";
 import {
 	buildR2ImageCacheKey,
 	CHROME_IMAGE_USER_AGENT,
@@ -15,6 +23,7 @@ import {
 	fetchUpstreamImage,
 	getRefererCandidates,
 	hasExpiringImageUrls,
+	IMAGE_NEGATIVE_CACHE_CONTROL,
 	mirrorArticleImagesToR2,
 	normalizeImageTargetUrl,
 	resolveDisplayIconUrl,
@@ -22,6 +31,7 @@ import {
 	sha256Hex,
 	sniffImageMimeType,
 } from "../src/worker/services/image-proxy";
+import { applySecurityRewriter, sanitizeHtml } from "../src/worker/services/sanitizer";
 
 const TINY_PNG = new Uint8Array([
 	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -424,5 +434,298 @@ describe("Routes: /api/image-proxy, /api/cid-image, R2 cache/pinning & resolveDi
 		expect(parsed.pathname).toBe("/api/image-proxy");
 		expect(parsed.searchParams.get("url")).toBe("https://sspai.com/favicon.ico");
 		expect(parsed.searchParams.get("sig")).toBeTruthy();
+	});
+
+	it("returns short negative cache headers for missing CID 404 responses", async () => {
+		const secret = "cid-neg-cache-secret";
+		const testEnv = { ...env, IMAGE_PROXY_SECRET: secret };
+		const missingKey = "articles/feed-1/art-missing/cid/not-found.png";
+		const signedCid = await signCidImagePath(missingKey, secret);
+		const ctx = createExecutionContext();
+		const res = await app.fetch(new Request(`https://reader.hestudy.org${signedCid}`), testEnv, ctx);
+		await waitOnExecutionContext(ctx);
+		expect(res.status).toBe(404);
+		expect(res.headers.get("Cache-Control")).toBe(IMAGE_NEGATIVE_CACHE_CONTROL);
+	});
+});
+
+describe("Wave 1 optimizations: SVG 512B sniffing, CN referers, retry expansion & mirror cap", () => {
+	it("sniffs SVGs with >64B XML declarations and Figma/Illustrator comments across chunked streams", async () => {
+		const illustratorComment =
+			'<?xml version="1.0" encoding="UTF-8"?>\n' +
+			"<!-- Generator: Adobe Illustrator 28.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->\n" +
+			"<!-- Created with Figma Design System Export Pipeline v4.2 - padded metadata comment beyond 180 bytes -->\n" +
+			'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><rect width="120" height="40"/></svg>';
+		const fullBytes = new TextEncoder().encode(illustratorComment);
+
+		// Stream in tiny 32-byte chunks so a 64-byte pre-read would have failed with 415
+		const chunkedStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (let offset = 0; offset < fullBytes.byteLength; offset += 32) {
+					controller.enqueue(fullBytes.subarray(offset, Math.min(offset + 32, fullBytes.byteLength)));
+				}
+				controller.close();
+			},
+		});
+
+		const mockFetch: typeof fetch = async () =>
+			new Response(chunkedStream, {
+				status: 200,
+				headers: { "content-type": "application/octet-stream" },
+			});
+
+		const res = await fetchUpstreamImage("https://cdn.example.com/diagram.svg", { fetchImpl: mockFetch });
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.contentType).toBe("image/svg+xml");
+			const bodyText = await new Response(res.body).text();
+			expect(bodyText).toBe(illustratorComment);
+		}
+	});
+
+	it("supports CN anti-hotlink Referer rules and preserves 3rd refOrigin candidate", () => {
+		expect(getRefererCandidates("https://p3-juejin.byteimg.com/tos-cn-i-k3u1fbpfcp/pic.png")).toEqual([
+			null,
+			"https://juejin.cn/",
+		]);
+		expect(
+			getRefererCandidates("https://p3-juejin.byteimg.com/tos-cn-i-k3u1fbpfcp/pic.png", "https://blog.custom.cn"),
+		).toEqual([null, "https://juejin.cn/", "https://blog.custom.cn/"]);
+		expect(getRefererCandidates("https://p3.pstatp.com/large/abc")).toEqual([null, "https://www.toutiao.com/"]);
+		expect(getRefererCandidates("https://cdn.nlark.com/yuque/0/2026/png/1.png")).toEqual([
+			null,
+			"https://www.yuque.com/",
+		]);
+		expect(getRefererCandidates("https://sns-webpic-qc.xhscdn.com/abc.jpg")).toEqual([
+			"https://www.xiaohongshu.com/",
+			null,
+		]);
+		expect(getRefererCandidates("https://nimg.ws.126.net/pic.jpg")).toEqual(["https://www.163.com/", null]);
+		expect(getRefererCandidates("https://img.36krcdn.com/pic.jpg", "https://36kr.com/p/123")).toEqual([
+			null,
+			"https://36kr.com/",
+			"https://36kr.com/p/123/",
+		]);
+		// Domain rule + distinct refOrigin retains all 3 candidates instead of slicing to 2
+		expect(
+			getRefererCandidates("https://mmbiz.qpic.cn/mmbiz_jpg/x/640", "https://mirror.example.org"),
+		).toEqual([null, "https://mp.weixin.qq.com/", "https://mirror.example.org/"]);
+	});
+
+	it("retries alternate Referers on 418, 404, and 200 text/html anti-hotlink responses", async () => {
+		const seenReferers: Array<string | null> = [];
+		const mockFetch: typeof fetch = async (_input, init) => {
+			const ref = new Headers(init?.headers).get("referer");
+			seenReferers.push(ref);
+			if (seenReferers.length === 1) {
+				return new Response("I'm a teapot", { status: 418 });
+			}
+			if (seenReferers.length === 2) {
+				return new Response("<!DOCTYPE html><html><body>Hotlink blocked</body></html>", {
+					status: 200,
+					headers: { "content-type": "text/html; charset=utf-8" },
+				});
+			}
+			return new Response(TINY_PNG, {
+				status: 200,
+				headers: { "content-type": "image/png" },
+			});
+		};
+
+		const res = await fetchUpstreamImage("https://cdn.nlark.com/yuque/0/2026/png/diagram.png", {
+			refOrigin: "https://docs.team.example",
+			fetchImpl: mockFetch,
+		});
+
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.contentType).toBe("image/png");
+			expect(res.attempts).toBe(3);
+			await res.body.cancel();
+		}
+		expect(seenReferers).toEqual([null, "https://www.yuque.com/", "https://docs.team.example/"]);
+
+		// Persistent 404 across all Referer candidates returns status 404 for negative caching
+		let notFoundCalls = 0;
+		const notFoundRes = await fetchUpstreamImage("https://cdn.example.com/missing-favicon.ico", {
+			refOrigin: "https://example.com",
+			fetchImpl: async () => {
+				notFoundCalls++;
+				return new Response("Not Found", { status: 404 });
+			},
+		});
+		expect(notFoundRes.ok).toBe(false);
+		expect(notFoundCalls).toBe(3);
+		if (!notFoundRes.ok) {
+			expect(notFoundRes.status).toBe(404);
+			expect(notFoundRes.upstreamStatus).toBe(404);
+		}
+	});
+
+	it("allows mirroring up to 30 default / 40 max images for image-heavy posts", async () => {
+		const imgs = Array.from(
+			{ length: 35 },
+			(_, idx) => `<img src="https://mmbiz.qpic.cn/mmbiz_png/batch-${idx}/640" />`,
+		).join("");
+		const mockFetch: typeof fetch = async () =>
+			new Response(TINY_PNG, { status: 200, headers: { "content-type": "image/png" } });
+
+		const defaultCap = await mirrorArticleImagesToR2(env, {
+			html: imgs,
+			articleUrl: "https://mp.weixin.qq.com/s/heavy",
+			fetchImpl: mockFetch,
+		});
+		expect(defaultCap.scanned).toBe(35);
+		expect(defaultCap.mirrored).toBe(30);
+
+		const maxCap = await mirrorArticleImagesToR2(env, {
+			html: imgs,
+			articleUrl: "https://mp.weixin.qq.com/s/heavy",
+			maxImages: 50,
+			fetchImpl: mockFetch,
+		});
+		expect(maxCap.mirrored + maxCap.skipped).toBe(35);
+	});
+});
+
+describe("Wave 1 backend sanitizer, fulltext & email-ingest improvements", () => {
+	it("preserves #anchor and mailto: links without target=_blank, adds video/audio controls, and strips newsletter footers", async () => {
+		const html = `
+			<p>Read the <a href="#cf-anchor-fn1" target="_blank">footnote</a>, email <a href="mailto:editor@example.com?subject=Hi" target="_blank">us</a>, or visit <a href="/post">the post</a>.</p>
+			<video autoplay poster="/thumb.jpg" src="/clip.mp4"></video>
+			<audio autoplay src="/pod.mp3"></audio>
+			<hr />
+			<p>You're receiving this email because you subscribed to Weekly Digest.</p>
+			<p><a href="https://example.com/unsub">Unsubscribe</a> | <a href="https://example.com/prefs">Manage preferences</a></p>
+			<p>548 Market Street PMB 72296, San Francisco, CA 94104</p>
+		`;
+		const clean = await sanitizeHtml(html, { baseUrl: "https://blog.example.com/articles/1" });
+
+		// In-page anchor preserved without baseUrl resolution or target="_blank"
+		expect(clean).toContain('<a href="#cf-anchor-fn1">footnote</a>');
+		// mailto preserved without target="_blank"
+		expect(clean).toContain('href="mailto:editor@example.com?subject=Hi"');
+		expect(clean).not.toMatch(/href="mailto:[^"]*"[^>]*target="_blank"/);
+		// Relative path still resolved against baseUrl with target="_blank"
+		expect(clean).toContain('href="https://blog.example.com/post"');
+		expect(clean).toMatch(/href="https:\/\/blog\.example\.com\/post"[^>]*target="_blank"/);
+		// Video & audio have controls + preload="metadata" and no autoplay
+		expect(clean).toMatch(/<video[^>]*controls=""[^>]*preload="metadata"/);
+		expect(clean).toMatch(/<audio[^>]*controls=""[^>]*preload="metadata"/);
+		expect(clean).not.toContain("autoplay");
+		// Trailing newsletter footer stripped while article body remains
+		expect(clean).toContain("Read the");
+		expect(clean).not.toContain("Unsubscribe");
+		expect(clean).not.toContain("548 Market Street");
+	});
+
+	it("preserves shared-core contract attrs/tags in HTMLRewriter while blocking XSS", async () => {
+		const normalizedBySharedCore = `
+			<h2 id="cf-h-0" dir="rtl" lang="ar">عنوان</h2>
+			<p id="cf-anchor-fn1" onclick="alert(1)" style="color:red"><span id="root" class="cf-task-checkbox" data-checked="true" aria-label="Completed"></span></p>
+			<table><tr><td data-align="right">42</td><th data-align="invalid">Bad</th></tr></table>
+			<div class="article-embed-card" data-thumb="/thumbs/yt.jpg"><img class="article-embed-thumb" src="/thumbs/yt.jpg" /></div>
+			<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi>x</mi><mo>=</mo><msup><mi>y</mi><mn>2</mn></msup></mrow></math>
+			<svg xmlns="http://www.w3.org/2000/svg" id="cf-svg-1" viewBox="0 0 100 50"><path d="M0 0 L10 10" stroke="#111" stroke-width="2" fill="none" /><use href="#cf-svg-1" /><use href="https://evil.example/x.svg#a" /><foreignObject><script>alert(1)</script></foreignObject></svg>
+		`;
+		const out = await applySecurityRewriter(normalizedBySharedCore, {
+			baseUrl: "https://example.com/a/1",
+		});
+
+		expect(out).toContain('id="cf-h-0"');
+		expect(out).toContain('id="cf-anchor-fn1"');
+		expect(out).toContain('id="cf-svg-1"');
+		expect(out).not.toContain('id="root"');
+		expect(out).toContain('dir="rtl"');
+		expect(out).toContain('lang="ar"');
+		expect(out).toContain('data-align="right"');
+		expect(out).not.toContain('data-align="invalid"');
+		expect(out).toContain('data-checked="true"');
+		expect(out).toContain('data-thumb="https://example.com/thumbs/yt.jpg"');
+		expect(out).toContain('<math xmlns="http://www.w3.org/1998/Math/MathML">');
+		expect(out).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
+		expect(out).toContain('href="#cf-svg-1"');
+		expect(out).not.toContain("evil.example");
+		expect(out).not.toContain("onclick");
+		expect(out).not.toContain("color:red");
+		expect(out).not.toContain("foreignObject");
+		expect(out).not.toContain("<script");
+	});
+
+	it("unlocks WeChat #js_content, keeps code classes in Readability, and sniffs non-UTF-8 charsets", () => {
+		const wxHtml = `<!DOCTYPE html><html><head><title>WeChat Deep Dive</title></head><body>
+			<div class="rich_media_content" id="js_content" style="visibility: hidden; opacity: 0;">
+				<p>这是一篇微信公众号长文测试段落，用于验证在剥离 visibility: hidden 与 opacity: 0 后 Readability 可以完整提取正文和代码块内容，不会因为隐藏样式而静默跳过整个文章容器。</p>
+				<p>第二段补充更多工程细节与背景说明，保证 Readability 文本评分充足并稳定识别主内容区域。</p>
+				<pre><code class="language-typescript">const answer: number = 42;</code></pre>
+			</div>
+		</body></html>`;
+		const { document } = parseHTML(wxHtml);
+		preNormalizeLazyImagesForReadability(document);
+		const jsContent = document.querySelector("#js_content");
+		expect(jsContent?.getAttribute("style")).toBeNull();
+
+		const parsed = new Readability(
+			document as unknown as ConstructorParameters<typeof Readability>[0],
+			{ keepClasses: true },
+		).parse();
+		expect(parsed?.content).toContain("微信公众号长文测试段落");
+		expect(parsed?.content).toContain("language-typescript");
+
+		// Non-UTF-8 GBK decoding via <meta charset="gbk"> ("你好" in GBK is C4 E3 BA C3)
+		const gbkPrefix = new TextEncoder().encode('<html><head><meta charset="gbk"></head><body><p>');
+		const gbkWord = new Uint8Array([0xc4, 0xe3, 0xba, 0xc3]);
+		const gbkSuffix = new TextEncoder().encode("</p></body></html>");
+		const gbkBuf = new Uint8Array(gbkPrefix.length + gbkWord.length + gbkSuffix.length);
+		gbkBuf.set(gbkPrefix, 0);
+		gbkBuf.set(gbkWord, gbkPrefix.length);
+		gbkBuf.set(gbkSuffix, gbkPrefix.length + gbkWord.length);
+
+		const decodedGbk = decodeHtmlResponse(gbkBuf.buffer, "text/html");
+		expect(decodedGbk).toContain("你好");
+
+		// Invalid charset falls back cleanly to UTF-8 without throwing
+		const utf8Bytes = new TextEncoder().encode("<p>Fallback UTF-8 正常</p>");
+		expect(decodeHtmlResponse(utf8Bytes.buffer, "text/html; charset=bogus-encoding-xyz")).toContain("正常");
+	});
+
+	it("accepts octet-stream inline cid images by magic bytes or extension and resolves unquoted src=cid:", async () => {
+		const attachments: Attachment[] = [
+			{
+				filename: "unnamed.bin",
+				mimeType: "application/octet-stream",
+				disposition: "inline",
+				contentId: "<magic-png@mail.example>",
+				content: TINY_PNG,
+			},
+			{
+				filename: "diagram.webp",
+				mimeType: "application/octet-stream",
+				disposition: "inline",
+				contentId: "<ext-webp@mail.example>",
+				content: new Uint8Array([0x01, 0x02, 0x03, 0x04]),
+			},
+			{
+				filename: "report.pdf",
+				mimeType: "application/octet-stream",
+				disposition: "attachment",
+				contentId: "<not-image@mail.example>",
+				content: new TextEncoder().encode("%PDF-1.7"),
+			},
+		];
+
+		const html = `
+			<p><img src=cid:magic-png@mail.example alt="magic" /></p>
+			<p><img src=cid:ext-webp@mail.example/></p>
+			<p><img src="cid:not-image@mail.example" /></p>
+		`;
+		const resolved = await resolveInlineCidImages(env.BUCKET, html, attachments, {
+			feedId: "feed-nl-2",
+			articleId: "art-nl-2",
+		});
+
+		expect(resolved).toContain('src="data:image/png;base64,');
+		expect(resolved).toContain('src="data:image/webp;base64,');
+		expect(resolved).toContain('src="cid:not-image@mail.example"');
 	});
 });

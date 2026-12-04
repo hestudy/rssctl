@@ -8,6 +8,7 @@ import {
 	promoteClusterCanonical,
 } from "./dedup";
 import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
+import { sniffImageMimeType } from "./image-proxy";
 import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 import { getAppSettings } from "./settings";
 
@@ -26,6 +27,34 @@ const MIME_TO_EXT: Record<string, string> = {
 	"image/x-icon": "ico",
 	"image/vnd.microsoft.icon": "ico",
 };
+
+const EXT_TO_MIME: Record<string, string> = {
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	gif: "image/gif",
+	webp: "image/webp",
+	svg: "image/svg+xml",
+	avif: "image/avif",
+	bmp: "image/bmp",
+	ico: "image/x-icon",
+};
+
+function resolveInlineImageMimeType(att: Attachment, bytes: Uint8Array): string | null {
+	const declared = (att.mimeType || "").split(";")[0].trim().toLowerCase();
+	if (declared.startsWith("image/")) {
+		return declared;
+	}
+	if (!declared || declared === "application/octet-stream" || declared === "binary/octet-stream") {
+		const sniffed = sniffImageMimeType(bytes, declared);
+		if (sniffed) return sniffed;
+		const extMatch = /\.([a-z0-9]+)$/i.exec((att.filename || "").trim());
+		if (extMatch) {
+			return EXT_TO_MIME[extMatch[1].toLowerCase()] ?? null;
+		}
+	}
+	return null;
+}
 
 function uint8ToBase64(bytes: Uint8Array): string {
 	let binary = "";
@@ -82,14 +111,15 @@ export async function resolveInlineCidImages(
 	const cidMap = new Map<string, string>();
 	for (const att of attachments) {
 		if (!att.contentId) continue;
-		const mimeType = (att.mimeType || "").split(";")[0].trim().toLowerCase();
-		if (!mimeType.startsWith("image/")) continue;
 
 		const normalizedCid = att.contentId.trim().replace(/^<+|>+$/g, "").trim().toLowerCase();
 		if (!normalizedCid || cidMap.has(normalizedCid)) continue;
 
 		const bytes = attachmentContentToBytes(att.content, att.encoding);
 		if (!bytes || bytes.byteLength === 0 || bytes.byteLength > INLINE_CID_R2_MAX_BYTES) continue;
+
+		const mimeType = resolveInlineImageMimeType(att, bytes);
+		if (!mimeType) continue;
 
 		if (bytes.byteLength <= INLINE_CID_DATA_URI_MAX_BYTES) {
 			cidMap.set(normalizedCid, `data:${mimeType};base64,${uint8ToBase64(bytes)}`);
@@ -106,18 +136,24 @@ export async function resolveInlineCidImages(
 
 	if (cidMap.size === 0) return rawHtml;
 
-	return rawHtml.replace(/(src\s*=\s*)(["'])cid:([^"']+)\2/gi, (full, prefix: string, quote: string, rawCid: string) => {
-		const trimmed = rawCid.trim().replace(/^<+|>+$/g, "");
-		let replacement = cidMap.get(trimmed.toLowerCase());
-		if (!replacement) {
-			try {
-				replacement = cidMap.get(decodeURIComponent(trimmed).toLowerCase());
-			} catch {
-				// ignore malformed percent encoding
+	return rawHtml.replace(
+		/(src\s*=\s*)(?:(["'])cid:([^"']+)\2|cid:([^\s"'<>]+?)(?=\s|\/?>|$))/gi,
+		(full, prefix: string, quote: string | undefined, quotedCid: string | undefined, unquotedCid: string | undefined) => {
+			const rawCid = quotedCid ?? unquotedCid ?? "";
+			const trimmed = rawCid.trim().replace(/^<+|>+$/g, "");
+			let replacement = cidMap.get(trimmed.toLowerCase());
+			if (!replacement) {
+				try {
+					replacement = cidMap.get(decodeURIComponent(trimmed).toLowerCase());
+				} catch {
+					// ignore malformed percent encoding
+				}
 			}
-		}
-		return replacement ? `${prefix}${quote}${replacement}${quote}` : full;
-	});
+			if (!replacement) return full;
+			const outQuote = quote || '"';
+			return `${prefix}${outQuote}${replacement}${outQuote}`;
+		},
+	);
 }
 
 export interface NewsletterIngestResult {
