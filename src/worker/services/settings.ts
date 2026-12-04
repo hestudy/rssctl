@@ -1,4 +1,11 @@
-import type { AppSettings, DailyAiUsage, FulltextMode, SettingsUpdate, SummaryStyle } from "../../shared/types";
+import type {
+	AppSettings,
+	DailyAiUsage,
+	DedupSensitivity,
+	FulltextMode,
+	SettingsUpdate,
+	SummaryStyle,
+} from "../../shared/types";
 
 export const DEFAULT_AI_MIN_WORDS = 300;
 export const DEFAULT_AI_DAILY_LIMIT = 150;
@@ -7,8 +14,16 @@ export const DEFAULT_AUTO_DECAY_MAX_SCORE = 3;
 export const DEFAULT_SUMMARY_STYLE: SummaryStyle = "sharp";
 export const DEFAULT_DIGEST_TIMEZONE = "Asia/Shanghai";
 export const MAX_SUMMARY_FOCUS_LENGTH = 200;
+export const DEFAULT_DEDUP_SENSITIVITY: DedupSensitivity = "balanced";
+export const DEFAULT_DEDUP_WINDOW_HOURS = 72;
 
 const VALID_SUMMARY_STYLES = new Set<string>(["sharp", "deep", "plain"]);
+const VALID_DEDUP_SENSITIVITIES = new Set<string>(["strict", "balanced", "aggressive"]);
+
+export function normalizeDedupSensitivity(raw: string | undefined): DedupSensitivity {
+	const trimmed = raw?.trim().toLowerCase() ?? "";
+	return VALID_DEDUP_SENSITIVITIES.has(trimmed) ? (trimmed as DedupSensitivity) : DEFAULT_DEDUP_SENSITIVITY;
+}
 
 export function normalizeSummaryStyle(raw: string | undefined): SummaryStyle {
 	const trimmed = raw?.trim().toLowerCase() ?? "";
@@ -101,6 +116,12 @@ export async function getAppSettings(env: Env): Promise<AppSettings> {
 		summary_style: normalizeSummaryStyle(map.get("summary_style")),
 		summary_focus: normalizeSummaryFocus(map.get("summary_focus")),
 		digest_timezone: normalizeDigestTimezone(map.get("digest_timezone")),
+		dedup_enabled: map.get("dedup_enabled") === "false" ? "false" : "true",
+		dedup_sensitivity: normalizeDedupSensitivity(map.get("dedup_sensitivity")),
+		dedup_window_hours: String(parseBoundedInt(map.get("dedup_window_hours"), DEFAULT_DEDUP_WINDOW_HOURS, 12, 720)),
+		dedup_keep_aggregator_links: map.get("dedup_keep_aggregator_links") === "false" ? "false" : "true",
+		dedup_semantic_enabled: map.get("dedup_semantic_enabled") === "false" ? "false" : "true",
+		dedup_llm_tiebreaker_enabled: map.get("dedup_llm_tiebreaker_enabled") === "true" ? "true" : "false",
 	};
 }
 
@@ -165,6 +186,12 @@ export async function updateAppSettings(
 		"summary_style",
 		"summary_focus",
 		"digest_timezone",
+		"dedup_enabled",
+		"dedup_sensitivity",
+		"dedup_window_hours",
+		"dedup_keep_aggregator_links",
+		"dedup_semantic_enabled",
+		"dedup_llm_tiebreaker_enabled",
 	]);
 
 	const statements: D1PreparedStatement[] = [];
@@ -176,8 +203,21 @@ export async function updateAppSettings(
 			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_MIN_WORDS, 20_000));
 		} else if (key === "ai_daily_limit") {
 			normalized = String(parseNonNegativeInt(normalized, DEFAULT_AI_DAILY_LIMIT, 10_000));
-		} else if (key === "batch_title_translate" || key === "ai_enabled" || key === "auto_decay_enabled") {
+		} else if (
+			key === "batch_title_translate" ||
+			key === "ai_enabled" ||
+			key === "auto_decay_enabled" ||
+			key === "dedup_enabled" ||
+			key === "dedup_keep_aggregator_links" ||
+			key === "dedup_semantic_enabled"
+		) {
 			normalized = normalized === "false" ? "false" : "true";
+		} else if (key === "dedup_llm_tiebreaker_enabled") {
+			normalized = normalized === "true" ? "true" : "false";
+		} else if (key === "dedup_sensitivity") {
+			normalized = normalizeDedupSensitivity(normalized);
+		} else if (key === "dedup_window_hours") {
+			normalized = String(parseBoundedInt(normalized, DEFAULT_DEDUP_WINDOW_HOURS, 12, 720));
 		} else if (key === "auto_decay_hours") {
 			normalized = String(parseBoundedInt(normalized, DEFAULT_AUTO_DECAY_HOURS, 12, 720));
 		} else if (key === "auto_decay_max_score") {

@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { articlesRoutes } from "./routes/articles";
+import { dedupRoutes } from "./routes/dedup";
 import { extrasRoutes } from "./routes/extras";
 import { feedsRoutes } from "./routes/feeds";
 
@@ -17,7 +18,8 @@ const app = new Hono<{ Bindings: Env }>()
 	})
 	.route("/api", feedsRoutes)
 	.route("/api", articlesRoutes)
-	.route("/api", extrasRoutes);
+	.route("/api", extrasRoutes)
+	.route("/api/dedup", dedupRoutes);
 
 export type AppType = typeof app;
 export default app;

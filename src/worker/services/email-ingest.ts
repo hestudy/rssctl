@@ -1,7 +1,15 @@
 import PostalMime, { type Attachment } from "postal-mime";
+import type { DedupMode, FeedTier, SourceRole } from "../../shared/types";
 import { isSafeHttpUrl } from "./crypto";
+import {
+	type DedupFeedMeta,
+	type DedupIncomingItem,
+	matchAndClusterBatch,
+	promoteClusterCanonical,
+} from "./dedup";
 import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
 import { createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
+import { getAppSettings } from "./settings";
 
 const INLINE_CID_DATA_URI_MAX_BYTES = 64 * 1024; // 64 KB
 const INLINE_CID_R2_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -167,9 +175,20 @@ export async function ingestNewsletterEmail(
 		id: string;
 	}>();
 
-	let feed = await env.DB.prepare("SELECT id, folder_id, ai_summary_enabled FROM feeds WHERE feed_url = ?")
+	let feed = await env.DB.prepare(
+		"SELECT id, folder_id, tier, feed_url, site_url, ai_summary_enabled, dedup_mode, source_role FROM feeds WHERE feed_url = ?",
+	)
 		.bind(feedKey)
-		.first<{ id: string; folder_id: string | null; ai_summary_enabled: number }>();
+		.first<{
+			id: string;
+			folder_id: string | null;
+			tier: FeedTier;
+			feed_url: string;
+			site_url: string | null;
+			ai_summary_enabled: number;
+			dedup_mode: DedupMode;
+			source_role: SourceRole;
+		}>();
 
 	if (!feed) {
 		const feedId = crypto.randomUUID();
@@ -181,7 +200,16 @@ export async function ingestNewsletterEmail(
 		)
 			.bind(feedId, newsletterFolder?.id ?? null, feedTitle, feedKey, siteUrl, iconUrl, now, now)
 			.run();
-		feed = { id: feedId, folder_id: newsletterFolder?.id ?? null, ai_summary_enabled: 1 };
+		feed = {
+			id: feedId,
+			folder_id: newsletterFolder?.id ?? null,
+			tier: "normal",
+			feed_url: feedKey,
+			site_url: siteUrl,
+			ai_summary_enabled: 1,
+			dedup_mode: "inherit",
+			source_role: "auto",
+		};
 	} else {
 		await env.DB.prepare("UPDATE feeds SET last_fetched_at = ?, updated_at = ? WHERE id = ?")
 			.bind(now, now, feed.id)
@@ -218,21 +246,7 @@ export async function ingestNewsletterEmail(
 		},
 	});
 
-	// 2. Resolve inline MIME `cid:` images, then sanitize newsletter HTML (storing canonical URLs in R2)
-	const htmlWithCidResolved = await resolveInlineCidImages(env.BUCKET, rawHtml, parsed.attachments, {
-		feedId: feed.id,
-		articleId,
-	});
-	const cleanedHtml = await sanitizeHtml(htmlWithCidResolved, {
-		baseUrl: webUrl || siteUrl,
-		articleTitle: title,
-	});
-	const contentKey = `articles/${feed.id}/${articleId}/content.html`;
-	await env.BUCKET.put(contentKey, cleanedHtml, {
-		httpMetadata: { contentType: "text/html; charset=utf-8" },
-	});
-
-	const activeRules = await loadActiveFilterRules(env);
+	const [settings, activeRules] = await Promise.all([getAppSettings(env), loadActiveFilterRules(env)]);
 	const ruleEval =
 		activeRules.length > 0
 			? evaluateFilterRules(
@@ -254,36 +268,231 @@ export async function ingestNewsletterEmail(
 	const isMuted = ruleEval.action === "mute" ? 1 : 0;
 	const isBoosted = ruleEval.action === "boost" ? 1 : 0;
 
-	const excerpt = createExcerpt(cleanedHtml);
-	await env.DB.prepare(
-		`INSERT OR IGNORE INTO articles (
-			id, feed_id, guid, url, title, author, published_at, fetched_at,
-			excerpt, content_r2_key, raw_email_r2_key, fulltext_status, ai_status,
-			is_read, is_muted, is_boosted, matched_rule_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'email', ?, ?, ?, ?, ?)`,
-	)
-		.bind(
-			articleId,
+	// 2. Run Layer 1/2 dedup (`feedType: 'newsletter'` enables roundup protection so multi-story digests
+	//    only match deterministically on exact canonical URL or content hash)
+	const feedsById = new Map<string, DedupFeedMeta>([
+		[
 			feed.id,
-			guid,
-			webUrl,
-			title,
-			fromName || fromAddress,
-			publishedAt,
-			now,
-			excerpt,
-			contentKey,
-			rawEmailKey,
-			!isMuted && feed.ai_summary_enabled ? "pending" : "skipped",
-			isMuted,
-			isMuted,
-			isBoosted,
-			ruleEval.rule?.id ?? null,
-		)
-		.run();
+			{
+				id: feed.id,
+				type: "newsletter",
+				tier: feed.tier || "normal",
+				feed_url: feed.feed_url,
+				site_url: feed.site_url,
+				dedup_mode: feed.dedup_mode ?? "inherit",
+				source_role: feed.source_role ?? "auto",
+				title: feedTitle,
+			},
+		],
+	]);
+	const incomingItem: DedupIncomingItem = {
+		id: articleId,
+		feedId: feed.id,
+		guid,
+		url: webUrl,
+		title,
+		author: fromName || fromAddress,
+		publishedAt,
+		fetchedAt: now,
+		contentHtml: rawHtml,
+		fulltextStatus: "email",
+		isBoosted,
+	};
 
-	// 3. Trigger the same Cloudflare Workflow for AI summary / scoring / translation
-	if (!isMuted && feed.ai_summary_enabled) {
+	const batchDedup = !isMuted
+		? await matchAndClusterBatch(env, [incomingItem], feedsById, settings)
+		: null;
+	const fp = batchDedup?.fingerprints.get(articleId) ?? null;
+	const decision = batchDedup?.decisions.get(articleId) ?? null;
+	const isPromotingNewcomer = Boolean(decision && decision.promoteNewcomer);
+	const isFoldedDuplicate = Boolean(decision && !isPromotingNewcomer);
+
+	// 3. Resolve inline MIME `cid:` images & sanitize HTML (skip R2 body put when exact duplicate doesn't enrich)
+	let contentKey: string | null = null;
+	let excerpt: string;
+	if (isFoldedDuplicate && decision?.skipR2Put) {
+		excerpt = createExcerpt(rawHtml);
+	} else {
+		const htmlWithCidResolved = await resolveInlineCidImages(env.BUCKET, rawHtml, parsed.attachments, {
+			feedId: feed.id,
+			articleId,
+		});
+		const cleanedHtml = await sanitizeHtml(htmlWithCidResolved, {
+			baseUrl: webUrl || siteUrl,
+			articleTitle: title,
+		});
+		contentKey = `articles/${feed.id}/${articleId}/content.html`;
+		await env.BUCKET.put(contentKey, cleanedHtml, {
+			httpMetadata: { contentType: "text/html; charset=utf-8" },
+		});
+		excerpt = createExcerpt(cleanedHtml);
+	}
+
+	const willAutoAi = Boolean(!isMuted && !isFoldedDuplicate && feed.ai_summary_enabled);
+	let copiedAiSummary = false;
+
+	if (isFoldedDuplicate && decision) {
+		await env.DB.batch([
+			env.DB.prepare(
+				`INSERT OR IGNORE INTO articles (
+					id, feed_id, guid, url, title, author, published_at, fetched_at,
+					excerpt, content_r2_key, raw_email_r2_key, fulltext_status, ai_status,
+					is_read, read_at, is_muted, is_boosted, matched_rule_id,
+					canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+					simhash_hi, simhash_lo, comments_url,
+					dedup_cluster_id, canonical_article_id, dedup_state,
+					dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
+				) VALUES (
+					?, ?, ?, ?, ?, ?, ?, ?,
+					?, ?, ?, 'email', 'skipped',
+					COALESCE((SELECT is_read FROM articles WHERE id = ?), 0),
+					(SELECT read_at FROM articles WHERE id = ?),
+					0, ?, ?,
+					?, ?, ?, ?,
+					?, ?, ?,
+					?, ?, 'duplicate',
+					0, ?, ?, 2
+				)`,
+			).bind(
+				articleId,
+				feed.id,
+				guid,
+				webUrl,
+				title,
+				fromName || fromAddress,
+				publishedAt,
+				now,
+				excerpt,
+				contentKey,
+				rawEmailKey,
+				decision.matchedArticleId,
+				decision.matchedArticleId,
+				isBoosted,
+				ruleEval.rule?.id ?? null,
+				fp?.canonicalUrl ?? null,
+				fp?.canonicalUrlHash ?? null,
+				fp?.normTitleHash ?? null,
+				fp?.contentHash ?? null,
+				fp?.simhashHi ?? null,
+				fp?.simhashLo ?? null,
+				fp?.commentsUrl ?? null,
+				decision.clusterId,
+				decision.matchedArticleId,
+				decision.reason,
+				decision.score,
+			),
+			env.DB.prepare(
+				`UPDATE articles
+				 SET dedup_cluster_id = COALESCE(dedup_cluster_id, ?),
+				     dedup_state = CASE WHEN (SELECT COUNT(*) FROM articles WHERE canonical_article_id = ?) > 0 THEN 'canonical' ELSE dedup_state END,
+				     dedup_sibling_count = (SELECT COUNT(*) FROM articles WHERE canonical_article_id = ?),
+				     is_boosted = MAX(is_boosted, ?)
+				 WHERE id = ? AND canonical_article_id IS NULL`,
+			).bind(decision.clusterId, decision.matchedArticleId, decision.matchedArticleId, isBoosted, decision.matchedArticleId),
+		]);
+	} else if (isPromotingNewcomer && decision) {
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO articles (
+				id, feed_id, guid, url, title, author, published_at, fetched_at,
+				excerpt, content_r2_key, raw_email_r2_key, fulltext_status, ai_status,
+				is_read, is_muted, is_boosted, matched_rule_id,
+				canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+				simhash_hi, simhash_lo, comments_url,
+				dedup_cluster_id, canonical_article_id, dedup_state,
+				dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
+			) VALUES (
+				?, ?, ?, ?, ?, ?, ?, ?,
+				?, ?, ?, 'email', ?,
+				0, 0, ?, ?,
+				?, ?, ?, ?,
+				?, ?, ?,
+				?, ?, 'duplicate',
+				0, ?, ?, 2
+			)`,
+		)
+			.bind(
+				articleId,
+				feed.id,
+				guid,
+				webUrl,
+				title,
+				fromName || fromAddress,
+				publishedAt,
+				now,
+				excerpt,
+				contentKey,
+				rawEmailKey,
+				willAutoAi ? "pending" : "skipped",
+				isBoosted,
+				ruleEval.rule?.id ?? null,
+				fp?.canonicalUrl ?? null,
+				fp?.canonicalUrlHash ?? null,
+				fp?.normTitleHash ?? null,
+				fp?.contentHash ?? null,
+				fp?.simhashHi ?? null,
+				fp?.simhashLo ?? null,
+				fp?.commentsUrl ?? null,
+				decision.clusterId,
+				decision.matchedArticleId,
+				decision.reason,
+				decision.score,
+			)
+			.run();
+
+		const promoRes = await promoteClusterCanonical(env, articleId, {
+			force: true,
+			reason: decision.reason,
+			score: decision.score,
+		});
+		copiedAiSummary = promoRes.promoted && promoRes.copiedAiSummary;
+	} else {
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO articles (
+				id, feed_id, guid, url, title, author, published_at, fetched_at,
+				excerpt, content_r2_key, raw_email_r2_key, fulltext_status, ai_status,
+				is_read, is_muted, is_boosted, matched_rule_id,
+				canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+				simhash_hi, simhash_lo, comments_url,
+				dedup_state, dedup_sibling_count, semantic_state
+			) VALUES (
+				?, ?, ?, ?, ?, ?, ?, ?,
+				?, ?, ?, 'email', ?,
+				?, ?, ?, ?,
+				?, ?, ?, ?,
+				?, ?, ?,
+				'none', 0, 2
+			)`,
+		)
+			.bind(
+				articleId,
+				feed.id,
+				guid,
+				webUrl,
+				title,
+				fromName || fromAddress,
+				publishedAt,
+				now,
+				excerpt,
+				contentKey,
+				rawEmailKey,
+				willAutoAi ? "pending" : "skipped",
+				isMuted,
+				isMuted,
+				isBoosted,
+				ruleEval.rule?.id ?? null,
+				fp?.canonicalUrl ?? null,
+				fp?.canonicalUrlHash ?? null,
+				fp?.normTitleHash ?? null,
+				fp?.contentHash ?? null,
+				fp?.simhashHi ?? null,
+				fp?.simhashLo ?? null,
+				fp?.commentsUrl ?? null,
+			)
+			.run();
+	}
+
+	// 4. Trigger Cloudflare Workflow for AI summary / scoring / translation (skipped for muted or folded duplicates)
+	if (willAutoAi && !copiedAiSummary) {
 		try {
 			await env.ARTICLE_PIPELINE.create({
 				id: `art-${articleId}`,

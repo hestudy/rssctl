@@ -914,7 +914,9 @@ describe("Feed and folder unread aggregation", () => {
 				auto_translate INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
 				updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				tier TEXT NOT NULL DEFAULT 'normal' CHECK (tier IN ('core', 'normal', 'filter'))
+				tier TEXT NOT NULL DEFAULT 'normal' CHECK (tier IN ('core', 'normal', 'filter')),
+				dedup_mode TEXT NOT NULL DEFAULT 'inherit' CHECK (dedup_mode IN ('inherit', 'enabled', 'disabled')),
+				source_role TEXT NOT NULL DEFAULT 'auto' CHECK (source_role IN ('auto', 'original', 'aggregator'))
 			)`,
 			`CREATE TABLE IF NOT EXISTS articles (
 				id TEXT PRIMARY KEY,
@@ -948,12 +950,41 @@ describe("Feed and folder unread aggregation", () => {
 				is_disliked INTEGER NOT NULL DEFAULT 0,
 				matched_rule_id TEXT,
 				opened_at INTEGER,
+				canonical_url TEXT,
+				canonical_url_hash TEXT,
+				norm_title_hash TEXT,
+				content_hash TEXT,
+				simhash_hi INTEGER,
+				simhash_lo INTEGER,
+				comments_url TEXT,
+				dedup_cluster_id TEXT,
+				canonical_article_id TEXT REFERENCES articles(id) ON DELETE SET NULL,
+				dedup_state TEXT NOT NULL DEFAULT 'none' CHECK (dedup_state IN ('none', 'canonical', 'duplicate', 'unmerged')),
+				dedup_sibling_count INTEGER NOT NULL DEFAULT 0,
+				dedup_match_reason TEXT,
+				dedup_score REAL,
+				semantic_state INTEGER NOT NULL DEFAULT 0,
 				UNIQUE (feed_id, guid)
+			)`,
+			`CREATE TABLE IF NOT EXISTS dedup_exclusions (
+				id TEXT PRIMARY KEY,
+				article_id_a TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+				article_id_b TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+				feed_pair_key TEXT,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				UNIQUE (article_id_a, article_id_b)
+			)`,
+			`CREATE TABLE IF NOT EXISTS settings (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL,
+				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_articles_noise ON articles (is_muted, is_disliked, is_read, published_at DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_articles_unread_feed_signal ON articles (is_read, is_muted, is_disliked, feed_id, is_boosted, ai_score)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_unread_feed_dedup ON articles (is_read, is_muted, is_disliked, canonical_article_id, feed_id, is_boosted, ai_score)`,
 			`CREATE INDEX IF NOT EXISTS idx_articles_starred_unmuted ON articles (is_starred, is_muted)`,
 			`CREATE INDEX IF NOT EXISTS idx_articles_fetched_at ON articles (fetched_at DESC)`,
+			`DELETE FROM dedup_exclusions`,
 			`DELETE FROM articles`,
 			`DELETE FROM feeds`,
 			`DELETE FROM folders`,
@@ -1608,7 +1639,9 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 				auto_translate INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
 				updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				tier TEXT NOT NULL DEFAULT 'normal' CHECK (tier IN ('core', 'normal', 'filter'))
+				tier TEXT NOT NULL DEFAULT 'normal' CHECK (tier IN ('core', 'normal', 'filter')),
+				dedup_mode TEXT NOT NULL DEFAULT 'inherit' CHECK (dedup_mode IN ('inherit', 'enabled', 'disabled')),
+				source_role TEXT NOT NULL DEFAULT 'auto' CHECK (source_role IN ('auto', 'original', 'aggregator'))
 			)`,
 			`CREATE TABLE IF NOT EXISTS articles (
 				id TEXT PRIMARY KEY,
@@ -1642,7 +1675,34 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 				is_disliked INTEGER NOT NULL DEFAULT 0,
 				matched_rule_id TEXT,
 				opened_at INTEGER,
+				canonical_url TEXT,
+				canonical_url_hash TEXT,
+				norm_title_hash TEXT,
+				content_hash TEXT,
+				simhash_hi INTEGER,
+				simhash_lo INTEGER,
+				comments_url TEXT,
+				dedup_cluster_id TEXT,
+				canonical_article_id TEXT REFERENCES articles(id) ON DELETE SET NULL,
+				dedup_state TEXT NOT NULL DEFAULT 'none' CHECK (dedup_state IN ('none', 'canonical', 'duplicate', 'unmerged')),
+				dedup_sibling_count INTEGER NOT NULL DEFAULT 0,
+				dedup_match_reason TEXT,
+				dedup_score REAL,
+				semantic_state INTEGER NOT NULL DEFAULT 0,
 				UNIQUE (feed_id, guid)
+			)`,
+			`CREATE TABLE IF NOT EXISTS dedup_exclusions (
+				id TEXT PRIMARY KEY,
+				article_id_a TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+				article_id_b TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+				feed_pair_key TEXT,
+				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+				UNIQUE (article_id_a, article_id_b)
+			)`,
+			`CREATE TABLE IF NOT EXISTS settings (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL,
+				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 			)`,
 			`CREATE TABLE IF NOT EXISTS digests (
 				id TEXT PRIMARY KEY,
@@ -1661,6 +1721,8 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_articles_score100_pub ON articles (ai_score_100 DESC, published_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_articles_unread_feed_dedup ON articles (is_read, is_muted, is_disliked, canonical_article_id, feed_id, is_boosted, ai_score)`,
+			`DELETE FROM dedup_exclusions`,
 			`DELETE FROM digests`,
 			`DELETE FROM articles`,
 			`DELETE FROM feeds`,
@@ -1674,7 +1736,13 @@ describe("End-to-end D1 & Hono API integration: AI enrichment v2, digests, sort=
 				('digest_min_score', '4'),
 				('summary_style', 'sharp'),
 				('summary_focus', ''),
-				('digest_timezone', 'Asia/Shanghai')`,
+				('digest_timezone', 'Asia/Shanghai'),
+				('dedup_enabled', 'true'),
+				('dedup_sensitivity', 'balanced'),
+				('dedup_window_hours', '72'),
+				('dedup_keep_aggregator_links', 'true'),
+				('dedup_semantic_enabled', 'true'),
+				('dedup_llm_tiebreaker_enabled', 'false')`,
 		];
 		await env.DB.batch(statements.map((sql) => env.DB.prepare(sql)));
 	}

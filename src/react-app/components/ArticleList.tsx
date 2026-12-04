@@ -7,10 +7,12 @@ import {
 	ExternalLink,
 	Filter,
 	Languages,
+	Layers,
 	LayoutList,
 	Loader2,
 	Mail,
 	Menu,
+	MessageSquare,
 	PanelLeftOpen,
 	Plus,
 	RefreshCw,
@@ -89,6 +91,10 @@ interface ArticleListProps {
 	isUnreadView?: boolean;
 	unreadOnly: boolean;
 	onToggleUnreadOnly: () => void;
+	isSingleFeedView?: boolean;
+	includeDuplicates?: boolean;
+	hiddenDuplicateCount?: number;
+	onToggleIncludeDuplicates?: () => void;
 	sortMode?: ArticleSortMode;
 	onSortModeChange?: (mode: ArticleSortMode) => void;
 	onMarkAllRead: () => void;
@@ -131,6 +137,10 @@ export function ArticleList({
 	isUnreadView = false,
 	unreadOnly,
 	onToggleUnreadOnly,
+	isSingleFeedView = false,
+	includeDuplicates = false,
+	hiddenDuplicateCount = 0,
+	onToggleIncludeDuplicates,
 	sortMode = "latest",
 	onSortModeChange,
 	onMarkAllRead,
@@ -209,6 +219,8 @@ export function ArticleList({
 
 	const hasActiveSearch = searchQuery.trim().length > 0;
 	const showUnreadFilterBadge = unreadOnly && !isUnreadView;
+	const showDuplicatesToggle =
+		Boolean(isSingleFeedView && onToggleIncludeDuplicates) && (hiddenDuplicateCount > 0 || includeDuplicates);
 	const canMarkAllRead = articles.length > 0 && !isLoading;
 	const sectionStyle = width
 		? ({ "--list-width": `${width}px` } as CSSProperties)
@@ -354,7 +366,7 @@ export function ArticleList({
 					)}
 				</div>
 
-				{(hasActiveSearch || showUnreadFilterBadge || onSortModeChange) && (
+				{(hasActiveSearch || showUnreadFilterBadge || showDuplicatesToggle || onSortModeChange) && (
 					<div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
 						<div className="flex min-w-0 flex-wrap items-center gap-1.5">
 							{hasActiveSearch && (
@@ -382,6 +394,33 @@ export function ArticleList({
 										<X className="h-2.5 w-2.5" />
 									</button>
 								</span>
+							)}
+							{showDuplicatesToggle && onToggleIncludeDuplicates && (
+								includeDuplicates ? (
+									<span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+										<Layers className="h-2.5 w-2.5 shrink-0" />
+										<span>含重复项</span>
+										<button
+											type="button"
+											onClick={onToggleIncludeDuplicates}
+											aria-label="隐藏已合并重复"
+											title="隐藏已合并重复"
+											className="rounded-full p-0.5 hover:bg-amber-500/20"
+										>
+											<X className="h-2.5 w-2.5" />
+										</button>
+									</span>
+								) : (
+									<button
+										type="button"
+										onClick={onToggleIncludeDuplicates}
+										title="点击展开该源中被合并到其它主文章的重复条目"
+										className="inline-flex items-center gap-1 rounded-full border border-stone-200/90 bg-white px-2 py-0.5 font-medium text-stone-600 transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] dark:border-stone-700/80 dark:bg-stone-900 dark:text-stone-300 dark:hover:border-orange-500/50 dark:hover:text-orange-400"
+									>
+										<Layers className="h-2.5 w-2.5 shrink-0 text-stone-400" />
+										<span>已折叠 {hiddenDuplicateCount} 篇重复</span>
+									</button>
+								)
 							)}
 							{isFetching && !isLoading && (
 								<Loader2 className="h-3 w-3 animate-spin text-stone-400" aria-label="更新中" />
@@ -536,6 +575,10 @@ export function ArticleList({
 									article.feed_tier === "filter" &&
 									!article.is_boosted &&
 									(article.ai_score === null || article.ai_score < 4);
+								const siblingCount = article.dedup_sibling_count ?? 0;
+								const siblingFeeds = article.dedup_sibling_feeds ?? [];
+								const isMergedDuplicate = Boolean(article.canonical_article_id);
+								const discussionUrl = article.dedup_comments_url || article.comments_url || null;
 
 								return (
 									<div
@@ -556,7 +599,9 @@ export function ArticleList({
 										} ${
 											active
 												? "border-orange-200/90 bg-orange-50/90 shadow-2xs dark:border-orange-500/35 dark:bg-orange-950/35"
-												: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
+												: isMergedDuplicate
+													? "border-stone-200/50 bg-stone-50/80 opacity-85 hover:border-stone-300/80 hover:bg-white hover:opacity-100 dark:border-stone-800/60 dark:bg-stone-900/35 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/80"
+													: "border-stone-200/60 bg-white/90 hover:border-stone-300/80 hover:bg-white dark:border-stone-800/70 dark:bg-stone-900/50 dark:hover:border-stone-700/80 dark:hover:bg-stone-900/90"
 										}`}
 									>
 										{/* Desktop Hover Quick Actions */}
@@ -620,8 +665,46 @@ export function ArticleList({
 												{!article.is_read && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" />}
 												{article.feed_type === "newsletter" && <Mail className="h-3 w-3 shrink-0 text-amber-500" />}
 												<span className="truncate font-medium">{article.feed_title || "订阅源"}</span>
+												{siblingCount > 0 && (
+													<span
+														title={
+															siblingFeeds.length > 0
+																? `也出现在：${siblingFeeds.join("、")}`
+																: `已合并 ${siblingCount} 篇重复来源`
+														}
+														className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-stone-200/75 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-600 tabular-nums dark:bg-stone-800 dark:text-stone-300"
+													>
+														<Layers className="h-2.5 w-2.5 shrink-0 text-stone-400 dark:text-stone-500" />
+														<span>+{siblingCount} 源</span>
+													</span>
+												)}
+												{discussionUrl && (
+													<a
+														href={discussionUrl}
+														target="_blank"
+														rel="noopener noreferrer"
+														onClick={(e) => e.stopPropagation()}
+														title="打开社区讨论串"
+														aria-label="打开社区讨论串"
+														className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-stone-400 transition hover:bg-stone-200/80 hover:text-orange-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-orange-400"
+													>
+														<MessageSquare className="h-3 w-3" />
+													</a>
+												)}
 											</div>
 											<div className="flex shrink-0 items-center gap-1 tabular-nums">
+												{isMergedDuplicate && (
+													<span
+														title={
+															article.canonical_feed_title
+																? `已合并至「${article.canonical_feed_title}」的主文章`
+																: "已合并至其它订阅源的主文章"
+														}
+														className="max-w-[110px] truncate rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-stone-500 dark:bg-stone-800 dark:text-stone-400"
+													>
+														已合并 · {article.canonical_feed_title || "主文章"}
+													</span>
+												)}
 												{article.is_boosted ? (
 													<span
 														title="命中必看规则"

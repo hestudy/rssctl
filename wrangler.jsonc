@@ -58,6 +58,12 @@
 	"ai": {
 		"binding": "AI"
 	},
+	"vectorize": [
+		{
+			"binding": "VECTORIZE",
+			"index_name": "cf-rss-articles"
+		}
+	],
 	"browser": {
 		"binding": "BROWSER"
 	},

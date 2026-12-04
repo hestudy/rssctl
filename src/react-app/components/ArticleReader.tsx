@@ -2,6 +2,7 @@ import {
 	AlertTriangle,
 	ArrowLeft,
 	ArrowRight,
+	ArrowUpRight,
 	BookOpen,
 	Check,
 	ChevronDown,
@@ -18,14 +19,17 @@ import {
 	List,
 	Loader2,
 	Mail,
+	MessageSquare,
 	PanelLeftClose,
 	PanelLeftOpen,
 	RefreshCw,
 	RotateCw,
+	Rss,
 	Sparkles,
 	Star,
 	ThumbsDown,
 	Type,
+	Unlink,
 	X,
 	ZoomIn,
 	ZoomOut,
@@ -36,10 +40,11 @@ import type {
 	AiScoreFlag,
 	ArticleDetail,
 	ArticleSummarizeMode,
+	DedupMatchReason,
 	FulltextStatus,
 	TranslationSegment,
 } from "../../shared/types";
-import { api } from "../lib/api";
+import { api, formatRelativeTime } from "../lib/api";
 import { renderInline } from "../lib/markdown";
 import { scrollSmooth, usePresence } from "../lib/motion";
 import {
@@ -99,6 +104,9 @@ export interface ArticleReaderProps {
 	onSelectArticle?: (articleId: string) => void;
 	onMarkReadAndNext?: () => void;
 	onSearchTag?: (tag: string) => void;
+	onUnmergeArticle?: (articleId: string) => Promise<void> | void;
+	onPromoteArticle?: (articleId: string) => Promise<void> | void;
+	isMutatingCluster?: boolean;
 	sidebarCollapsed?: boolean;
 	onToggleSidebar?: () => void;
 }
@@ -123,6 +131,25 @@ const SCORE_FLAG_LABELS: Record<AiScoreFlag, string> = {
 	clickbait: "标题党",
 	truncated_snippet: "仅摘要片段",
 	duplicate_coverage: "重复报道",
+};
+
+const DEDUP_MATCH_REASON_LABELS: Record<DedupMatchReason, string> = {
+	exact_url: "同链接",
+	canonical_link: "规范链接",
+	content_hash: "正文指纹",
+	title_sim: "标题相似",
+	simhash: "文本指纹",
+	semantic: "语义聚合",
+	cross_lang_semantic: "跨语言聚合",
+	manual: "手动合并",
+};
+
+const SIBLING_FULLTEXT_LABELS: Record<FulltextStatus, string> = {
+	fetched: "已抓全文",
+	browser: "Browser 全文",
+	email: "邮件原文",
+	rss: "RSS 摘要",
+	failed: "抓取失败",
 };
 
 function getScoreTierLabel(score: number): string {
@@ -269,6 +296,12 @@ interface PaperPalette {
 	trRetranslateBtn: string;
 	trProgressTrack: string;
 	starredEndBtn: string;
+	dedupCard: string;
+	dedupDivider: string;
+	dedupBadge: string;
+	dedupBanner: string;
+	dedupActionBtn: string;
+	dedupDangerBtn: string;
 }
 
 function resolvePaperTone(paperTheme: ReaderPaperTheme): EffectivePaperTone {
@@ -309,6 +342,12 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 			trRetranslateBtn: "hover:text-sky-700",
 			trProgressTrack: "bg-sky-700/15",
 			starredEndBtn: "border-amber-600/45 bg-amber-600/12 text-amber-900",
+			dedupCard: "border-[#dfd0b5] bg-[#f4ecdd]/85 text-[#4e4033]",
+			dedupDivider: "border-[#e0cfa9]",
+			dedupBadge: "bg-[#e7d8bc]/80 text-[#5c4b3b]",
+			dedupBanner: "border-[#d8bc8a] bg-[#f6ebd7] text-[#634824]",
+			dedupActionBtn: "border-[#d8c199] bg-[#fbf7ef] text-[#57493c] hover:border-orange-400 hover:text-orange-900",
+			dedupDangerBtn: "border-[#dfc9a4] bg-[#fbf7ef] text-rose-800 hover:border-rose-400 hover:bg-rose-50/70",
 		};
 	}
 	if (tone === "light") {
@@ -339,6 +378,12 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 			trRetranslateBtn: "hover:text-sky-700",
 			trProgressTrack: "bg-sky-200/70",
 			starredEndBtn: "border-amber-400/70 bg-amber-500/12 text-amber-800",
+			dedupCard: "border-stone-200/90 bg-stone-50/85 text-stone-700",
+			dedupDivider: "border-stone-200/80",
+			dedupBadge: "bg-stone-200/75 text-stone-600",
+			dedupBanner: "border-amber-300/80 bg-amber-50/85 text-amber-900",
+			dedupActionBtn: "border-stone-200/90 bg-white text-stone-600 hover:border-orange-300 hover:text-orange-700",
+			dedupDangerBtn: "border-stone-200/90 bg-white text-rose-700 hover:border-rose-300 hover:bg-rose-50",
 		};
 	}
 	if (tone === "dark") {
@@ -369,6 +414,12 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 			trRetranslateBtn: "hover:text-sky-100",
 			trProgressTrack: "bg-sky-900/60",
 			starredEndBtn: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+			dedupCard: "border-stone-800 bg-stone-900/70 text-stone-300",
+			dedupDivider: "border-stone-800/90",
+			dedupBadge: "bg-stone-800 text-stone-300",
+			dedupBanner: "border-amber-500/35 bg-amber-950/35 text-amber-200",
+			dedupActionBtn: "border-stone-700/80 bg-stone-900 text-stone-300 hover:border-orange-500/45 hover:text-orange-300",
+			dedupDangerBtn: "border-stone-700/80 bg-stone-900 text-rose-300 hover:border-rose-500/45 hover:bg-rose-950/40",
 		};
 	}
 	return {
@@ -404,6 +455,16 @@ function getPaperPalette(paperTheme: ReaderPaperTheme): PaperPalette {
 		trRetranslateBtn: "hover:text-sky-600 dark:hover:text-sky-100",
 		trProgressTrack: "bg-sky-200/60 dark:bg-sky-900/60",
 		starredEndBtn: "border-amber-400/60 bg-amber-500/12 text-amber-700 dark:text-amber-300",
+		dedupCard:
+			"border-stone-200/85 bg-stone-50/80 text-stone-700 dark:border-stone-800 dark:bg-stone-900/65 dark:text-stone-300",
+		dedupDivider: "border-stone-200/80 dark:border-stone-800/90",
+		dedupBadge: "bg-stone-200/70 text-stone-600 dark:bg-stone-800 dark:text-stone-300",
+		dedupBanner:
+			"border-amber-300/80 bg-amber-50/85 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200",
+		dedupActionBtn:
+			"border-stone-200/90 bg-white text-stone-600 hover:border-orange-300 hover:text-orange-700 dark:border-stone-700/80 dark:bg-stone-900 dark:text-stone-300 dark:hover:border-orange-500/45 dark:hover:text-orange-300",
+		dedupDangerBtn:
+			"border-stone-200/90 bg-white text-rose-700 hover:border-rose-300 hover:bg-rose-50 dark:border-stone-700/80 dark:bg-stone-900 dark:text-rose-300 dark:hover:border-rose-500/45 dark:hover:bg-rose-950/40",
 	};
 }
 
@@ -501,6 +562,9 @@ export function ArticleReader({
 	onSelectArticle,
 	onMarkReadAndNext,
 	onSearchTag,
+	onUnmergeArticle,
+	onPromoteArticle,
+	isMutatingCluster = false,
 	sidebarCollapsed = false,
 	onToggleSidebar,
 }: ArticleReaderProps) {
@@ -542,6 +606,8 @@ export function ArticleReader({
 	const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
 	const [aiCollapsed, setAiCollapsed] = useState<boolean>(() => loadAiCollapsedPref());
 	const [scoreBreakdownOpen, setScoreBreakdownOpen] = useState(false);
+	const [clusterExpanded, setClusterExpanded] = useState(false);
+	const [busyClusterAction, setBusyClusterAction] = useState<string | null>(null);
 
 	// Scroll-driven header & TOC state
 	const [isScrolled, setIsScrolled] = useState(false);
@@ -668,6 +734,8 @@ export function ArticleReader({
 		setIsSummarizing(false);
 		setSummarizingMode(null);
 		setScoreBreakdownOpen(false);
+		setClusterExpanded(false);
+		setBusyClusterAction(null);
 		setLightboxIndex(null);
 		setLightboxZoomed(false);
 		setLightboxStatus("loading");
@@ -1538,6 +1606,34 @@ export function ArticleReader({
 		(article.fulltext_status === "fetched" || article.fulltext_status === "browser") &&
 		aiMeta?.summary_source === "rss";
 
+	const allClusterSiblings = article.cluster_siblings ?? [];
+	const otherClusterSiblings = allClusterSiblings.filter((sib) => sib.id !== article.id);
+	const clusterDiscussionSibling =
+		otherClusterSiblings.find((sib) => Boolean(sib.comments_url)) ??
+		(article.comments_url ? { feed_title: article.feed_title || "社区", comments_url: article.comments_url } : null);
+	const clusterDiscussionUrl = article.dedup_comments_url || clusterDiscussionSibling?.comments_url || null;
+	const clusterDiscussionLabel = clusterDiscussionSibling?.feed_title || "社区";
+
+	const handleRunUnmerge = async (targetId: string) => {
+		if (!onUnmergeArticle || isMutatingCluster || busyClusterAction) return;
+		setBusyClusterAction(`unmerge:${targetId}`);
+		try {
+			await onUnmergeArticle(targetId);
+		} finally {
+			setBusyClusterAction(null);
+		}
+	};
+
+	const handleRunPromote = async (targetId: string) => {
+		if (!onPromoteArticle || isMutatingCluster || busyClusterAction) return;
+		setBusyClusterAction(`promote:${targetId}`);
+		try {
+			await onPromoteArticle(targetId);
+		} finally {
+			setBusyClusterAction(null);
+		}
+	};
+
 	// Title scales and switches font family in harmony with readerPrefs
 	const titleSizeClass =
 		readerPrefs.fontSize === "sm"
@@ -2232,6 +2328,246 @@ export function ArticleReader({
 						)}
 					</div>
 
+					{/* Direct-Duplicate Banner when opening a folded sibling */}
+					{article.canonical_article && (
+						<div
+							className={`mb-6 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-4 py-3 text-xs ${paperPalette.dedupBanner}`}
+						>
+							<div className="flex min-w-0 items-center gap-2">
+								<Layers className="h-4 w-4 shrink-0 opacity-85" />
+								<span className="leading-snug">
+									本文已归并至「<strong>{article.canonical_article.feed_title}</strong>」的主文章
+									{article.dedup_match_reason && (
+										<span className="ml-1.5 opacity-80">
+											（{DEDUP_MATCH_REASON_LABELS[article.dedup_match_reason] || article.dedup_match_reason}
+											{typeof article.dedup_score === "number"
+												? ` ${Math.round(article.dedup_score * 100)}%`
+												: ""}
+											）
+										</span>
+									)}
+								</span>
+							</div>
+							<div className="flex shrink-0 items-center gap-1.5">
+								{onSelectArticle && (
+									<button
+										type="button"
+										onClick={() => onSelectArticle(article.canonical_article!.id)}
+										className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition active:scale-[0.97] ${paperPalette.dedupActionBtn}`}
+									>
+										<span>查看主文章</span>
+										<ArrowUpRight className="h-3 w-3" />
+									</button>
+								)}
+								{onPromoteArticle && (
+									<button
+										type="button"
+										disabled={isMutatingCluster || Boolean(busyClusterAction)}
+										onClick={() => void handleRunPromote(article.id)}
+										className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.dedupActionBtn}`}
+									>
+										{busyClusterAction === `promote:${article.id}` && (
+											<Loader2 className="h-3 w-3 animate-spin" />
+										)}
+										<span>设为主文</span>
+									</button>
+								)}
+								{onUnmergeArticle && (
+									<button
+										type="button"
+										disabled={isMutatingCluster || Boolean(busyClusterAction)}
+										onClick={() => void handleRunUnmerge(article.id)}
+										className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.dedupDangerBtn}`}
+									>
+										{busyClusterAction === `unmerge:${article.id}` ? (
+											<Loader2 className="h-3 w-3 animate-spin" />
+										) : (
+											<Unlink className="h-3 w-3" />
+										)}
+										<span>拆分独立</span>
+									</button>
+								)}
+							</div>
+						</div>
+					)}
+
+					{/* Collapsible Multi-Source Merged Cluster Strip */}
+					{otherClusterSiblings.length > 0 && (
+						<section className={`mb-6 overflow-hidden rounded-2xl border ${paperPalette.dedupCard}`}>
+							<div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+								<button
+									type="button"
+									onClick={() => setClusterExpanded((v) => !v)}
+									aria-expanded={clusterExpanded}
+									className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium transition hover:opacity-85"
+								>
+									<Layers className="h-3.5 w-3.5 shrink-0 text-orange-500" />
+									<span className="truncate">
+										已合并 <strong>{otherClusterSiblings.length}</strong> 篇重复报道（
+										{Array.from(new Set(otherClusterSiblings.map((s) => s.feed_title)))
+											.slice(0, 3)
+											.join("、")}
+										{new Set(otherClusterSiblings.map((s) => s.feed_title)).size > 3 ? " 等" : ""}）
+									</span>
+									<span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] opacity-75">
+										<span>{clusterExpanded ? "收起" : "展开对比"}</span>
+										<ChevronDown
+											className={`h-3.5 w-3.5 transition-transform duration-150 ${
+												clusterExpanded ? "rotate-180" : ""
+											}`}
+										/>
+									</span>
+								</button>
+
+								{clusterDiscussionUrl && (
+									<a
+										href={clusterDiscussionUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition active:scale-[0.97] ${paperPalette.dedupActionBtn}`}
+									>
+										<MessageSquare className="h-3 w-3 text-orange-500" />
+										<span>{clusterDiscussionLabel} 讨论</span>
+										<ExternalLink className="h-2.5 w-2.5 opacity-60" />
+									</a>
+								)}
+							</div>
+
+							{clusterExpanded && (
+								<div className={`divide-y border-t ${paperPalette.dedupDivider}`}>
+									{otherClusterSiblings.map((sib) => {
+										const sibTitle = sib.title_zh || sib.title;
+										const reasonLabel = sib.dedup_match_reason
+											? DEDUP_MATCH_REASON_LABELS[sib.dedup_match_reason] || sib.dedup_match_reason
+											: null;
+										const scorePct =
+											typeof sib.dedup_score === "number" && Number.isFinite(sib.dedup_score)
+												? Math.round(sib.dedup_score * 100)
+												: null;
+										const isPromoting = busyClusterAction === `promote:${sib.id}`;
+										const isUnmerging = busyClusterAction === `unmerge:${sib.id}`;
+										const actionDisabled = isMutatingCluster || Boolean(busyClusterAction);
+
+										return (
+											<div
+												key={sib.id}
+												className={`flex flex-col gap-2 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between ${paperPalette.dedupDivider}`}
+											>
+												<div className="min-w-0 flex-1 space-y-1">
+													<div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+														{sib.feed_icon_url ? (
+															<img
+																src={sib.feed_icon_url}
+																alt=""
+																loading="lazy"
+																decoding="async"
+																referrerPolicy="no-referrer"
+																className="h-3.5 w-3.5 shrink-0 rounded-xs"
+															/>
+														) : (
+															<Rss className="h-3 w-3 shrink-0 opacity-60" />
+														)}
+														<span className="font-semibold text-[var(--reader-heading)]">{sib.feed_title}</span>
+														{sib.is_canonical && (
+															<span className="rounded bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-orange-700 dark:text-orange-300">
+																主文
+															</span>
+														)}
+														{sib.source_role === "aggregator" && (
+															<span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${paperPalette.dedupBadge}`}>
+																聚合
+															</span>
+														)}
+														<span className="tabular-nums opacity-65">{formatRelativeTime(sib.published_at)}</span>
+														<span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${paperPalette.dedupBadge}`}>
+															{SIBLING_FULLTEXT_LABELS[sib.fulltext_status] || sib.fulltext_status}
+														</span>
+														{reasonLabel && (
+															<span
+																title={`匹配依据：${reasonLabel}${scorePct !== null ? ` (${scorePct}%)` : ""}`}
+																className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${paperPalette.dedupBadge}`}
+															>
+																{reasonLabel}
+																{scorePct !== null ? ` ${scorePct}%` : ""}
+															</span>
+														)}
+													</div>
+													<p className="line-clamp-1 text-xs leading-snug text-[var(--reader-fg)] opacity-90">
+														{sibTitle}
+													</p>
+												</div>
+
+												<div className="flex shrink-0 flex-wrap items-center gap-1.5">
+													{onSelectArticle && (
+														<button
+															type="button"
+															onClick={() => onSelectArticle(sib.id)}
+															className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition active:scale-[0.97] ${paperPalette.dedupActionBtn}`}
+														>
+															<span>切换阅读</span>
+														</button>
+													)}
+													{!sib.is_canonical && onPromoteArticle && (
+														<button
+															type="button"
+															disabled={actionDisabled}
+															onClick={() => void handleRunPromote(sib.id)}
+															title="将此版本提升为该合并组的主文章"
+															className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.dedupActionBtn}`}
+														>
+															{isPromoting && <Loader2 className="h-3 w-3 animate-spin" />}
+															<span>设为主文</span>
+														</button>
+													)}
+													{!sib.is_canonical && onUnmergeArticle && (
+														<button
+															type="button"
+															disabled={actionDisabled}
+															onClick={() => void handleRunUnmerge(sib.id)}
+															title="标记并非重复并拆分为独立文章（后续不再自动合并）"
+															className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition active:scale-[0.97] disabled:opacity-50 ${paperPalette.dedupDangerBtn}`}
+														>
+															{isUnmerging ? (
+																<Loader2 className="h-3 w-3 animate-spin" />
+															) : (
+																<Unlink className="h-3 w-3" />
+															)}
+															<span>并非重复</span>
+														</button>
+													)}
+													{sib.comments_url && (
+														<a
+															href={sib.comments_url}
+															target="_blank"
+															rel="noopener noreferrer"
+															title="打开讨论串"
+															aria-label="打开讨论串"
+															className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition active:scale-[0.97] ${paperPalette.dedupActionBtn}`}
+														>
+															<MessageSquare className="h-3 w-3" />
+														</a>
+													)}
+													{sib.url && (
+														<a
+															href={sib.url}
+															target="_blank"
+															rel="noopener noreferrer"
+															title="新标签打开此源原文"
+															aria-label="新标签打开此源原文"
+															className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition active:scale-[0.97] ${paperPalette.dedupActionBtn}`}
+														>
+															<ExternalLink className="h-3 w-3" />
+														</a>
+													)}
+												</div>
+											</div>
+										);
+									})}
+								</div>
+							)}
+						</section>
+					)}
+
 					{/* AI Insight Card (collapsible + skeleton loading + score breakdown + deep dive + stale CTA) */}
 					{showAiCard && (
 						<section className={`mb-8 rounded-2xl border p-4 sm:p-5 ${paperPalette.aiCard}`}>
@@ -2267,6 +2603,15 @@ export function ArticleReader({
 											className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium ${paperPalette.aiContentTypeBadge}`}
 										>
 											{contentTypeLabel}
+										</span>
+									)}
+
+									{article.ai_reused_from_canonical && (
+										<span
+											title="此重复版本直接复用了主文章的 AI 摘要结果，零额外 Token 消耗"
+											className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium ${paperPalette.aiContentTypeBadge}`}
+										>
+											复用主文章 AI 摘要
 										</span>
 									)}
 

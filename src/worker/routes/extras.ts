@@ -462,18 +462,27 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 		}
 
 		let updated = 0;
-		const CHUNK_SIZE = 90;
+		const CHUNK_SIZE = 80;
 		for (let i = 0; i < articleIds.length; i += CHUNK_SIZE) {
 			const chunk = articleIds.slice(i, i + CHUNK_SIZE);
 			const placeholders = chunk.map(() => "?").join(", ");
-			const res = await c.env.DB.prepare(
-				`UPDATE articles
-				 SET is_read = 1, read_at = COALESCE(read_at, unixepoch())
-				 WHERE is_read = 0 AND id IN (${placeholders})`,
-			)
-				.bind(...chunk)
-				.run();
-			updated += res.meta?.changes ?? 0;
+			const [siblingRes, mainRes] = await c.env.DB.batch([
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, unixepoch())
+					 WHERE is_read = 0
+					   AND dedup_cluster_id IN (
+					     SELECT dedup_cluster_id FROM articles
+					     WHERE id IN (${placeholders}) AND dedup_cluster_id IS NOT NULL
+					   )`,
+				).bind(...chunk),
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, unixepoch())
+					 WHERE is_read = 0 AND id IN (${placeholders})`,
+				).bind(...chunk),
+			]);
+			updated += (mainRes.meta?.changes ?? 0) + (siblingRes.meta?.changes ?? 0);
 		}
 
 		return c.json({ updated });
@@ -489,6 +498,7 @@ export const extrasRoutes = new Hono<{ Bindings: Env }>()
 				hasAiGateway: Boolean(c.env.AI_GATEWAY_ID),
 				hasBrowserBinding: Boolean(c.env.BROWSER),
 				hasImageProxySecret: Boolean(c.env.IMAGE_PROXY_SECRET),
+				hasVectorizeBinding: Boolean(c.env.VECTORIZE),
 			},
 		});
 	})

@@ -7,6 +7,7 @@ import {
 	ChevronDown,
 	Filter,
 	Flame,
+	Layers,
 	Loader2,
 	Menu,
 	Pause,
@@ -38,7 +39,7 @@ interface FeedHealthViewProps {
 }
 
 type FilterTab = "all" | "actionable" | "healthy" | "errors";
-type SortKey = "priority" | "volume" | "open_rate" | "avg_score";
+type SortKey = "priority" | "volume" | "open_rate" | "avg_score" | "duplicate_rate";
 type DaysOption = "7" | "30" | "90";
 type ScoreDistWindow = "7d" | "30d";
 
@@ -102,6 +103,7 @@ const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
 	{ value: "volume", label: "发文量" },
 	{ value: "open_rate", label: "打开率" },
 	{ value: "avg_score", label: "AI 均分" },
+	{ value: "duplicate_rate", label: "重复率" },
 ];
 
 function clampPercent(ratio: number): number {
@@ -109,11 +111,29 @@ function clampPercent(ratio: number): number {
 	return Math.max(0, Math.min(100, Math.round(ratio * 100)));
 }
 
-function getRatioTone(ratio: number | null, highThreshold: number, midThreshold: number) {
+function getRatioTone(ratio: number | null, highThreshold: number, midThreshold: number, invert = false) {
 	if (ratio === null) {
 		return {
 			barClass: "bg-stone-300 dark:bg-stone-700",
 			textClass: "text-stone-400 dark:text-stone-500",
+		};
+	}
+	if (invert) {
+		if (ratio >= highThreshold) {
+			return {
+				barClass: "bg-rose-500 dark:bg-rose-400",
+				textClass: "text-rose-700 dark:text-rose-300",
+			};
+		}
+		if (ratio >= midThreshold) {
+			return {
+				barClass: "bg-amber-500 dark:bg-amber-400",
+				textClass: "text-amber-700 dark:text-amber-300",
+			};
+		}
+		return {
+			barClass: "bg-stone-400 dark:bg-stone-500",
+			textClass: "text-stone-600 dark:text-stone-400",
 		};
 	}
 	if (ratio >= highThreshold) {
@@ -174,15 +194,17 @@ function MetricProgressBar({
 	detailText,
 	highThreshold,
 	midThreshold,
+	invert = false,
 }: {
 	label: string;
 	ratio: number | null;
 	detailText?: string;
 	highThreshold: number;
 	midThreshold: number;
+	invert?: boolean;
 }) {
 	const pct = ratio === null ? 0 : clampPercent(ratio);
-	const tone = getRatioTone(ratio, highThreshold, midThreshold);
+	const tone = getRatioTone(ratio, highThreshold, midThreshold, invert);
 
 	return (
 		<div className="min-w-[140px] flex-1 rounded-xl border border-stone-200/60 bg-stone-50/70 px-2.5 py-2 dark:border-stone-800/70 dark:bg-stone-950/40">
@@ -282,6 +304,12 @@ export function FeedHealthView({
 			sorted.sort((a, b) => a.open_rate - b.open_rate || b.article_count - a.article_count);
 		} else if (sortKey === "avg_score") {
 			sorted.sort((a, b) => (b.avg_score ?? -1) - (a.avg_score ?? -1));
+		} else if (sortKey === "duplicate_rate") {
+			sorted.sort((a, b) => {
+				const rateA = a.duplicate_rate ?? (a.article_count > 0 ? (a.duplicate_count ?? 0) / a.article_count : 0);
+				const rateB = b.duplicate_rate ?? (b.article_count > 0 ? (b.duplicate_count ?? 0) / b.article_count : 0);
+				return rateB - rateA || (b.duplicate_count ?? 0) - (a.duplicate_count ?? 0);
+			});
 		}
 		return sorted;
 	}, [feeds, tab, sortKey]);
@@ -840,6 +868,14 @@ export function FeedHealthView({
 								const busy = busyFeedId === feed.feed_id || batchBusy;
 								const hasErrorDetail = Boolean(feed.last_error);
 								const errorOpen = Boolean(expandedErrors[feed.feed_id]);
+								const duplicateCount = feed.duplicate_count ?? 0;
+								const duplicateRate =
+									typeof feed.duplicate_rate === "number"
+										? feed.duplicate_rate
+										: feed.article_count > 0
+											? duplicateCount / feed.article_count
+											: 0;
+								const isHighDuplicateFeed = feed.article_count > 0 && duplicateCount > 0 && duplicateRate >= 0.7;
 
 								const badgeClass =
 									feed.recommendation === "suggest_unsubscribe"
@@ -898,6 +934,15 @@ export function FeedHealthView({
 															)}
 															<span>{badgeText}</span>
 														</span>
+														{isHighDuplicateFeed && (
+															<span
+																title={`近 ${days} 天重复率 ${clampPercent(duplicateRate)}%（${duplicateCount}/${feed.article_count}）`}
+																className="inline-flex items-center gap-1 rounded-md bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 tabular-nums dark:bg-rose-500/20 dark:text-rose-300"
+															>
+																<Layers className="h-3 w-3" />
+																<span>高重复 {clampPercent(duplicateRate)}%</span>
+															</span>
+														)}
 														{(feed.error_count > 0 || hasErrorDetail) &&
 															(hasErrorDetail ? (
 																<button
@@ -927,6 +972,16 @@ export function FeedHealthView({
 													<p className="mt-1 text-xs text-stone-500 dark:text-stone-400">
 														{feed.recommendation_reason}
 													</p>
+
+													{isHighDuplicateFeed && (
+														<div className="mt-2 flex items-center gap-1.5 rounded-xl border border-rose-200/80 bg-rose-50/75 px-3 py-1.5 text-[11px] font-medium text-rose-800 dark:border-rose-500/30 dark:bg-rose-950/35 dark:text-rose-200">
+															<Layers className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+															<span>
+																高重复源：重复率 {clampPercent(duplicateRate)}%（{duplicateCount}/{feed.article_count}
+																），建议降级或退订
+															</span>
+														</div>
+													)}
 
 													{/* Expandable Last Error Panel */}
 													{hasErrorDetail && errorOpen && (
@@ -965,6 +1020,20 @@ export function FeedHealthView({
 															highThreshold={0.35}
 															midThreshold={0.15}
 														/>
+														{(duplicateCount > 0 || typeof feed.duplicate_rate === "number") && (
+															<MetricProgressBar
+																label="跨源重复率"
+																ratio={feed.article_count > 0 ? duplicateRate : null}
+																detailText={
+																	feed.article_count > 0
+																		? `(${duplicateCount}/${feed.article_count})`
+																		: undefined
+																}
+																highThreshold={0.7}
+																midThreshold={0.35}
+																invert
+															/>
+														)}
 													</div>
 
 													{/* Secondary Compact Stats */}
@@ -995,6 +1064,11 @@ export function FeedHealthView({
 														)}
 														{feed.muted_count > 0 && (
 															<span className="text-stone-400">规则拦截 {feed.muted_count}</span>
+														)}
+														{duplicateCount > 0 && (
+															<span className={isHighDuplicateFeed ? "font-medium text-rose-600 dark:text-rose-400" : "text-stone-400"}>
+																重复折叠 {duplicateCount}（{clampPercent(duplicateRate)}%）
+															</span>
 														)}
 													</div>
 												</div>

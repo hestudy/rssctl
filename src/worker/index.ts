@@ -1,5 +1,10 @@
 import app from "./app";
 import { drainPendingBatchTitleTranslations, generateDailyDigest } from "./services/ai";
+import {
+	pruneExpiredDedupVectors,
+	runSemanticDedupBatch,
+	sweepDuplicateCanonicals,
+} from "./services/dedup";
 import { ingestNewsletterEmail } from "./services/email-ingest";
 import { runLowScoreAutoDecay } from "./services/maintenance";
 import { refreshDueFeeds } from "./services/rss-fetcher";
@@ -23,7 +28,19 @@ export default {
 
 		// Daily digest cron (UTC 00:00 -> Beijing 08:00; date resolved via settings.digest_timezone)
 		if (controller.cron === "0 0 * * *") {
-			const [digest, decay] = await Promise.all([generateDailyDigest(env), runLowScoreAutoDecay(env)]);
+			const [digest, decay, vectorPrune] = await Promise.all([
+				generateDailyDigest(env),
+				runLowScoreAutoDecay(env),
+				pruneExpiredDedupVectors(env, 7).catch((pruneErr) => {
+					console.error(
+						JSON.stringify({
+							message: "daily dedup vector pruning failed",
+							error: pruneErr instanceof Error ? pruneErr.message : String(pruneErr),
+						}),
+					);
+					return { deletedCount: 0, skippedReason: "error" };
+				}),
+			]);
 			console.log(
 				JSON.stringify({
 					message: "daily digest generated",
@@ -33,17 +50,58 @@ export default {
 					usedFallback: digest.meta?.used_fallback ?? false,
 					timezone: digest.meta?.timezone ?? null,
 					autoDecayed: decay.archivedCount,
+					prunedVectors: vectorPrune.deletedCount,
 				}),
 			);
 			return;
 		}
 
-		// Recurring feed polling (every 5 minutes, batched to stay well within limits)
+		// Recurring feed polling (every 5 minutes, 3-stage barrier batched across up to 12 feeds)
 		const results = await refreshDueFeeds(env, 12);
 		const inserted = results.reduce((sum, r) => sum + r.insertedCount, 0);
+		const deduped = results.reduce((sum, r) => sum + (r.dedupedCount ?? 0), 0);
 
-		// Gently drain up to 6 recent pending AI summaries per tick (respecting global toggle & daily cap)
 		const settings = await getAppSettings(env);
+
+		// Drain any remaining `semantic_state = 0` canonicals within remaining subrequest budget
+		let semanticMerged = 0;
+		const remainingSemanticBudget = Math.max(0, 12 - results.length);
+		if (
+			remainingSemanticBudget > 0 &&
+			settings.dedup_enabled !== "false" &&
+			settings.dedup_semantic_enabled !== "false"
+		) {
+			try {
+				const semRes = await runSemanticDedupBatch(env, {
+					maxVectorizeQueries: remainingSemanticBudget,
+					settings,
+				});
+				semanticMerged = semRes.mergedCount;
+			} catch (semErr) {
+				console.error(
+					JSON.stringify({
+						message: "cron semantic dedup drain failed",
+						error: semErr instanceof Error ? semErr.message : String(semErr),
+					}),
+				);
+			}
+		}
+
+		// Lightweight idempotent cross-isolate safety net for duplicate canonical_url_hash groups
+		let sweptDuplicates = 0;
+		try {
+			const sweepRes = await sweepDuplicateCanonicals(env);
+			sweptDuplicates = sweepRes.foldedCount;
+		} catch (sweepErr) {
+			console.error(
+				JSON.stringify({
+					message: "cron duplicate canonical sweep failed",
+					error: sweepErr instanceof Error ? sweepErr.message : String(sweepErr),
+				}),
+			);
+		}
+
+		// Gently drain up to 6 recent pending canonical AI summaries per tick (respecting global toggle & daily cap)
 		const usage = await getDailyAutoAiUsage(env, settings);
 		const remainingQuota = usage.limit > 0 ? Math.max(0, usage.limit - usage.used) : 6;
 		const requeueLimit = settings.ai_enabled === "true" ? Math.min(6, remainingQuota) : 0;
@@ -54,7 +112,12 @@ export default {
 			const { results: pendingRows } = await env.DB.prepare(
 				`SELECT a.id, a.feed_id FROM articles a
 				 JOIN feeds f ON f.id = a.feed_id
-				 WHERE a.ai_status = 'pending' AND a.is_muted = 0 AND a.is_disliked = 0 AND f.ai_summary_enabled = 1 AND a.published_at >= ?
+				 WHERE a.ai_status = 'pending'
+				   AND a.canonical_article_id IS NULL
+				   AND a.is_muted = 0
+				   AND a.is_disliked = 0
+				   AND f.ai_summary_enabled = 1
+				   AND a.published_at >= ?
 				 ORDER BY a.is_boosted DESC, a.published_at DESC
 				 LIMIT ?`,
 			)
@@ -89,7 +152,7 @@ export default {
 			);
 		}
 
-		// Auto-archive expired unread low-score articles
+		// Auto-archive expired unread low-score articles (with cluster cascade)
 		let autoDecayed = 0;
 		try {
 			const decay = await runLowScoreAutoDecay(env);
@@ -108,6 +171,9 @@ export default {
 				message: "cron feed batch finished",
 				checked: results.length,
 				inserted,
+				deduped,
+				semanticMerged,
+				sweptDuplicates,
 				requeued,
 				batchTranslated,
 				autoDecayed,

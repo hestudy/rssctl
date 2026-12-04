@@ -33,6 +33,7 @@ import type {
 	SummaryStyle,
 	TranslationSegment,
 } from "../../shared/types";
+import { canonicalizeUrl, extractTitleBigrams, jaccardSimilarity } from "./dedup";
 import { countEffectiveWords, htmlToLlmContext, needsTitleTranslation } from "./sanitizer";
 import {
 	DEFAULT_AI_MIN_WORDS,
@@ -147,6 +148,7 @@ export interface DigestCandidateRow {
 	feed_type?: FeedType | string | null;
 	feed_icon_url?: string | null;
 	folder_name?: string | null;
+	dedup_cluster_id?: string | null;
 }
 
 export interface CuratedDigestSibling {
@@ -180,6 +182,7 @@ export interface CuratedDigestItem {
 	is_starred: boolean;
 	is_read: boolean;
 	rank_score: number;
+	dedup_cluster_id?: string | null;
 	merged_siblings: CuratedDigestSibling[];
 }
 
@@ -256,45 +259,6 @@ const VALID_SCORE_FLAGS = new Set<AiScoreFlag>([
 	"clickbait",
 	"truncated_snippet",
 	"duplicate_coverage",
-]);
-
-const LATIN_STOPWORDS = new Set<string>([
-	"the",
-	"and",
-	"for",
-	"with",
-	"from",
-	"that",
-	"this",
-	"into",
-	"your",
-	"our",
-	"are",
-	"was",
-	"were",
-	"have",
-	"has",
-	"had",
-	"not",
-	"but",
-	"you",
-	"all",
-	"can",
-	"how",
-	"why",
-	"what",
-	"when",
-	"where",
-	"who",
-	"new",
-	"now",
-	"about",
-	"over",
-	"more",
-	"after",
-	"before",
-	"using",
-	"via",
 ]);
 
 const CONTENT_TYPE_LABELS_ZH: Record<AiContentType, string> = {
@@ -539,7 +503,7 @@ export function parseDigestMeta(raw: string | null | undefined): DigestMeta | nu
 	}
 }
 
-async function runLlmCompletion(
+export async function runLlmCompletion(
 	env: Env,
 	settings: AppSettings,
 	messages: ChatMessage[],
@@ -710,64 +674,7 @@ function matchesTopicKeywords(haystack: string, rawTopics: string): boolean {
 }
 
 function canonicalizeUrlForDedup(rawUrl: string | null | undefined): string {
-	if (!rawUrl) return "";
-	try {
-		const u = new URL(rawUrl.trim());
-		const dropParams = new Set([
-			"utm_source",
-			"utm_medium",
-			"utm_campaign",
-			"utm_term",
-			"utm_content",
-			"ref",
-			"source",
-			"fbclid",
-			"gclid",
-		]);
-		for (const key of Array.from(u.searchParams.keys())) {
-			if (dropParams.has(key.toLowerCase())) {
-				u.searchParams.delete(key);
-			}
-		}
-		const host = u.hostname.toLowerCase().replace(/^www\./, "");
-		const path = u.pathname.replace(/\/+$/, "") || "/";
-		const qs = u.searchParams.toString();
-		return `${host}${path}${qs ? `?${qs}` : ""}`;
-	} catch {
-		return "";
-	}
-}
-
-function extractTitleBigrams(text: string): Set<string> {
-	const result = new Set<string>();
-	if (!text) return result;
-	const normalized = text.normalize("NFKC").toLowerCase();
-
-	// CJK / Kana / Hangul character 2-grams (works accurately for Chinese/Japanese/Korean without FTS5 unicode61)
-	const cjkRuns = normalized.match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) || [];
-	for (const run of cjkRuns) {
-		if (run.length === 1) {
-			result.add(`c:${run}`);
-		} else {
-			for (let i = 0; i < run.length - 1; i++) {
-				result.add(`c:${run.slice(i, i + 2)}`);
-			}
-		}
-	}
-
-	// Latin + numeric tokens and word bigrams (collapse hyphenated product names like GPT-5 -> gpt5)
-	const latinWords = (normalized.match(/[a-z0-9]+(?:[-.][a-z0-9]+)*/g) || [])
-		.map((w) => w.replace(/[-.]/g, ""))
-		.filter((w) => w.length >= 2 && !LATIN_STOPWORDS.has(w));
-
-	for (let i = 0; i < latinWords.length; i++) {
-		result.add(`w:${latinWords[i]}`);
-		if (i + 1 < latinWords.length) {
-			result.add(`wb:${latinWords[i]}_${latinWords[i + 1]}`);
-		}
-	}
-
-	return result;
+	return canonicalizeUrl(rawUrl) ?? "";
 }
 
 function normalizeEntityTokens(entities: string[] | undefined): Set<string> {
@@ -784,17 +691,6 @@ function normalizeEntityTokens(entities: string[] | undefined): Set<string> {
 		}
 	}
 	return out;
-}
-
-function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
-	if (a.size === 0 || b.size === 0) return 0;
-	let intersection = 0;
-	const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
-	for (const item of smaller) {
-		if (larger.has(item)) intersection++;
-	}
-	const union = a.size + b.size - intersection;
-	return union === 0 ? 0 : intersection / union;
 }
 
 function computePairStorySimilarity(
@@ -1431,6 +1327,7 @@ export async function enrichArticleWithAi(
 				 FROM articles
 				 WHERE fetched_at >= ?
 				   AND id != ?
+				   AND canonical_article_id IS NULL
 				   AND is_muted = 0
 				   AND ai_status = 'done'
 				 ORDER BY fetched_at DESC
@@ -1504,7 +1401,7 @@ export async function enrichArticleWithAi(
 
 export type AutoAiEnrichResult =
 	| { skipped: false; summary: ArticleSummaryOutput; wordCount: number }
-	| { skipped: true; reason: "disabled" | "daily_limit" | "too_short"; wordCount?: number };
+	| { skipped: true; reason: "disabled" | "daily_limit" | "too_short" | "duplicate"; wordCount?: number };
 
 export async function enrichArticleIfEligible(
 	env: Env,
@@ -1514,6 +1411,29 @@ export async function enrichArticleIfEligible(
 	if (options.force) {
 		const summary = await enrichArticleWithAi(env, articleId, { mode: options.mode });
 		return { skipped: false, summary, wordCount: 0 };
+	}
+
+	const article = await env.DB.prepare(
+		"SELECT id, content_r2_key, excerpt, canonical_article_id, ai_status FROM articles WHERE id = ?",
+	)
+		.bind(articleId)
+		.first<{
+			id: string;
+			content_r2_key: string | null;
+			excerpt: string;
+			canonical_article_id: string | null;
+			ai_status: string;
+		}>();
+	if (!article) throw new Error(`Article ${articleId} not found`);
+
+	// Folded cross-feed duplicates reuse the canonical article's AI summary; never spend LLM tokens on them
+	if (article.canonical_article_id !== null) {
+		if (article.ai_status === "pending" || article.ai_status === "processing") {
+			await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+				.bind(articleId)
+				.run();
+		}
+		return { skipped: true, reason: "duplicate" };
 	}
 
 	const settings = await getAppSettings(env);
@@ -1531,11 +1451,6 @@ export async function enrichArticleIfEligible(
 			.run();
 		return { skipped: true, reason: "daily_limit" };
 	}
-
-	const article = await env.DB.prepare("SELECT id, content_r2_key, excerpt FROM articles WHERE id = ?")
-		.bind(articleId)
-		.first<{ id: string; content_r2_key: string | null; excerpt: string }>();
-	if (!article) throw new Error(`Article ${articleId} not found`);
 
 	const obj = article.content_r2_key ? await env.BUCKET.get(article.content_r2_key) : null;
 	const contentHtml = obj ? await obj.text() : `<p>${article.excerpt}</p>`;
@@ -1661,6 +1576,7 @@ export async function drainPendingBatchTitleTranslations(
 	const { results } = await env.DB.prepare(
 		`SELECT id, title FROM articles
 		 WHERE ai_status = 'skipped'
+		   AND canonical_article_id IS NULL
 		   AND is_muted = 0
 		   AND is_disliked = 0
 		   AND (title_zh IS NULL OR title_zh = '')
@@ -2200,6 +2116,7 @@ export function curateDigestCandidates(
 			is_starred: Boolean(entry.row.is_starred),
 			is_read: Boolean(entry.row.is_read),
 			rank_score: entry.rankScore,
+			dedup_cluster_id: entry.row.dedup_cluster_id ?? null,
 			merged_siblings: [],
 		});
 	}
@@ -2623,6 +2540,7 @@ export async function generateDailyDigest(
 		const whereParts = [
 			"a.fetched_at >= ?",
 			"a.fetched_at <= ?",
+			"a.canonical_article_id IS NULL",
 			"a.is_muted = 0",
 			"a.is_disliked = 0",
 			"(a.is_boosted = 1 OR (a.ai_score IS NOT NULL AND a.ai_score >= ?))",
@@ -2637,7 +2555,7 @@ export async function generateDailyDigest(
 		}
 		const sql = `SELECT a.id, a.feed_id, a.title, a.title_zh, a.url, a.author, a.published_at, a.fetched_at,
 		        a.excerpt, a.ai_tldr, a.ai_points_json, a.ai_tags_json, a.ai_score, a.ai_score_100,
-		        a.ai_content_type, a.ai_meta_json, a.is_boosted, a.is_starred, a.is_read,
+		        a.ai_content_type, a.ai_meta_json, a.is_boosted, a.is_starred, a.is_read, a.dedup_cluster_id,
 		        f.title AS feed_title, f.tier AS feed_tier, f.type AS feed_type, f.icon_url AS feed_icon_url,
 		        fl.name AS folder_name
 		 FROM articles a
@@ -2711,6 +2629,65 @@ export async function generateDailyDigest(
 		focusTopic,
 		interestTopics: settings.interest_topics,
 	});
+
+	// Seed merged_siblings directly from persisted dedup_cluster_id members so digests reflect
+	// multi-source coverage & mark-digest-read covers folded duplicates seamlessly.
+	const clusterIds = Array.from(
+		new Set(curated.items.map((item) => item.dedup_cluster_id).filter((id): id is string => Boolean(id))),
+	);
+	if (clusterIds.length > 0) {
+		const placeholders = clusterIds.map(() => "?").join(",");
+		const { results: clusterSiblings } = await env.DB.prepare(
+			`SELECT a.id, a.dedup_cluster_id, a.title, a.title_zh, a.url, f.title AS feed_title
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.dedup_cluster_id IN (${placeholders})
+			   AND a.canonical_article_id IS NOT NULL
+			   AND a.is_muted = 0`,
+		)
+			.bind(...clusterIds)
+			.all<{
+				id: string;
+				dedup_cluster_id: string;
+				title: string;
+				title_zh: string | null;
+				url: string | null;
+				feed_title: string;
+			}>()
+			.catch(() => ({
+				results: [] as Array<{
+					id: string;
+					dedup_cluster_id: string;
+					title: string;
+					title_zh: string | null;
+					url: string | null;
+					feed_title: string;
+				}>,
+			}));
+
+		const siblingsByCluster = new Map<string, CuratedDigestSibling[]>();
+		for (const sib of clusterSiblings) {
+			const list = siblingsByCluster.get(sib.dedup_cluster_id) || [];
+			list.push({
+				id: sib.id,
+				title: sib.title_zh || sib.title,
+				feed_title: sib.feed_title,
+				url: sib.url,
+			});
+			siblingsByCluster.set(sib.dedup_cluster_id, list);
+		}
+		for (const item of curated.items) {
+			if (!item.dedup_cluster_id) continue;
+			const dbSibs = siblingsByCluster.get(item.dedup_cluster_id);
+			if (!dbSibs) continue;
+			for (const sib of dbSibs) {
+				if (item.merged_siblings.length >= 5) break;
+				if (sib.id !== item.id && !item.merged_siblings.some((existing) => existing.id === sib.id)) {
+					item.merged_siblings.push(sib);
+				}
+			}
+		}
+	}
 
 	const editionTitleSuffix = windowInfo.editionType === "weekly" ? "每周信息简报" : "每日信息简报";
 	const defaultTitle = `${windowInfo.digestDate} ${editionTitleSuffix}`;

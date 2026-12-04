@@ -29,6 +29,55 @@ export type ArticleSummarizeMode = "standard" | "deep";
 export type ArticleSortMode = "latest" | "score";
 export type DigestEditionType = "daily" | "weekly";
 export type DigestScope = "all" | "unread" | "folder";
+export type DedupState = "none" | "canonical" | "duplicate" | "unmerged";
+export type DedupMode = "inherit" | "enabled" | "disabled";
+export type SourceRole = "auto" | "original" | "aggregator";
+export type DedupSensitivity = "strict" | "balanced" | "aggressive";
+export type DedupMatchReason =
+	| "exact_url"
+	| "canonical_link"
+	| "content_hash"
+	| "title_sim"
+	| "simhash"
+	| "semantic"
+	| "cross_lang_semantic"
+	| "manual";
+
+export interface DedupSibling {
+	id: string;
+	feed_id: string;
+	feed_title: string;
+	feed_icon_url: string | null;
+	source_role: SourceRole;
+	url: string | null;
+	comments_url: string | null;
+	title: string;
+	title_zh: string | null;
+	published_at: number;
+	fulltext_status: FulltextStatus;
+	ai_score: number | null;
+	dedup_match_reason: DedupMatchReason | null;
+	dedup_score: number | null;
+	is_canonical: boolean;
+}
+
+export interface DedupCanonicalRef {
+	id: string;
+	feed_id: string;
+	feed_title: string;
+	title: string;
+	title_zh: string | null;
+}
+
+export interface DedupBackfillResult {
+	scanned: number;
+	fingerprinted: number;
+	merged: number;
+	clusters_created: number;
+	dry_run: boolean;
+	next_cursor: string | null;
+	done: boolean;
+}
 
 export interface AiSubscores {
 	depth: number;
@@ -75,6 +124,8 @@ export interface Feed {
 	fulltext_mode: FulltextMode;
 	ai_summary_enabled: number;
 	auto_translate: number;
+	dedup_mode?: DedupMode;
+	source_role?: SourceRole;
 	created_at: number;
 	updated_at: number;
 	unread_count?: number;
@@ -114,6 +165,17 @@ export interface ArticleSummary {
 	opened_at: number | null;
 	read_at: number | null;
 	has_translation: boolean;
+	canonical_url?: string | null;
+	comments_url?: string | null;
+	dedup_cluster_id?: string | null;
+	canonical_article_id?: string | null;
+	dedup_state?: DedupState;
+	dedup_sibling_count?: number;
+	dedup_match_reason?: DedupMatchReason | null;
+	dedup_score?: number | null;
+	dedup_sibling_feeds?: string[];
+	dedup_comments_url?: string | null;
+	canonical_feed_title?: string | null;
 }
 
 export interface TranslationSegment {
@@ -135,6 +197,9 @@ export interface ArticleTranslation {
 export interface ArticleDetail extends ArticleSummary {
 	content_html: string;
 	translation: ArticleTranslation | null;
+	cluster_siblings?: DedupSibling[];
+	canonical_article?: DedupCanonicalRef | null;
+	ai_reused_from_canonical?: boolean;
 }
 
 export interface DigestGenerateOptions {
@@ -265,6 +330,12 @@ export interface AppSettings {
 	summary_style: SummaryStyle;
 	summary_focus: string;
 	digest_timezone: string;
+	dedup_enabled: string;
+	dedup_sensitivity: DedupSensitivity;
+	dedup_window_hours: string;
+	dedup_keep_aggregator_links: string;
+	dedup_semantic_enabled: string;
+	dedup_llm_tiebreaker_enabled: string;
 }
 
 export type SettingsUpdate = Partial<Record<keyof AppSettings, string>>;
@@ -305,6 +376,8 @@ export interface FeedHealthItem {
 	starred_count: number;
 	disliked_count: number;
 	muted_count: number;
+	duplicate_count?: number;
+	duplicate_rate?: number;
 	unread_count: number;
 	high_score_rate: number | null;
 	open_rate: number;

@@ -8,6 +8,7 @@ import {
 } from "../../shared/article-dom";
 import type { FulltextMode, FulltextStatus } from "../../shared/types";
 import { isSafeHttpUrl } from "./crypto";
+import { recheckCanonicalAfterFulltext } from "./dedup";
 import { countEffectiveWords, createExcerpt, htmlToPlainText, sanitizeHtml } from "./sanitizer";
 
 const TRUNCATION_PATTERNS = [
@@ -171,13 +172,54 @@ export function preNormalizeLazyImagesForReadability(
 	}
 }
 
+interface ExtractedFulltextPayload {
+	html: string;
+	finalUrl: string;
+	canonicalLink: string | null;
+}
+
+function extractCanonicalLinkFromDocument(
+	document: ReturnType<typeof parseHTML>["document"],
+	baseUrl: string,
+): string | null {
+	const tryResolve = (raw: string | null | undefined): string | null => {
+		if (!raw) return null;
+		const trimmed = raw.trim();
+		if (!trimmed) return null;
+		try {
+			const resolved = new URL(trimmed, baseUrl).toString();
+			return isSafeHttpUrl(resolved) ? resolved : null;
+		} catch {
+			return null;
+		}
+	};
+
+	for (const link of queryElements(document, "link[rel][href]")) {
+		const rel = (link.getAttribute("rel") || "").toLowerCase().trim();
+		if (rel.split(/\s+/).includes("canonical")) {
+			const resolved = tryResolve(link.getAttribute("href"));
+			if (resolved) return resolved;
+		}
+	}
+
+	for (const meta of queryElements(document, "meta[property][content], meta[name][content]")) {
+		const prop = (meta.getAttribute("property") || meta.getAttribute("name") || "").toLowerCase().trim();
+		if (prop === "og:url") {
+			const resolved = tryResolve(meta.getAttribute("content"));
+			if (resolved) return resolved;
+		}
+	}
+
+	return null;
+}
+
 /**
  * Tier 2: Lightweight HTTP fetch + linkedom + @mozilla/readability
  */
 async function extractViaFetch(
 	url: string,
 	articleTitle?: string | null,
-): Promise<string | null> {
+): Promise<ExtractedFulltextPayload | null> {
 	if (!isSafeHttpUrl(url)) return null;
 
 	const res = await fetch(url, {
@@ -202,6 +244,7 @@ async function extractViaFetch(
 
 	const finalUrl = res.url && isSafeHttpUrl(res.url) ? res.url : url;
 	const { document } = parseHTML(rawHtml);
+	const canonicalLink = extractCanonicalLinkFromDocument(document, finalUrl);
 	// Provide final post-redirect base URI & promote lazy images before Readability runs
 	applyBaseHref(document, finalUrl);
 	preNormalizeLazyImagesForReadability(document);
@@ -216,7 +259,7 @@ async function extractViaFetch(
 	});
 	const plain = htmlToPlainText(cleaned);
 	if (isBlockedOrErrorPage(plain, parsed.title || document.title)) return null;
-	return plain.length >= 180 ? cleaned : null;
+	return plain.length >= 180 ? { html: cleaned, finalUrl, canonicalLink } : null;
 }
 
 /**
@@ -227,7 +270,7 @@ async function extractViaBrowserRun(
 	env: Env,
 	url: string,
 	articleTitle?: string | null,
-): Promise<string | null> {
+): Promise<ExtractedFulltextPayload | null> {
 	if (!isSafeHttpUrl(url) || !env.BROWSER) return null;
 
 	try {
@@ -242,6 +285,7 @@ async function extractViaBrowserRun(
 		if (json.success && typeof json.result === "string" && json.result.length > 200) {
 			const finalUrl = json.url && isSafeHttpUrl(json.url) ? json.url : url;
 			const { document } = parseHTML(json.result);
+			const canonicalLink = extractCanonicalLinkFromDocument(document, finalUrl);
 			applyBaseHref(document, finalUrl);
 			preNormalizeLazyImagesForReadability(document);
 			const reader = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0]);
@@ -256,7 +300,7 @@ async function extractViaBrowserRun(
 			});
 			const plain = htmlToPlainText(cleaned);
 			if (!isBlockedOrErrorPage(plain, parsed?.title || document.title) && plain.length >= 150) {
-				return cleaned;
+				return { html: cleaned, finalUrl, canonicalLink };
 			}
 		}
 	} catch (err) {
@@ -276,7 +320,13 @@ export async function extractFulltextForArticle(
 	env: Env,
 	articleId: string,
 	options: { force?: boolean; preferBrowser?: boolean } = {},
-): Promise<{ status: FulltextStatus; updated: boolean; excerpt?: string }> {
+): Promise<{
+	status: FulltextStatus;
+	updated: boolean;
+	excerpt?: string;
+	foldedAsDuplicate?: boolean;
+	canonicalArticleId?: string | null;
+}> {
 	const row = await env.DB.prepare(
 		`SELECT a.id, a.feed_id, a.title, a.url, a.content_r2_key, a.fulltext_status, f.fulltext_mode
 		 FROM articles a
@@ -306,13 +356,13 @@ export async function extractFulltextForArticle(
 	}
 
 	const useBrowserFirst = options.preferBrowser || row.fulltext_mode === "browser";
-	let extractedHtml: string | null = null;
+	let extracted: ExtractedFulltextPayload | null = null;
 	let newStatus: FulltextStatus = row.fulltext_status;
 
 	if (!useBrowserFirst) {
 		try {
-			extractedHtml = await extractViaFetch(row.url, row.title);
-			if (extractedHtml) {
+			extracted = await extractViaFetch(row.url, row.title);
+			if (extracted) {
 				newStatus = "fetched";
 			}
 		} catch (err) {
@@ -328,15 +378,15 @@ export async function extractFulltextForArticle(
 	}
 
 	// Fallback to Tier 3 Browser Run when Tier 2 failed or browser mode is explicitly requested
-	if (!extractedHtml) {
-		extractedHtml = await extractViaBrowserRun(env, row.url, row.title);
-		if (extractedHtml) {
+	if (!extracted) {
+		extracted = await extractViaBrowserRun(env, row.url, row.title);
+		if (extracted) {
 			newStatus = "browser";
 		} else if (useBrowserFirst) {
 			// If browser mode was preferred but unavailable, still try lightweight fetch as fallback
 			try {
-				extractedHtml = await extractViaFetch(row.url, row.title);
-				if (extractedHtml) {
+				extracted = await extractViaFetch(row.url, row.title);
+				if (extracted) {
 					newStatus = "fetched";
 				}
 			} catch {
@@ -345,7 +395,7 @@ export async function extractFulltextForArticle(
 		}
 	}
 
-	if (!extractedHtml) {
+	if (!extracted) {
 		if (options.force) {
 			await env.DB.prepare("UPDATE articles SET fulltext_status = 'failed' WHERE id = ?")
 				.bind(articleId)
@@ -356,16 +406,16 @@ export async function extractFulltextForArticle(
 	}
 
 	// Only overwrite if extracted content is meaningfully richer and does not wipe out RSS images
-	if (!shouldOverwriteWithFulltext({ existingHtml, extractedHtml, force: options.force })) {
+	if (!shouldOverwriteWithFulltext({ existingHtml, extractedHtml: extracted.html, force: options.force })) {
 		return { status: row.fulltext_status, updated: false };
 	}
 
 	const contentKey = row.content_r2_key || `articles/${row.feed_id}/${row.id}/content.html`;
-	await env.BUCKET.put(contentKey, extractedHtml, {
+	await env.BUCKET.put(contentKey, extracted.html, {
 		httpMetadata: { contentType: "text/html; charset=utf-8" },
 	});
 
-	const excerpt = createExcerpt(extractedHtml);
+	const excerpt = createExcerpt(extracted.html);
 	// Invalidate stale translation_r2_key since article body HTML has changed.
 	// Intentionally preserve existing ai_tldr / ai_points_json / ai_meta_json so the UI can detect
 	// stale snippet-based summaries (`fulltext_status` in ['fetched','browser'] && `ai_meta.summary_source === 'rss'`)
@@ -376,5 +426,27 @@ export async function extractFulltextForArticle(
 		.bind(contentKey, newStatus, excerpt, articleId)
 		.run();
 
-	return { status: newStatus, updated: true, excerpt };
+	// Tail-of-fulltext canonical recheck (0 extra Workflow steps): persists resolved redirect/rel=canonical
+	// & fulltext content_hash and folds or promotes before ai-summarize runs.
+	let foldedAsDuplicate = false;
+	let canonicalArticleId: string | null = null;
+	try {
+		const recheck = await recheckCanonicalAfterFulltext(env, articleId, {
+			finalUrl: extracted.finalUrl,
+			canonicalLink: extracted.canonicalLink,
+			extractedHtml: extracted.html,
+		});
+		foldedAsDuplicate = recheck.action === "folded_self";
+		canonicalArticleId = recheck.canonicalArticleId;
+	} catch (recheckErr) {
+		console.error(
+			JSON.stringify({
+				message: "post-fulltext canonical recheck failed",
+				articleId,
+				error: recheckErr instanceof Error ? recheckErr.message : String(recheckErr),
+			}),
+		);
+	}
+
+	return { status: newStatus, updated: true, excerpt, foldedAsDuplicate, canonicalArticleId };
 }

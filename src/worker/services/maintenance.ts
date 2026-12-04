@@ -41,24 +41,79 @@ export async function runLowScoreAutoDecay(
 	const now = Math.floor(Date.now() / 1000);
 	const cutoffTs = now - cutoffHours * 3600;
 
-	const res = await env.DB.prepare(
-		`UPDATE articles
-		 SET is_read = 1, read_at = COALESCE(read_at, ?)
-		 WHERE is_read = 0
-		   AND is_starred = 0
-		   AND is_boosted = 0
-		   AND published_at < ?
+	// Decay only canonical/standalone articles (skipping any cluster that has a starred or boosted member),
+	// and cascade is_read = 1 to all siblings sharing their dedup_cluster_id.
+	const { results: eligibleCanonicals } = await env.DB.prepare(
+		`SELECT a.id, a.dedup_cluster_id
+		 FROM articles a
+		 WHERE a.is_read = 0
+		   AND a.is_starred = 0
+		   AND a.is_boosted = 0
+		   AND a.canonical_article_id IS NULL
+		   AND a.published_at < ?
 		   AND (
-		     (ai_score IS NOT NULL AND ai_score <= ?)
-		     OR (ai_status = 'skipped' AND feed_id IN (SELECT id FROM feeds WHERE tier != 'core'))
-		   )`,
+		     (a.ai_score IS NOT NULL AND a.ai_score <= ?)
+		     OR (a.ai_status = 'skipped' AND a.feed_id IN (SELECT id FROM feeds WHERE tier != 'core'))
+		   )
+		   AND (
+		     a.dedup_cluster_id IS NULL
+		     OR NOT EXISTS (
+		       SELECT 1 FROM articles s
+		       WHERE s.dedup_cluster_id = a.dedup_cluster_id
+		         AND (s.is_starred = 1 OR s.is_boosted = 1)
+		     )
+		   )
+		 LIMIT 1000`,
 	)
-		.bind(now, cutoffTs, maxScore)
-		.run();
+		.bind(cutoffTs, maxScore)
+		.all<{ id: string; dedup_cluster_id: string | null }>();
+
+	if (eligibleCanonicals.length === 0) {
+		return {
+			enabled,
+			archivedCount: 0,
+			cutoffHours,
+			maxScore,
+		};
+	}
+
+	const canonicalIds = eligibleCanonicals.map((r) => r.id);
+	const clusterIds = Array.from(
+		new Set(eligibleCanonicals.map((r) => r.dedup_cluster_id).filter((id): id is string => Boolean(id))),
+	);
+
+	const statements: D1PreparedStatement[] = [];
+	const CHUNK_SIZE = 80;
+	for (let i = 0; i < canonicalIds.length; i += CHUNK_SIZE) {
+		const chunk = canonicalIds.slice(i, i + CHUNK_SIZE);
+		const ph = chunk.map(() => "?").join(",");
+		statements.push(
+			env.DB.prepare(
+				`UPDATE articles
+				 SET is_read = 1, read_at = COALESCE(read_at, ?)
+				 WHERE is_read = 0 AND id IN (${ph})`,
+			).bind(now, ...chunk),
+		);
+	}
+	for (let i = 0; i < clusterIds.length; i += CHUNK_SIZE) {
+		const chunk = clusterIds.slice(i, i + CHUNK_SIZE);
+		const ph = chunk.map(() => "?").join(",");
+		statements.push(
+			env.DB.prepare(
+				`UPDATE articles
+				 SET is_read = 1, read_at = COALESCE(read_at, ?)
+				 WHERE is_read = 0 AND dedup_cluster_id IN (${ph})`,
+			).bind(now, ...chunk),
+		);
+	}
+
+	for (let i = 0; i < statements.length; i += 90) {
+		await env.DB.batch(statements.slice(i, i + 90));
+	}
 
 	return {
 		enabled,
-		archivedCount: res.meta?.changes ?? 0,
+		archivedCount: canonicalIds.length,
 		cutoffHours,
 		maxScore,
 	};
@@ -184,6 +239,7 @@ interface FeedHealthSqlRow {
 	starred_count: number;
 	disliked_count: number;
 	muted_count: number;
+	duplicate_count: number;
 	unread_count: number;
 }
 
@@ -276,8 +332,10 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 				SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred_count,
 				SUM(CASE WHEN a.is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_count,
 				SUM(CASE WHEN a.is_muted = 1 THEN 1 ELSE 0 END) AS muted_count,
+				SUM(CASE WHEN a.canonical_article_id IS NOT NULL THEN 1 ELSE 0 END) AS duplicate_count,
 				SUM(CASE
 					WHEN a.id IS NOT NULL
+					  AND a.canonical_article_id IS NULL
 					  AND a.is_read = 0
 					  AND a.is_muted = 0
 					  AND a.is_disliked = 0
@@ -326,6 +384,8 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 		const starredCount = Number(row.starred_count ?? 0);
 		const dislikedCount = Number(row.disliked_count ?? 0);
 		const mutedCount = Number(row.muted_count ?? 0);
+		const duplicateCount = Number(row.duplicate_count ?? 0);
+		const duplicateRate = articleCount > 0 ? Math.round((duplicateCount / articleCount) * 10000) / 10000 : 0;
 		const unreadCount = Number(row.unread_count ?? 0);
 		const avgScore = row.avg_score !== null && row.avg_score !== undefined ? Math.round(Number(row.avg_score) * 10) / 10 : null;
 
@@ -364,6 +424,8 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 			starred_count: starredCount,
 			disliked_count: dislikedCount,
 			muted_count: mutedCount,
+			duplicate_count: duplicateCount,
+			duplicate_rate: duplicateRate,
 			unread_count: unreadCount,
 			...metrics,
 		};

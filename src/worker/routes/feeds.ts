@@ -1,6 +1,7 @@
 import { Hono } from "hono";
-import type { Feed, FeedTier, FilterRule, Folder, FulltextMode } from "../../shared/types";
+import type { DedupMode, Feed, FeedTier, FilterRule, Folder, FulltextMode, SourceRole } from "../../shared/types";
 import { isSafeHttpUrl } from "../services/crypto";
+import { repairClustersBeforeFeedDelete } from "../services/dedup";
 import { resolveDisplayIconUrl } from "../services/image-proxy";
 import {
 	applyFilterRulesToRecentArticles,
@@ -17,12 +18,23 @@ import {
 	parseOpml,
 	refreshDueFeeds,
 	refreshFeed,
+	refreshFeedsBatch,
 } from "../services/rss-fetcher";
 import { getAppSettings } from "../services/settings";
 
 const VALID_TIERS = new Set<string>(["core", "normal", "filter"]);
 function isValidTier(val: unknown): val is FeedTier {
 	return typeof val === "string" && VALID_TIERS.has(val);
+}
+
+const VALID_DEDUP_MODES = new Set<string>(["inherit", "enabled", "disabled"]);
+function isValidDedupMode(val: unknown): val is DedupMode {
+	return typeof val === "string" && VALID_DEDUP_MODES.has(val);
+}
+
+const VALID_SOURCE_ROLES = new Set<string>(["auto", "original", "aggregator"]);
+function isValidSourceRole(val: unknown): val is SourceRole {
+	return typeof val === "string" && VALID_SOURCE_ROLES.has(val);
 }
 
 const FAST_NEWS_FOLDER_PATTERN = /(时讯|快讯|论坛|热点|社交|推特|bluesky|breaking|newsflash|forum|social)/i;
@@ -120,7 +132,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 						COUNT(*) AS raw_unread,
 						SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
 					FROM articles
-					WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0
+					WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND canonical_article_id IS NULL
 					GROUP BY feed_id
 				) u ON u.feed_id = f.id
 				WHERE f.folder_id IS NOT NULL
@@ -155,6 +167,8 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
 				fetch_interval_min?: number;
+				dedup_mode?: DedupMode;
+				source_role?: SourceRole;
 			}>()
 			.catch(() => ({} as Record<string, never>));
 
@@ -182,6 +196,14 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		if (typeof body.auto_translate === "boolean") {
 			fields.push("auto_translate = ?");
 			values.push(body.auto_translate ? 1 : 0);
+		}
+		if (isValidDedupMode(body.dedup_mode)) {
+			fields.push("dedup_mode = ?");
+			values.push(body.dedup_mode);
+		}
+		if (isValidSourceRole(body.source_role)) {
+			fields.push("source_role = ?");
+			values.push(body.source_role);
 		}
 		if (typeof body.fetch_interval_min === "number" && Number.isFinite(body.fetch_interval_min)) {
 			const intervalMin = clampFetchIntervalMin(body.fetch_interval_min, 30);
@@ -232,10 +254,10 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 					COUNT(*) AS raw_unread,
 					SUM(CASE WHEN is_boosted = 1 OR ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_unread
 				 FROM articles
-				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0
+				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND canonical_article_id IS NULL
 				 GROUP BY feed_id`,
 			),
-			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0"),
+			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL"),
 			c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_starred = 1 AND is_muted = 0"),
 			c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles"),
 		]);
@@ -288,6 +310,8 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				ai_summary_enabled?: boolean;
 				auto_translate?: boolean;
 				fetch_interval_min?: number;
+				dedup_mode?: DedupMode;
+				source_role?: SourceRole;
 			}>()
 			.catch(() => ({} as Record<string, never>));
 
@@ -319,12 +343,15 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 		}
 		const fetchIntervalMin = clampFetchIntervalMin(body.fetch_interval_min, defaultInterval);
 		const tier: FeedTier = isValidTier(body.tier) ? body.tier : "normal";
+		const dedupMode: DedupMode = isValidDedupMode(body.dedup_mode) ? body.dedup_mode : "inherit";
+		const sourceRole: SourceRole = isValidSourceRole(body.source_role) ? body.source_role : "auto";
 
 		await c.env.DB.prepare(
 			`INSERT INTO feeds (
 				id, folder_id, type, title, feed_url, tier, fulltext_mode,
-				ai_summary_enabled, auto_translate, fetch_interval_min, next_fetch_at, created_at, updated_at
-			) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				ai_summary_enabled, auto_translate, dedup_mode, source_role,
+				fetch_interval_min, next_fetch_at, created_at, updated_at
+			) VALUES (?, ?, 'rss', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		)
 			.bind(
 				id,
@@ -335,6 +362,8 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				fulltextMode,
 				body.ai_summary_enabled === false ? 0 : 1,
 				body.auto_translate ? 1 : 0,
+				dedupMode,
+				sourceRole,
 				fetchIntervalMin,
 				now,
 				now,
@@ -372,6 +401,8 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				auto_translate?: boolean;
 				is_paused?: boolean;
 				fetch_interval_min?: number;
+				dedup_mode?: DedupMode;
+				source_role?: SourceRole;
 			}>()
 			.catch(() => ({} as Record<string, never>));
 
@@ -406,6 +437,14 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			fields.push("is_paused = ?");
 			values.push(body.is_paused ? 1 : 0);
 		}
+		if (isValidDedupMode(body.dedup_mode)) {
+			fields.push("dedup_mode = ?");
+			values.push(body.dedup_mode);
+		}
+		if (isValidSourceRole(body.source_role)) {
+			fields.push("source_role = ?");
+			values.push(body.source_role);
+		}
 		const now = Math.floor(Date.now() / 1000);
 		if (typeof body.fetch_interval_min === "number" && Number.isFinite(body.fetch_interval_min)) {
 			const intervalMin = clampFetchIntervalMin(body.fetch_interval_min, 30);
@@ -434,6 +473,9 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 	})
 	.delete("/feeds/:id", async (c) => {
 		const id = c.req.param("id");
+		// Promote surviving siblings & identify shared R2 keys BEFORE cascading feed delete
+		const repair = await repairClustersBeforeFeedDelete(c.env, id);
+
 		// Collect R2 keys to clean up asynchronously after deleting DB row
 		const { results: keys } = await c.env.DB.prepare(
 			"SELECT content_r2_key, translation_r2_key, raw_email_r2_key FROM articles WHERE feed_id = ?",
@@ -443,9 +485,13 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 
 		await c.env.DB.prepare("DELETE FROM feeds WHERE id = ?").bind(id).run();
 
-		const toDelete = keys
-			.flatMap((k) => [k.content_r2_key, k.translation_r2_key, k.raw_email_r2_key])
-			.filter((k): k is string => Boolean(k));
+		const toDelete = Array.from(
+			new Set(
+				keys
+					.flatMap((k) => [k.content_r2_key, k.translation_r2_key, k.raw_email_r2_key])
+					.filter((k): k is string => typeof k === "string" && k.length > 0 && !repair.preservedR2Keys.has(k)),
+			),
+		);
 
 		if (toDelete.length > 0) {
 			c.executionCtx.waitUntil(c.env.BUCKET.delete(toDelete).catch(() => {}));
@@ -487,12 +533,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				.bind(...uniqueIds)
 				.all<Feed>();
 
-			const settled = await Promise.allSettled(results.map((f) => refreshFeed(c.env, f, { isManual: true })));
-			const summary = settled.map((s, idx) =>
-				s.status === "fulfilled"
-					? s.value
-					: { feedId: results[idx].id, status: "error" as const, insertedCount: 0, error: String(s.reason) },
-			);
+			const summary = await refreshFeedsBatch(c.env, results, { isManual: true });
 			return c.json({ results: summary });
 		}
 
@@ -502,12 +543,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			)
 				.bind(batchLimit)
 				.all<Feed>();
-			const settled = await Promise.allSettled(results.map((f) => refreshFeed(c.env, f, { isManual: true })));
-			const summary = settled.map((s, idx) =>
-				s.status === "fulfilled"
-					? s.value
-					: { feedId: results[idx].id, status: "error" as const, insertedCount: 0, error: String(s.reason) },
-			);
+			const summary = await refreshFeedsBatch(c.env, results, { isManual: true });
 			return c.json({ results: summary });
 		}
 		const results = await refreshDueFeeds(c.env, batchLimit);

@@ -8,6 +8,7 @@ import {
 	Download,
 	Filter,
 	FolderPlus,
+	Layers,
 	Loader2,
 	Mail,
 	Plus,
@@ -33,6 +34,9 @@ import {
 import type {
 	AppSettings,
 	DailyAiUsage,
+	DedupBackfillResult,
+	DedupMode,
+	DedupSensitivity,
 	Feed,
 	FeedTier,
 	FilterRule,
@@ -44,6 +48,7 @@ import type {
 	FulltextMode,
 	ProfileEvolutionSuggestion,
 	SettingsUpdate,
+	SourceRole,
 	SummaryStyle,
 } from "../../shared/types";
 import { api, type Capabilities, formatRelativeTime } from "../lib/api";
@@ -68,6 +73,36 @@ const FETCH_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
 	{ value: 30, label: "每 30 分钟（默认）" },
 	{ value: 60, label: "每 60 分钟（日常博客）" },
 	{ value: 180, label: "每 3 小时（低频专栏）" },
+];
+
+const DEDUP_MODE_OPTIONS: ReadonlyArray<{ value: DedupMode; label: string }> = [
+	{ value: "inherit", label: "跟随全局设置（默认）" },
+	{ value: "enabled", label: "强制开启跨源去重" },
+	{ value: "disabled", label: "豁免去重（保留全部条目）" },
+];
+
+const SOURCE_ROLE_OPTIONS: ReadonlyArray<{ value: SourceRole; label: string }> = [
+	{ value: "auto", label: "自动识别（推荐）" },
+	{ value: "original", label: "原创源（优先作为主文章）" },
+	{ value: "aggregator", label: "聚合 / 转载源（优先被折叠）" },
+];
+
+const DEDUP_SENSITIVITY_OPTIONS: ReadonlyArray<{ value: DedupSensitivity; label: string; title: string }> = [
+	{ value: "strict", label: "严格", title: "仅合并同规范链接 / 同正文指纹 / 完全同标题，几乎零误伤" },
+	{ value: "balanced", label: "均衡", title: "推荐：精确匹配 + 标题相似度 / SimHash + 同语言语义聚合" },
+	{ value: "aggressive", label: "强力", title: "开启跨语言语义聚合（如英文原文与中文编译合并）" },
+];
+
+const DEDUP_SENSITIVITY_HINTS: Record<DedupSensitivity, string> = {
+	strict: "仅合并同链接、同正文指纹与完全一致的规范标题，最保守、几乎零误合并。",
+	balanced: "推荐：叠加标题 n-gram、SimHash 文本指纹与同语言语义匹配，覆盖大多数转载与改写。",
+	aggressive: "在均衡基础上开启跨语言语义聚合（如英文原文与中文转述报道），去重最彻底。",
+};
+
+const DEDUP_WINDOW_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+	{ value: "48", label: "48 小时（2 天）" },
+	{ value: "72", label: "72 小时（3 天，推荐）" },
+	{ value: "168", label: "168 小时（7 天）" },
 ];
 
 function formatNextFetchEta(nextFetchAt: number | null | undefined): string {
@@ -672,6 +707,8 @@ export function EditFeedModal({
 	const [tier, setTier] = useState<FeedTier>(feed.tier || "normal");
 	const [fulltextMode, setFulltextMode] = useState<FulltextMode>(feed.fulltext_mode);
 	const [fetchIntervalMin, setFetchIntervalMin] = useState<number>(feed.fetch_interval_min || 30);
+	const [dedupMode, setDedupMode] = useState<DedupMode>(feed.dedup_mode || "inherit");
+	const [sourceRole, setSourceRole] = useState<SourceRole>(feed.source_role || "auto");
 	const [aiEnabled, setAiEnabled] = useState(feed.ai_summary_enabled === 1);
 	const [autoTranslate, setAutoTranslate] = useState(feed.auto_translate === 1);
 	const [isPaused, setIsPaused] = useState(feed.is_paused === 1);
@@ -687,6 +724,8 @@ export function EditFeedModal({
 		tier !== (feed.tier || "normal") ||
 		fulltextMode !== feed.fulltext_mode ||
 		(feed.type === "rss" && fetchIntervalMin !== (feed.fetch_interval_min || 30)) ||
+		dedupMode !== (feed.dedup_mode || "inherit") ||
+		sourceRole !== (feed.source_role || "auto") ||
 		aiEnabled !== (feed.ai_summary_enabled === 1) ||
 		autoTranslate !== (feed.auto_translate === 1) ||
 		isPaused !== (feed.is_paused === 1);
@@ -706,6 +745,8 @@ export function EditFeedModal({
 				tier,
 				fulltext_mode: fulltextMode,
 				...(feed.type === "rss" ? { fetch_interval_min: fetchIntervalMin } : {}),
+				dedup_mode: dedupMode,
+				source_role: sourceRole,
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
 				is_paused: isPaused,
@@ -729,6 +770,8 @@ export function EditFeedModal({
 				tier,
 				fulltext_mode: fulltextMode,
 				fetch_interval_min: fetchIntervalMin,
+				dedup_mode: dedupMode,
+				source_role: sourceRole,
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
 				is_paused: isPaused,
@@ -886,6 +929,39 @@ export function EditFeedModal({
 						</>
 					)}
 
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+						<div>
+							<label className={labelClass}>去重策略</label>
+							<select
+								value={dedupMode}
+								disabled={isBusy}
+								onChange={(e) => setDedupMode(e.target.value as DedupMode)}
+								className={inputClass}
+							>
+								{DEDUP_MODE_OPTIONS.map((opt) => (
+									<option key={opt.value} value={opt.value}>
+										{opt.label}
+									</option>
+								))}
+							</select>
+						</div>
+						<div>
+							<label className={labelClass}>来源角色</label>
+							<select
+								value={sourceRole}
+								disabled={isBusy}
+								onChange={(e) => setSourceRole(e.target.value as SourceRole)}
+								className={inputClass}
+							>
+								{SOURCE_ROLE_OPTIONS.map((opt) => (
+									<option key={opt.value} value={opt.value}>
+										{opt.label}
+									</option>
+								))}
+							</select>
+						</div>
+					</div>
+
 					<div className={checkboxBoxClass}>
 						<label className="flex cursor-pointer items-center gap-2.5">
 							<input
@@ -1020,9 +1096,20 @@ export function FolderPolicyModal({
 				? 10
 				: 30;
 
+	const defaultDedupMode: DedupMode =
+		feeds.length > 0 && feeds.every((f) => (f.dedup_mode || "inherit") === (feeds[0].dedup_mode || "inherit"))
+			? feeds[0].dedup_mode || "inherit"
+			: "inherit";
+	const defaultSourceRole: SourceRole =
+		feeds.length > 0 && feeds.every((f) => (f.source_role || "auto") === (feeds[0].source_role || "auto"))
+			? feeds[0].source_role || "auto"
+			: "auto";
+
 	const [tier, setTier] = useState<FeedTier>(isAllFilter ? "filter" : "normal");
 	const [fulltextMode, setFulltextMode] = useState<FulltextMode>(isAllFastNews ? "off" : "auto");
 	const [fetchIntervalMin, setFetchIntervalMin] = useState<number>(defaultInterval);
+	const [dedupMode, setDedupMode] = useState<DedupMode>(defaultDedupMode);
+	const [sourceRole, setSourceRole] = useState<SourceRole>(defaultSourceRole);
 	const [aiEnabled, setAiEnabled] = useState(!isAllFastNews);
 	const [autoTranslate, setAutoTranslate] = useState(false);
 	const [saving, setSaving] = useState(false);
@@ -1034,6 +1121,8 @@ export function FolderPolicyModal({
 			ai_summary_enabled: boolean;
 			auto_translate: boolean;
 			fetch_interval_min: number;
+			dedup_mode?: DedupMode;
+			source_role?: SourceRole;
 		},
 		label: string,
 	) => {
@@ -1059,6 +1148,8 @@ export function FolderPolicyModal({
 				ai_summary_enabled: aiEnabled,
 				auto_translate: autoTranslate,
 				fetch_interval_min: fetchIntervalMin,
+				dedup_mode: dedupMode,
+				source_role: sourceRole,
 			},
 			"自定义策略",
 		);
@@ -1204,6 +1295,39 @@ export function FolderPolicyModal({
 									<option value={fetchIntervalMin}>每 {fetchIntervalMin} 分钟</option>
 								)}
 								{FETCH_INTERVAL_OPTIONS.map((opt) => (
+									<option key={opt.value} value={opt.value}>
+										{opt.label}
+									</option>
+								))}
+							</select>
+						</div>
+					</div>
+
+					<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+						<div>
+							<label className={labelClass}>去重策略（全组应用）</label>
+							<select
+								value={dedupMode}
+								disabled={saving}
+								onChange={(e) => setDedupMode(e.target.value as DedupMode)}
+								className={inputClass}
+							>
+								{DEDUP_MODE_OPTIONS.map((opt) => (
+									<option key={opt.value} value={opt.value}>
+										{opt.label}
+									</option>
+								))}
+							</select>
+						</div>
+						<div>
+							<label className={labelClass}>来源角色（全组应用）</label>
+							<select
+								value={sourceRole}
+								disabled={saving}
+								onChange={(e) => setSourceRole(e.target.value as SourceRole)}
+								className={inputClass}
+							>
+								{SOURCE_ROLE_OPTIONS.map((opt) => (
 									<option key={opt.value} value={opt.value}>
 										{opt.label}
 									</option>
@@ -1400,6 +1524,15 @@ function normalizeSettingsForm(settings: AppSettings): AppSettings {
 		summary_style: settings.summary_style || "sharp",
 		summary_focus: settings.summary_focus ?? "",
 		digest_timezone: settings.digest_timezone || "Asia/Shanghai",
+		dedup_enabled: settings.dedup_enabled === "false" ? "false" : "true",
+		dedup_sensitivity:
+			settings.dedup_sensitivity === "strict" || settings.dedup_sensitivity === "aggressive"
+				? settings.dedup_sensitivity
+				: "balanced",
+		dedup_window_hours: settings.dedup_window_hours || "72",
+		dedup_keep_aggregator_links: settings.dedup_keep_aggregator_links === "false" ? "false" : "true",
+		dedup_semantic_enabled: settings.dedup_semantic_enabled === "false" ? "false" : "true",
+		dedup_llm_tiebreaker_enabled: settings.dedup_llm_tiebreaker_enabled === "true" ? "true" : "false",
 	};
 }
 
@@ -1445,6 +1578,19 @@ export function SettingsModal({
 
 	// Auto decay manual trigger state
 	const [runningDecay, setRunningDecay] = useState(false);
+
+	// Dedup stats & manual backfill state
+	const dedupStatsQuery = useQuery({
+		queryKey: ["dedup-stats"],
+		queryFn: api.getDedupStats,
+	});
+	const [runningBackfill, setRunningBackfill] = useState<"preview" | "apply" | null>(null);
+	const [backfillSummary, setBackfillSummary] = useState<{
+		dryRun: boolean;
+		scanned: number;
+		merged: number;
+		clustersCreated: number;
+	} | null>(null);
 
 	// Filter rules state
 	const rulesQuery = useQuery({
@@ -1541,6 +1687,58 @@ export function SettingsModal({
 			onNotify(err instanceof Error ? err.message : "清理失败", "error");
 		} finally {
 			setRunningDecay(false);
+		}
+	};
+
+	const handleRunDedupBackfill = async (dryRun: boolean) => {
+		setRunningBackfill(dryRun ? "preview" : "apply");
+		try {
+			let cursor: string | undefined;
+			let totalScanned = 0;
+			let totalMerged = 0;
+			let totalClusters = 0;
+			const maxBatches = 8;
+
+			for (let i = 0; i < maxBatches; i++) {
+				const res: DedupBackfillResult = await api.runDedupBackfill({
+					days: 7,
+					dryRun,
+					cursor,
+					limit: 200,
+				});
+				totalScanned += res.scanned;
+				totalMerged += res.merged;
+				totalClusters += res.clusters_created;
+				if (res.done || !res.next_cursor) break;
+				cursor = res.next_cursor;
+			}
+
+			setBackfillSummary({
+				dryRun,
+				scanned: totalScanned,
+				merged: totalMerged,
+				clustersCreated: totalClusters,
+			});
+
+			if (dryRun) {
+				onNotify(
+					totalMerged > 0
+						? `预览完成：扫描近 7 天 ${totalScanned} 篇，发现 ${totalMerged} 篇可合并重复`
+						: `预览完成：扫描近 7 天 ${totalScanned} 篇，暂未发现新的重复文章`,
+				);
+			} else {
+				onNotify(
+					totalMerged > 0
+						? `已扫描近 7 天 ${totalScanned} 篇：合并 ${totalMerged} 篇重复文章（涉及 ${totalClusters} 组）`
+						: `已扫描近 7 天 ${totalScanned} 篇，暂未发现新的重复文章`,
+				);
+				queryClient.invalidateQueries({ queryKey: ["dedup-stats"] });
+				onSaved();
+			}
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : "扫描去重失败", "error");
+		} finally {
+			setRunningBackfill(null);
 		}
 	};
 
@@ -2057,6 +2255,156 @@ export function SettingsModal({
 								</div>
 							</div>
 
+							{/* 2.5. Cross-Feed Article Deduplication */}
+							<div className="space-y-3.5 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div>
+										<div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-stone-800 dark:text-stone-100">
+											<Layers className="h-3.5 w-3.5 text-orange-500" />
+											<span>跨源文章去重</span>
+											<span className={saveRequiredBadgeClass}>配置需保存</span>
+											{dedupStatsQuery.data && (
+												<span className="rounded-full bg-stone-200/75 px-2 py-0.5 text-[10px] font-medium text-stone-600 tabular-nums dark:bg-stone-700/80 dark:text-stone-300">
+													已合并 {dedupStatsQuery.data.total_duplicates} 篇 · {dedupStatsQuery.data.total_clusters} 组
+												</span>
+											)}
+										</div>
+										<p className="mt-0.5 text-[11px] text-stone-500 dark:text-stone-400">
+											自动将多源转载、同链重复与改写报道折叠为主文章，复用 AI 摘要并同步已读状态，支持随时展开对比或拆分。
+										</p>
+									</div>
+								</div>
+
+								<label className="flex cursor-pointer items-start gap-2.5 text-xs text-stone-700 dark:text-stone-300">
+									<input
+										type="checkbox"
+										checked={form.dedup_enabled === "true"}
+										onChange={(e) =>
+											setForm({ ...form, dedup_enabled: e.target.checked ? "true" : "false" })
+										}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>启用跨源文章自动去重与聚合（新入库与全文提取后自动执行）</span>
+								</label>
+
+								<div className={`space-y-3 ${form.dedup_enabled === "false" ? "opacity-55" : ""}`}>
+									<div>
+										<label className={labelClass}>去重灵敏度</label>
+										<SegmentedControl<DedupSensitivity>
+											options={DEDUP_SENSITIVITY_OPTIONS}
+											value={form.dedup_sensitivity}
+											onChange={(dedup_sensitivity) => setForm({ ...form, dedup_sensitivity })}
+											size="sm"
+											ariaLabel="去重灵敏度"
+											className="w-full"
+										/>
+										<p className="mt-1.5 text-[11px] leading-snug text-stone-500 dark:text-stone-400">
+											{DEDUP_SENSITIVITY_HINTS[form.dedup_sensitivity]}
+										</p>
+									</div>
+
+									<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+										<div>
+											<label className={labelClass}>去重比对时间窗口</label>
+											<select
+												value={form.dedup_window_hours}
+												onChange={(e) => setForm({ ...form, dedup_window_hours: e.target.value })}
+												className={inputClass}
+											>
+												{!DEDUP_WINDOW_OPTIONS.some((opt) => opt.value === form.dedup_window_hours) && (
+													<option value={form.dedup_window_hours}>{form.dedup_window_hours} 小时</option>
+												)}
+												{DEDUP_WINDOW_OPTIONS.map((opt) => (
+													<option key={opt.value} value={opt.value}>
+														{opt.label}
+													</option>
+												))}
+											</select>
+										</div>
+										<div className="flex flex-col justify-center space-y-2 rounded-xl border border-stone-200/70 bg-white/75 px-3 py-2.5 text-xs text-stone-700 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-300">
+											<label className="flex cursor-pointer items-center gap-2">
+												<input
+													type="checkbox"
+													checked={form.dedup_keep_aggregator_links === "true"}
+													onChange={(e) =>
+														setForm({
+															...form,
+															dedup_keep_aggregator_links: e.target.checked ? "true" : "false",
+														})
+													}
+													className="accent-orange-500"
+												/>
+												<span>保留聚合源讨论链接（如 HN / V2EX）</span>
+											</label>
+											<label className="flex cursor-pointer items-center gap-2">
+												<input
+													type="checkbox"
+													checked={form.dedup_semantic_enabled === "true"}
+													onChange={(e) =>
+														setForm({
+															...form,
+															dedup_semantic_enabled: e.target.checked ? "true" : "false",
+														})
+													}
+													className="accent-orange-500"
+												/>
+												<span>启用语义去重（Workers AI + Vectorize）</span>
+											</label>
+											<label className="flex cursor-pointer items-center gap-2">
+												<input
+													type="checkbox"
+													checked={form.dedup_llm_tiebreaker_enabled === "true"}
+													onChange={(e) =>
+														setForm({
+															...form,
+															dedup_llm_tiebreaker_enabled: e.target.checked ? "true" : "false",
+														})
+													}
+													className="accent-orange-500"
+												/>
+												<span>灰区交由 LLM 复核（减少系列/后续误合并）</span>
+											</label>
+										</div>
+									</div>
+
+									<div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-200/70 pt-3 dark:border-stone-700/70">
+										<span className="text-[11px] text-stone-500 dark:text-stone-400">
+											对已入库的历史文章执行离线扫描（不覆盖星标与手动拆分项）
+										</span>
+										<div className="flex items-center gap-1.5">
+											<button
+												type="button"
+												onClick={() => void handleRunDedupBackfill(true)}
+												disabled={runningBackfill !== null}
+												className="flex h-7 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-stone-600 transition hover:border-orange-300 hover:text-orange-600 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300"
+											>
+												{runningBackfill === "preview" && <Loader2 className="h-3 w-3 animate-spin" />}
+												<span>预览近 7 天</span>
+											</button>
+											<button
+												type="button"
+												onClick={() => void handleRunDedupBackfill(false)}
+												disabled={runningBackfill !== null}
+												className="flex h-7 items-center gap-1 rounded-lg bg-stone-900 px-2.5 text-[11px] font-semibold text-white transition hover:bg-stone-800 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:bg-orange-500 dark:hover:bg-orange-600"
+											>
+												{runningBackfill === "apply" && <Loader2 className="h-3 w-3 animate-spin" />}
+												<span>扫描并合并近 7 天重复文章</span>
+											</button>
+										</div>
+									</div>
+
+									{backfillSummary && (
+										<div className="rounded-lg border border-orange-200/70 bg-orange-50/60 px-3 py-2 text-[11px] text-orange-900 tabular-nums dark:border-orange-500/25 dark:bg-orange-950/25 dark:text-orange-200">
+											{backfillSummary.dryRun ? "预览结果" : "扫描完成"}：共检查{" "}
+											<strong>{backfillSummary.scanned}</strong> 篇文章，
+											{backfillSummary.dryRun ? "预计可合并" : "已合并"}{" "}
+											<strong>{backfillSummary.merged}</strong> 篇重复（新增{" "}
+											<strong>{backfillSummary.clustersCreated}</strong> 个合并组）。
+										</div>
+									)}
+								</div>
+							</div>
+
 							{/* 3. Low-Score Time Decay */}
 							<div className="space-y-3 rounded-xl border border-stone-200/80 bg-stone-50/60 p-4 dark:border-stone-800 dark:bg-stone-800/35">
 								<div className="flex flex-wrap items-center justify-between gap-2">
@@ -2360,6 +2708,8 @@ export function SettingsModal({
 							{/* Runtime Capabilities */}
 							<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-stone-50/80 px-3.5 py-2.5 text-[11px] text-stone-500 dark:bg-stone-800/50 dark:text-stone-400">
 								<span>Browser Run: {capabilities.hasBrowserBinding ? "✅ 已绑定" : "⚠️ 未绑定"}</span>
+								<span className="text-stone-300 dark:text-stone-700">·</span>
+								<span>Vectorize 语义索引: {capabilities.hasVectorizeBinding ? "✅ 已绑定" : "⚠️ 未绑定"}</span>
 								<span className="text-stone-300 dark:text-stone-700">·</span>
 								<span>图片代理签名: {capabilities.hasImageProxySecret ? "✅ 已启用" : "⚠️ 未设 Secret"}</span>
 								<span className="text-stone-300 dark:text-stone-700">·</span>

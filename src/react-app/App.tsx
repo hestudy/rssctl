@@ -58,7 +58,12 @@ import {
 	replaceHistoryEntry,
 } from "./lib/navigation";
 
-type ArticlesPage = { articles: ArticleSummary[]; has_more: boolean; synced_at: number };
+type ArticlesPage = {
+	articles: ArticleSummary[];
+	has_more: boolean;
+	synced_at: number;
+	hidden_duplicate_count?: number;
+};
 type ArticlesInfiniteData = InfiniteData<ArticlesPage, number>;
 type FeedsCache = { feeds: Feed[]; counts: FeedCounts };
 type FoldersCache = { folders: Folder[] };
@@ -150,6 +155,7 @@ export function App() {
 	const searchDebounceTimerRef = useRef<number | null>(null);
 
 	const [unreadOnly, setUnreadOnly] = useState(true);
+	const [includeDuplicates, setIncludeDuplicates] = useState(false);
 	const [sortMode, setSortMode] = useState<ArticleSortMode>("latest");
 	const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadInitialSidebarCollapsed);
 	const [listWidth, setListWidth] = useState<number | undefined>(loadInitialListWidth);
@@ -420,6 +426,7 @@ export function App() {
 			if (!isSameSelection(selectionRef.current, parsed.selection)) {
 				setSelection(parsed.selection);
 				setUnreadOnly(true);
+				setIncludeDuplicates(false);
 			}
 			const isMobileReturningToList =
 				Boolean(prevArticleIdRef.current) &&
@@ -585,6 +592,7 @@ export function App() {
 
 			setSelection(nextSelection);
 			setUnreadOnly(true);
+			setIncludeDuplicates(false);
 			setSelectedArticleId(null);
 			setRetainedArticle(null);
 			setInstantSwitch(false);
@@ -612,11 +620,20 @@ export function App() {
 	const isFullWidthView = isDigestMode || isHealthMode;
 	const selectedDigestDate = isDigestMode ? (selection.digestDate ?? null) : null;
 	const isUnreadView = selection.kind === "view" && selection.view === "unread";
+	const isSingleFeedView = selection.kind === "feed";
+	const effectiveIncludeDuplicates = isSingleFeedView && includeDuplicates;
 	const isUnreadFiltered = isUnreadView || unreadOnly;
 	const trimmedDebouncedSearch = debouncedSearch.trim();
 	const listScopeKey = useMemo(
-		() => JSON.stringify({ selection, searchQuery: trimmedDebouncedSearch, unreadOnly, sortMode }),
-		[selection, trimmedDebouncedSearch, unreadOnly, sortMode],
+		() =>
+			JSON.stringify({
+				selection,
+				searchQuery: trimmedDebouncedSearch,
+				unreadOnly,
+				includeDuplicates: effectiveIncludeDuplicates,
+				sortMode,
+			}),
+		[selection, trimmedDebouncedSearch, unreadOnly, effectiveIncludeDuplicates, sortMode],
 	);
 
 	useEffect(() => {
@@ -642,7 +659,7 @@ export function App() {
 		readonly unknown[],
 		number
 	>({
-		queryKey: ["articles", selection, trimmedDebouncedSearch, unreadOnly, sortMode],
+		queryKey: ["articles", selection, trimmedDebouncedSearch, unreadOnly, effectiveIncludeDuplicates, sortMode],
 		enabled: !isFullWidthView,
 		initialPageParam: 0,
 		placeholderData: keepPreviousData,
@@ -653,6 +670,7 @@ export function App() {
 				folderId: selection.kind === "folder" ? selection.folderId : null,
 				q: trimmedDebouncedSearch || undefined,
 				unreadOnly,
+				includeDuplicates: effectiveIncludeDuplicates || undefined,
 				sort: sortMode,
 				limit: ARTICLES_PAGE_SIZE,
 				offset: pageParam,
@@ -718,6 +736,7 @@ export function App() {
 	});
 
 	const articlesSyncedAt = articlesQuery.data?.pages[0]?.synced_at ?? null;
+	const hiddenDuplicateCount = isSingleFeedView ? (articlesQuery.data?.pages[0]?.hidden_duplicate_count ?? 0) : 0;
 	const latestGlobalFetchedAt = feedsQuery.data?.counts.latest_fetched_at ?? 0;
 	const hasPotentialNewArticles =
 		!isFullWidthView && articlesSyncedAt !== null && latestGlobalFetchedAt > articlesSyncedAt;
@@ -728,6 +747,7 @@ export function App() {
 			selection,
 			trimmedDebouncedSearch,
 			unreadOnly,
+			effectiveIncludeDuplicates,
 			articlesSyncedAt,
 			latestGlobalFetchedAt,
 		],
@@ -741,6 +761,7 @@ export function App() {
 				folderId: selection.kind === "folder" ? selection.folderId : null,
 				q: trimmedDebouncedSearch || undefined,
 				unreadOnly,
+				includeDuplicates: effectiveIncludeDuplicates || undefined,
 			}),
 	});
 
@@ -2022,6 +2043,87 @@ export function App() {
 		[notify, queryClient],
 	);
 
+	const handleOpenArticleById = useCallback(
+		(id: string) => {
+			const found = articles.find((a) => a.id === id);
+			if (found) {
+				void handleSelectArticle(found);
+				return;
+			}
+			const nextPath = buildRoutePath(selection, id);
+			const currentState = getCurrentHistoryState();
+			if (!selectedArticleId) {
+				pushHistoryEntry({ __cfRss: true, layer: "article", inApp: true }, nextPath);
+			} else if (selectedArticleId !== id) {
+				replaceHistoryEntry(
+					{
+						__cfRss: true,
+						layer: "article",
+						...(currentState?.inApp ? { inApp: true as const } : {}),
+					},
+					nextPath,
+				);
+			}
+			setSelectedArticleId(id);
+		},
+		[articles, handleSelectArticle, selection, selectedArticleId],
+	);
+
+	const unmergeArticleMutation = useMutation({
+		mutationFn: (articleId: string) => api.unmergeArticle(articleId, { restoreUnread: false, triggerPipeline: true }),
+		onSuccess: (data, articleId) => {
+			queryClient.invalidateQueries({ queryKey: ["articles"] });
+			queryClient.invalidateQueries({ queryKey: ["feeds"] });
+			queryClient.invalidateQueries({ queryKey: ["folders"] });
+			queryClient.invalidateQueries({ queryKey: ["feed-health"] });
+			queryClient.invalidateQueries({ queryKey: ["dedup-stats"] });
+			queryClient.invalidateQueries({ queryKey: ["article", articleId] });
+			if (selectedArticleId && selectedArticleId !== articleId) {
+				queryClient.invalidateQueries({ queryKey: ["article", selectedArticleId] });
+			}
+			if (data.result?.formerCanonicalId) {
+				queryClient.invalidateQueries({ queryKey: ["article", data.result.formerCanonicalId] });
+			}
+			notify("已拆分为独立文章，后续不再自动合并");
+		},
+		onError: (err) => notify(err instanceof Error ? err.message : "拆分失败，请重试", "error"),
+	});
+
+	const promoteArticleMutation = useMutation({
+		mutationFn: (articleId: string) => api.promoteArticle(articleId),
+		onSuccess: (data, articleId) => {
+			const nextId = data.result?.newCanonicalId || articleId;
+			queryClient.invalidateQueries({ queryKey: ["articles"] });
+			queryClient.invalidateQueries({ queryKey: ["feeds"] });
+			queryClient.invalidateQueries({ queryKey: ["folders"] });
+			queryClient.invalidateQueries({ queryKey: ["feed-health"] });
+			queryClient.invalidateQueries({ queryKey: ["article", nextId] });
+			if (selectedArticleId && selectedArticleId !== nextId) {
+				queryClient.invalidateQueries({ queryKey: ["article", selectedArticleId] });
+			}
+			if (data.result?.oldCanonicalId) {
+				queryClient.invalidateQueries({ queryKey: ["article", data.result.oldCanonicalId] });
+			}
+			if (selectedArticleId !== nextId) {
+				const nextPath = buildRoutePath(selection, nextId);
+				const currentState = getCurrentHistoryState();
+				replaceHistoryEntry(
+					{
+						__cfRss: true,
+						layer: "article",
+						...(currentState?.inApp ? { inApp: true as const } : {}),
+					},
+					nextPath,
+				);
+				setSelectedArticleId(nextId);
+			}
+			notify("已提升为该合并组的主文章");
+		},
+		onError: (err) => notify(err instanceof Error ? err.message : "设为主文章失败，请重试", "error"),
+	});
+
+	const isMutatingCluster = unmergeArticleMutation.isPending || promoteArticleMutation.isPending;
+
 	const renderSidebar = (isMobileDrawer: boolean) => (
 		<Sidebar
 			folders={foldersQuery.data?.folders ?? []}
@@ -2236,6 +2338,13 @@ export function App() {
 											onToggleStar={handleToggleStar}
 											onToggleDislike={handleToggleDislike}
 											onSummarize={handleSummarizeArticle}
+											onUnmergeArticle={async (id) => {
+												await unmergeArticleMutation.mutateAsync(id);
+											}}
+											onPromoteArticle={async (id) => {
+												await promoteArticleMutation.mutateAsync(id);
+											}}
+											isMutatingCluster={isMutatingCluster}
 											onArticleUpdated={invalidateAll}
 											onNotify={notify}
 										/>
@@ -2307,6 +2416,10 @@ export function App() {
 							isUnreadView={isUnreadView}
 							unreadOnly={unreadOnly}
 							onToggleUnreadOnly={() => setUnreadOnly((v) => !v)}
+							isSingleFeedView={isSingleFeedView}
+							includeDuplicates={effectiveIncludeDuplicates}
+							hiddenDuplicateCount={hiddenDuplicateCount}
+							onToggleIncludeDuplicates={() => setIncludeDuplicates((v) => !v)}
 							sortMode={sortMode}
 							onSortModeChange={handleSortModeChange}
 							onMarkAllRead={handleMarkAllRead}
@@ -2410,10 +2523,7 @@ export function App() {
 												}
 											: null
 									}
-									onSelectArticle={(id) => {
-										const found = articles.find((a) => a.id === id);
-										if (found) void handleSelectArticle(found);
-									}}
+									onSelectArticle={handleOpenArticleById}
 									onMarkReadAndNext={() => {
 										const current = articles[currentIndex];
 										if (current && !current.is_read) {
@@ -2443,6 +2553,13 @@ export function App() {
 									onToggleStar={handleToggleStar}
 									onToggleDislike={handleToggleDislike}
 									onSummarize={handleSummarizeArticle}
+									onUnmergeArticle={async (id) => {
+										await unmergeArticleMutation.mutateAsync(id);
+									}}
+									onPromoteArticle={async (id) => {
+										await promoteArticleMutation.mutateAsync(id);
+									}}
+									isMutatingCluster={isMutatingCluster}
 									onArticleUpdated={invalidateAll}
 									onNotify={notify}
 								/>

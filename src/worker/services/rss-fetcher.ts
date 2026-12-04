@@ -1,8 +1,16 @@
 import { XMLParser } from "fast-xml-parser";
 import { escapeHtmlText } from "../../shared/article-dom";
-import type { Feed, FulltextMode, FulltextStatus } from "../../shared/types";
+import type { AppSettings, DedupMatchReason, Feed, FilterRule, FulltextMode, FulltextStatus } from "../../shared/types";
 import { batchTranslateArticleTitles } from "./ai";
 import { isSafeHttpUrl } from "./crypto";
+import {
+	type DedupFeedMeta,
+	type DedupIncomingItem,
+	extractCommentsUrl,
+	matchAndClusterBatch,
+	promoteClusterCanonical,
+	runSemanticDedupBatch,
+} from "./dedup";
 import { evaluateFilterRules, incrementRuleMatchCounts, loadActiveFilterRules } from "./filter-rules";
 import { extractFulltextForArticle } from "./fulltext";
 import { createExcerpt, decodeHtmlEntities, htmlToPlainText, sanitizeHtml } from "./sanitizer";
@@ -12,6 +20,7 @@ export interface ParsedFeedItem {
 	guid: string;
 	title: string;
 	url: string | null;
+	commentsUrl?: string | null;
 	author: string | null;
 	publishedAt: number;
 	contentHtml: string;
@@ -252,6 +261,21 @@ function extractAtomLink(links: unknown): string | null {
 	return null;
 }
 
+function extractAtomCommentsLink(links: unknown, baseUrl: string): string | null {
+	const list = toArray(links);
+	for (const item of list) {
+		if (item && typeof item === "object") {
+			const obj = item as Record<string, unknown>;
+			const rel = String(obj["@_rel"] || "").toLowerCase().trim();
+			if (rel === "replies" && typeof obj["@_href"] === "string") {
+				const resolved = resolveFeedUrl(obj["@_href"], baseUrl);
+				if (resolved) return resolved;
+			}
+		}
+	}
+	return null;
+}
+
 function buildFaviconUrl(siteUrl: string | null, feedUrl: string): string | null {
 	try {
 		const favicon = new URL("/favicon.ico", siteUrl || feedUrl).toString();
@@ -319,10 +343,12 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			}
 			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
 			const author = item.authors?.[0]?.name || item.author?.name || null;
+			const commentsUrl = extractCommentsUrl({ url, contentHtml });
 			return {
 				guid,
 				title,
 				url,
+				commentsUrl,
 				author,
 				publishedAt: parseDateToUnix(item.date_published || item.date_modified),
 				contentHtml,
@@ -362,10 +388,13 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			const rawContentHtml = extractAtomBody(e.content) || extractAtomBody(e.summary) || "";
 			const mediaUrls = extractMediaImagesFromNode(e, url || docBase);
 			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
+			const rawCommentsUrl = extractAtomCommentsLink(e.link, docBase);
+			const commentsUrl = extractCommentsUrl({ url, commentsUrl: rawCommentsUrl, contentHtml });
 			return {
 				guid,
 				title,
 				url,
+				commentsUrl,
 				author: author || null,
 				publishedAt: parseDateToUnix(e.published || e.updated),
 				contentHtml,
@@ -410,10 +439,13 @@ export function parseFeedText(rawText: string, feedUrl: string): ParsedFeedDocum
 			const contentHtml = prependLeadImageIfMissing(rawContentHtml, mediaUrls, title);
 			const author =
 				extractText(item["dc:creator"]) || extractText(item.author) || extractText(item.creator) || null;
+			const rawCommentsUrl = resolveFeedUrl(extractText(item.comments), docBase);
+			const commentsUrl = extractCommentsUrl({ url, commentsUrl: rawCommentsUrl, contentHtml });
 			return {
 				guid,
 				title,
 				url,
+				commentsUrl,
 				author,
 				publishedAt: parseDateToUnix(item.pubDate || item["dc:date"] || item.updated),
 				contentHtml,
@@ -442,6 +474,7 @@ export interface RefreshFeedResult {
 	status: "updated" | "not_modified" | "error";
 	insertedCount: number;
 	updatedCount?: number;
+	dedupedCount?: number;
 	error?: string;
 }
 
@@ -454,10 +487,32 @@ export interface RefreshFeedOptions {
 	skipFulltext?: boolean;
 	/** True when triggered manually by the user rather than scheduled Cron polling */
 	isManual?: boolean;
+	/** Whether to run the Layer 3 semantic barrier before enqueueing Workflows (default true) */
+	runSemanticBarrier?: boolean;
+	/** Optional cap on Vectorize queries in Stage B.5 */
+	maxVectorizeQueries?: number;
 }
 
 export const MIN_FETCH_INTERVAL_MIN = 5;
 export const MAX_FETCH_INTERVAL_MIN = 1440;
+
+const MAX_D1_IN_PARAMS = 80;
+const MAX_D1_BATCH_STATEMENTS = 90;
+
+function chunkList<T>(items: T[], size: number): T[][] {
+	const chunks: T[][] = [];
+	for (let i = 0; i < items.length; i += size) {
+		chunks.push(items.slice(i, i + size));
+	}
+	return chunks;
+}
+
+async function executeBatchChunked(db: D1Database, statements: D1PreparedStatement[]): Promise<void> {
+	if (statements.length === 0) return;
+	for (const chunk of chunkList(statements, MAX_D1_BATCH_STATEMENTS)) {
+		await db.batch(chunk);
+	}
+}
 
 export function clampFetchIntervalMin(minutes: number | null | undefined, fallback = 30): number {
 	const raw = typeof minutes === "number" && Number.isFinite(minutes) ? minutes : fallback;
@@ -521,23 +576,61 @@ export function computeErrorBackoffMin(nextErrors: number, baseIntervalMin: numb
 	return Math.min(Math.round(base * Math.pow(2, exponent)), MAX_FETCH_INTERVAL_MIN);
 }
 
-export async function refreshFeed(
-	env: Env,
+type StageAFetchOutcome =
+	| {
+			kind: "skipped";
+			feed: Feed;
+			result: RefreshFeedResult;
+	  }
+	| {
+			kind: "not_modified";
+			feed: Feed;
+			nextFetchAt: number;
+	  }
+	| {
+			kind: "error";
+			feed: Feed;
+			errorMsg: string;
+			nextErrors: number;
+			nextFetchAt: number;
+			persistError: boolean;
+	  }
+	| {
+			kind: "parsed";
+			feed: Feed;
+			parsed: ParsedFeedDocument;
+			etag: string | null;
+			lastModified: string | null;
+	  };
+
+/**
+ * Stage A: Pure network fetch + RSS/Atom/JSON parse for a single feed (no DB/R2/Workflow side effects).
+ */
+async function fetchAndParseFeed(
 	feed: Feed,
-	options: RefreshFeedOptions = {},
-): Promise<RefreshFeedResult> {
-	const now = Math.floor(Date.now() / 1000);
+	options: RefreshFeedOptions,
+	now: number,
+): Promise<StageAFetchOutcome> {
 	const force = Boolean(options.force || options.overwriteExisting);
-	const overwriteExisting = Boolean(options.overwriteExisting);
-	const skipFulltext = Boolean(options.skipFulltext);
 	const isManual = Boolean(options.isManual);
 
 	if (feed.type !== "rss") {
-		return { feedId: feed.id, status: "not_modified", insertedCount: 0, updatedCount: 0 };
+		return {
+			kind: "skipped",
+			feed,
+			result: { feedId: feed.id, status: "not_modified", insertedCount: 0, updatedCount: 0, dedupedCount: 0 },
+		};
 	}
 
 	if (!isSafeHttpUrl(feed.feed_url)) {
-		return { feedId: feed.id, status: "error", insertedCount: 0, updatedCount: 0, error: "Unsafe feed URL" };
+		return {
+			kind: "error",
+			feed,
+			errorMsg: "Unsafe feed URL",
+			nextErrors: feed.error_count || 0,
+			nextFetchAt: feed.next_fetch_at,
+			persistError: false,
+		};
 	}
 
 	const headers: Record<string, string> = {
@@ -566,13 +659,11 @@ export async function refreshFeed(
 				hasChanges: false,
 				isManual,
 			});
-			const nextFetchAt = now + nextInterval * 60;
-			await env.DB.prepare(
-				"UPDATE feeds SET last_fetched_at = ?, next_fetch_at = ?, error_count = 0, last_error = NULL, updated_at = ? WHERE id = ?",
-			)
-				.bind(now, nextFetchAt, now, feed.id)
-				.run();
-			return { feedId: feed.id, status: "not_modified", insertedCount: 0, updatedCount: 0 };
+			return {
+				kind: "not_modified",
+				feed,
+				nextFetchAt: now + nextInterval * 60,
+			};
 		}
 
 		if (!res.ok) {
@@ -584,26 +675,218 @@ export async function refreshFeed(
 		const etag = res.headers.get("etag") || (force ? null : feed.etag);
 		const lastModified = res.headers.get("last-modified") || (force ? null : feed.last_modified);
 
-		let insertedCount = 0;
-		let updatedCount = 0;
-		const newArticles: Array<{ id: string; title: string }> = [];
-		const workflowArticles: Array<{ id: string; isResync: boolean }> = [];
-		const [settings, activeRules] =
-			parsed.items.length > 0
-				? await Promise.all([getAppSettings(env), loadActiveFilterRules(env)])
-				: [null, []];
-		const ruleHitCounts = new Map<string, number>();
+		return {
+			kind: "parsed",
+			feed,
+			parsed,
+			etag,
+			lastModified,
+		};
+	} catch (err) {
+		const errorMsg = err instanceof Error ? err.message : String(err);
+		const nextErrors = (feed.error_count || 0) + 1;
+		const backoffMinutes = computeErrorBackoffMin(nextErrors, feed.fetch_interval_min);
+		console.error(
+			JSON.stringify({ message: "feed refresh failed", feedId: feed.id, url: feed.feed_url, error: errorMsg }),
+		);
+		return {
+			kind: "error",
+			feed,
+			errorMsg,
+			nextErrors,
+			nextFetchAt: now + backoffMinutes * 60,
+			persistError: true,
+		};
+	}
+}
+
+interface StagedNewArticle {
+	articleId: string;
+	feed: Feed;
+	parsed: ParsedFeedDocument;
+	item: ParsedFeedItem;
+	isBoosted: number;
+	matchedRuleId: string | null;
+	willAutoSummarize: boolean;
+}
+
+interface FeedStageState {
+	feed: Feed;
+	parsed: ParsedFeedDocument;
+	etag: string | null;
+	lastModified: string | null;
+	willAutoSummarize: boolean;
+	willRunFulltext: boolean;
+	needsWorkflow: boolean;
+	insertedCount: number;
+	updatedCount: number;
+	dedupedCount: number;
+	workflowArticles: Array<{ id: string; isResync: boolean }>;
+	newArticles: Array<{ id: string; title: string }>;
+}
+
+/**
+ * Stage B -> Stage B.5 -> Stage C barrier across one or more fetched feeds:
+ * - Batches existing-GUID lookups, pre-ingest filter rules, cross-feed Layer 1+2 dedup,
+ *   R2 writes (skipped for exact duplicates without richer content), and D1 inserts.
+ * - Optionally runs Stage B.5 semantic dedup with a dynamic subrequest budget.
+ * - Stage C enqueues Workflows & batch title translations ONLY for surviving canonicals.
+ */
+async function processFetchedFeedsBatch(
+	env: Env,
+	outcomes: StageAFetchOutcome[],
+	options: RefreshFeedOptions,
+	now: number,
+): Promise<RefreshFeedResult[]> {
+	const overwriteExisting = Boolean(options.overwriteExisting);
+	const skipFulltext = Boolean(options.skipFulltext);
+	const isManual = Boolean(options.isManual);
+
+	const resultsByFeedId = new Map<string, RefreshFeedResult>();
+	const feedUpdateStatements: D1PreparedStatement[] = [];
+	const parsedOutcomes: Array<Extract<StageAFetchOutcome, { kind: "parsed" }>> = [];
+	let networkFetchCount = 0;
+
+	for (const outcome of outcomes) {
+		if (outcome.kind === "skipped") {
+			resultsByFeedId.set(outcome.feed.id, outcome.result);
+		} else if (outcome.kind === "not_modified") {
+			networkFetchCount++;
+			feedUpdateStatements.push(
+				env.DB.prepare(
+					"UPDATE feeds SET last_fetched_at = ?, next_fetch_at = ?, error_count = 0, last_error = NULL, updated_at = ? WHERE id = ?",
+				).bind(now, outcome.nextFetchAt, now, outcome.feed.id),
+			);
+			resultsByFeedId.set(outcome.feed.id, {
+				feedId: outcome.feed.id,
+				status: "not_modified",
+				insertedCount: 0,
+				updatedCount: 0,
+				dedupedCount: 0,
+			});
+		} else if (outcome.kind === "error") {
+			if (outcome.persistError) {
+				networkFetchCount++;
+				feedUpdateStatements.push(
+					env.DB.prepare(
+						"UPDATE feeds SET error_count = ?, last_error = ?, last_fetched_at = ?, next_fetch_at = ?, updated_at = ? WHERE id = ?",
+					).bind(
+						outcome.nextErrors,
+						outcome.errorMsg.slice(0, 500),
+						now,
+						outcome.nextFetchAt,
+						now,
+						outcome.feed.id,
+					),
+				);
+			}
+			resultsByFeedId.set(outcome.feed.id, {
+				feedId: outcome.feed.id,
+				status: "error",
+				insertedCount: 0,
+				updatedCount: 0,
+				dedupedCount: 0,
+				error: outcome.errorMsg,
+			});
+		} else {
+			networkFetchCount++;
+			parsedOutcomes.push(outcome);
+		}
+	}
+
+	if (parsedOutcomes.length === 0) {
+		await executeBatchChunked(env.DB, feedUpdateStatements);
+		return outcomes.map(
+			(o) =>
+				resultsByFeedId.get(o.feed.id) || {
+					feedId: o.feed.id,
+					status: "not_modified",
+					insertedCount: 0,
+					updatedCount: 0,
+					dedupedCount: 0,
+				},
+		);
+	}
+
+	const hasAnyItems = parsedOutcomes.some((o) => o.parsed.items.length > 0);
+	let settings: AppSettings | null = null;
+	let activeRules: FilterRule[] = [];
+	if (hasAnyItems) {
+		[settings, activeRules] = await Promise.all([getAppSettings(env), loadActiveFilterRules(env)]);
+	}
+
+	const ruleHitCounts = new Map<string, number>();
+	const feedStates = new Map<string, FeedStageState>();
+	const feedsById = new Map<string, DedupFeedMeta>();
+	const mutedStatements: D1PreparedStatement[] = [];
+	const overwriteStatements: D1PreparedStatement[] = [];
+	const stagedNewItems: StagedNewArticle[] = [];
+
+	// 1. Per-feed batched existing-GUID check, overwriteExisting updates, and filter-rule evaluation
+	for (const entry of parsedOutcomes) {
+		const { feed, parsed, etag, lastModified } = entry;
 		const willAutoSummarize = Boolean(feed.ai_summary_enabled === 1 && settings?.ai_enabled === "true");
 		const willRunFulltext = !skipFulltext && feed.fulltext_mode !== "off";
 		const needsWorkflow = Boolean(willRunFulltext || willAutoSummarize || feed.auto_translate === 1);
 
-		for (const item of parsed.items) {
-			const existing = await env.DB.prepare(
-				"SELECT id, content_r2_key, translation_r2_key FROM articles WHERE feed_id = ? AND guid = ?",
-			)
-				.bind(feed.id, item.guid)
-				.first<{ id: string; content_r2_key: string | null; translation_r2_key: string | null }>();
+		const state: FeedStageState = {
+			feed,
+			parsed,
+			etag,
+			lastModified,
+			willAutoSummarize,
+			willRunFulltext,
+			needsWorkflow,
+			insertedCount: 0,
+			updatedCount: 0,
+			dedupedCount: 0,
+			workflowArticles: [],
+			newArticles: [],
+		};
+		feedStates.set(feed.id, state);
+		feedsById.set(feed.id, {
+			id: feed.id,
+			type: feed.type,
+			tier: feed.tier || "normal",
+			feed_url: feed.feed_url,
+			site_url: feed.site_url || parsed.siteUrl,
+			dedup_mode: feed.dedup_mode ?? "inherit",
+			source_role: feed.source_role ?? "auto",
+			title: feed.title,
+		});
 
+		// Deduplicate items by guid within the same XML document
+		const seenGuids = new Set<string>();
+		const uniqueItems: ParsedFeedItem[] = [];
+		for (const item of parsed.items) {
+			if (!seenGuids.has(item.guid)) {
+				seenGuids.add(item.guid);
+				uniqueItems.push(item);
+			}
+		}
+
+		// Batch-query existing rows by (feed_id, guid)
+		const existingByGuid = new Map<
+			string,
+			{ id: string; guid: string; content_r2_key: string | null; translation_r2_key: string | null }
+		>();
+		const guids = uniqueItems.map((i) => i.guid);
+		for (const chunk of chunkList(guids, MAX_D1_IN_PARAMS)) {
+			const placeholders = chunk.map(() => "?").join(",");
+			const { results: existingRows } = await env.DB.prepare(
+				`SELECT id, guid, content_r2_key, translation_r2_key
+				 FROM articles
+				 WHERE feed_id = ? AND guid IN (${placeholders})`,
+			)
+				.bind(feed.id, ...chunk)
+				.all<{ id: string; guid: string; content_r2_key: string | null; translation_r2_key: string | null }>();
+			for (const row of existingRows) {
+				existingByGuid.set(row.guid, row);
+			}
+		}
+
+		for (const item of uniqueItems) {
+			const existing = existingByGuid.get(item.guid);
 			if (existing) {
 				if (!overwriteExisting) continue;
 
@@ -620,42 +903,42 @@ export async function refreshFeed(
 				}
 
 				const excerpt = createExcerpt(sanitized);
-				await env.DB.prepare(
-					`UPDATE articles SET
-						title = ?,
-						url = COALESCE(?, url),
-						author = COALESCE(?, author),
-						excerpt = ?,
-						content_r2_key = ?,
-						fulltext_status = 'rss',
-						translation_r2_key = NULL,
-						ai_tldr = NULL,
-						ai_points_json = NULL,
-						ai_tags_json = NULL,
-						ai_score = NULL,
-						ai_error = NULL,
-						ai_status = ?
-					 WHERE id = ?`,
-				)
-					.bind(
+				overwriteStatements.push(
+					env.DB.prepare(
+						`UPDATE articles SET
+							title = ?,
+							url = COALESCE(?, url),
+							comments_url = COALESCE(?, comments_url),
+							author = COALESCE(?, author),
+							excerpt = ?,
+							content_r2_key = ?,
+							fulltext_status = 'rss',
+							translation_r2_key = NULL,
+							ai_tldr = NULL,
+							ai_points_json = NULL,
+							ai_tags_json = NULL,
+							ai_score = NULL,
+							ai_error = NULL,
+							ai_status = ?
+						 WHERE id = ?`,
+					).bind(
 						item.title,
 						item.url,
+						item.commentsUrl ?? null,
 						item.author,
 						excerpt,
 						contentKey,
 						willAutoSummarize ? "pending" : "skipped",
 						existing.id,
-					)
-					.run();
+					),
+				);
 
-				updatedCount++;
-				workflowArticles.push({ id: existing.id, isResync: true });
+				state.updatedCount++;
+				state.workflowArticles.push({ id: existing.id, isResync: true });
 				continue;
 			}
 
 			const articleId = crypto.randomUUID();
-
-			// Zero-AI pre-ingest rule evaluation
 			const ruleEval =
 				activeRules.length > 0
 					? evaluateFilterRules(
@@ -675,104 +958,352 @@ export async function refreshFeed(
 			}
 
 			if (ruleEval.action === "mute") {
-				// Store lightweight muted stub in D1 to prevent repeated re-ingestion, skipping R2/Workflow/AI completely
 				const mutedExcerpt = htmlToPlainText(item.contentHtml).slice(0, 220);
-				await env.DB.prepare(
-					`INSERT OR IGNORE INTO articles (
-						id, feed_id, guid, url, title, author, published_at, fetched_at,
-						excerpt, content_r2_key, fulltext_status, ai_status,
-						is_read, is_muted, is_boosted, matched_rule_id
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'rss', 'skipped', 1, 1, 0, ?)`,
-				)
-					.bind(
+				mutedStatements.push(
+					env.DB.prepare(
+						`INSERT OR IGNORE INTO articles (
+							id, feed_id, guid, url, comments_url, title, author, published_at, fetched_at,
+							excerpt, content_r2_key, fulltext_status, ai_status,
+							is_read, is_muted, is_boosted, matched_rule_id, semantic_state
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'rss', 'skipped', 1, 1, 0, ?, 2)`,
+					).bind(
 						articleId,
 						feed.id,
 						item.guid,
 						item.url,
+						item.commentsUrl ?? null,
 						item.title,
 						item.author,
 						item.publishedAt,
 						now,
 						mutedExcerpt,
 						ruleEval.rule?.id ?? null,
-					)
-					.run();
+					),
+				);
 				continue;
 			}
 
-			const isBoosted = ruleEval.action === "boost" ? 1 : 0;
-			const sanitized = await sanitizeHtml(item.contentHtml, {
-				baseUrl: item.url || parsed.siteUrl || feed.site_url || feed.feed_url,
-				articleTitle: item.title,
+			stagedNewItems.push({
+				articleId,
+				feed,
+				parsed,
+				item,
+				isBoosted: ruleEval.action === "boost" ? 1 : 0,
+				matchedRuleId: ruleEval.rule?.id ?? null,
+				willAutoSummarize,
 			});
+		}
+	}
 
-			const contentKey = `articles/${feed.id}/${articleId}/content.html`;
-			await env.BUCKET.put(contentKey, sanitized, {
-				httpMetadata: { contentType: "text/html; charset=utf-8" },
-			});
+	// 2. Stage B: Cross-feed batched Layer 1 + Layer 2 deduplication across ALL feeds in this tick
+	const survivingNewIds: string[] = [];
+	const winningPromotions: Array<{
+		newcomerId: string;
+		oldCanonicalId: string;
+		clusterId: string;
+		reason: DedupMatchReason;
+		score: number;
+	}> = [];
+	const canonicalInsertStatements: D1PreparedStatement[] = [];
+	const duplicateInsertStatements: D1PreparedStatement[] = [];
+	const clusterUpdateStatements: D1PreparedStatement[] = [];
 
-			const excerpt = createExcerpt(sanitized);
-			await env.DB.prepare(
-				`INSERT OR IGNORE INTO articles (
-					id, feed_id, guid, url, title, author, published_at, fetched_at,
-					excerpt, content_r2_key, fulltext_status, ai_status,
-					is_muted, is_boosted, matched_rule_id
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rss', ?, 0, ?, ?)`,
-			)
-				.bind(
-					articleId,
-					feed.id,
-					item.guid,
-					item.url,
-					item.title,
-					item.author,
-					item.publishedAt,
-					now,
-					excerpt,
-					contentKey,
-					willAutoSummarize ? "pending" : "skipped",
-					isBoosted,
-					ruleEval.rule?.id ?? null,
-				)
-				.run();
+	if (stagedNewItems.length > 0) {
+		const incomingForDedup: DedupIncomingItem[] = stagedNewItems.map((s) => ({
+			id: s.articleId,
+			feedId: s.feed.id,
+			guid: s.item.guid,
+			url: s.item.url,
+			commentsUrl: s.item.commentsUrl ?? null,
+			title: s.item.title,
+			author: s.item.author,
+			publishedAt: s.item.publishedAt,
+			fetchedAt: now,
+			contentHtml: s.item.contentHtml,
+			fulltextStatus: "rss",
+			isBoosted: s.isBoosted,
+		}));
 
-			insertedCount++;
-			newArticles.push({ id: articleId, title: item.title });
-			workflowArticles.push({ id: articleId, isResync: false });
+		const batchDedup = await matchAndClusterBatch(env, incomingForDedup, feedsById, settings ?? undefined);
+
+		// Keep only the highest-scoring newcomer per existing DB canonical (matchAndClusterBatch already sorted DESC)
+		const promotedOldCanonicalIds = new Set<string>();
+		const winningPromoterIds = new Set<string>();
+		for (const promo of batchDedup.pendingPromotions) {
+			if (!promotedOldCanonicalIds.has(promo.oldCanonicalId)) {
+				promotedOldCanonicalIds.add(promo.oldCanonicalId);
+				winningPromoterIds.add(promo.newcomerId);
+				winningPromotions.push(promo);
+			}
 		}
 
-		if (ruleHitCounts.size > 0) {
-			await incrementRuleMatchCounts(env, ruleHitCounts).catch(() => {});
+		// Track intra-batch canonical clusters & boosted propagation
+		const batchCanonicalCluster = new Map<string, { clusterId: string; boosted: number }>();
+		const dbCanonicalUpdates = new Map<string, { clusterId: string; boosted: number }>();
+
+		for (const s of stagedNewItems) {
+			const dec = batchDedup.decisions.get(s.articleId);
+			if (!dec) continue;
+			const isPromotingWinner = dec.promoteNewcomer && winningPromoterIds.has(s.articleId);
+			if (isPromotingWinner) continue;
+
+			if (dec.matchedSource === "batch") {
+				const prev = batchCanonicalCluster.get(dec.matchedArticleId);
+				batchCanonicalCluster.set(dec.matchedArticleId, {
+					clusterId: prev?.clusterId || dec.clusterId,
+					boosted: Math.max(prev?.boosted ?? 0, s.isBoosted),
+				});
+			} else if (!promotedOldCanonicalIds.has(dec.matchedArticleId)) {
+				const prev = dbCanonicalUpdates.get(dec.matchedArticleId);
+				dbCanonicalUpdates.set(dec.matchedArticleId, {
+					clusterId: prev?.clusterId || dec.clusterId,
+					boosted: Math.max(prev?.boosted ?? 0, s.isBoosted),
+				});
+			}
 		}
 
-		// Adaptive polling interval: active feeds stay at base frequency; quiet feeds stretch up to 1h (fast) / 6h (standard)
+		for (const s of stagedNewItems) {
+			const fp = batchDedup.fingerprints.get(s.articleId)!;
+			const dec = batchDedup.decisions.get(s.articleId);
+			const isPromotingWinner = Boolean(dec && dec.promoteNewcomer && winningPromoterIds.has(s.articleId));
+			const isFoldedDuplicate = Boolean(dec && !isPromotingWinner);
+			const state = feedStates.get(s.feed.id)!;
+
+			// Skip R2 write & linkedom sanitization when exact duplicate lacks meaningfully richer content
+			let contentKey: string | null = null;
+			let excerpt: string;
+			if (isFoldedDuplicate && dec!.skipR2Put) {
+				excerpt = createExcerpt(s.item.contentHtml);
+			} else {
+				const sanitized = await sanitizeHtml(s.item.contentHtml, {
+					baseUrl: s.item.url || s.parsed.siteUrl || s.feed.site_url || s.feed.feed_url,
+					articleTitle: s.item.title,
+				});
+				contentKey = `articles/${s.feed.id}/${s.articleId}/content.html`;
+				await env.BUCKET.put(contentKey, sanitized, {
+					httpMetadata: { contentType: "text/html; charset=utf-8" },
+				});
+				excerpt = createExcerpt(sanitized);
+			}
+
+			const effectiveCommentsUrl = fp.commentsUrl || s.item.commentsUrl || null;
+
+			if (isFoldedDuplicate && dec) {
+				// Folded duplicate: ai_status='skipped', semantic_state=2, inherit read state if DB canonical was read
+				duplicateInsertStatements.push(
+					env.DB.prepare(
+						`INSERT OR IGNORE INTO articles (
+							id, feed_id, guid, url, title, author, published_at, fetched_at,
+							excerpt, content_r2_key, fulltext_status, ai_status,
+							is_read, read_at, is_muted, is_boosted, matched_rule_id,
+							canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+							simhash_hi, simhash_lo, comments_url,
+							dedup_cluster_id, canonical_article_id, dedup_state,
+							dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
+						) VALUES (
+							?, ?, ?, ?, ?, ?, ?, ?,
+							?, ?, 'rss', 'skipped',
+							COALESCE((SELECT is_read FROM articles WHERE id = ?), 0),
+							(SELECT read_at FROM articles WHERE id = ?),
+							0, ?, ?,
+							?, ?, ?, ?,
+							?, ?, ?,
+							?, ?, 'duplicate',
+							0, ?, ?, 2
+						)`,
+					).bind(
+						s.articleId,
+						s.feed.id,
+						s.item.guid,
+						s.item.url,
+						s.item.title,
+						s.item.author,
+						s.item.publishedAt,
+						now,
+						excerpt,
+						contentKey,
+						dec.matchedArticleId,
+						dec.matchedArticleId,
+						s.isBoosted,
+						s.matchedRuleId,
+						fp.canonicalUrl,
+						fp.canonicalUrlHash,
+						fp.normTitleHash,
+						fp.contentHash,
+						fp.simhashHi,
+						fp.simhashLo,
+						effectiveCommentsUrl,
+						dec.clusterId,
+						dec.matchedArticleId,
+						dec.reason,
+						dec.score,
+					),
+				);
+				state.insertedCount++;
+				state.dedupedCount++;
+			} else if (isPromotingWinner && dec) {
+				// Insert temporarily attached to oldCanonicalId so promoteClusterCanonical atomically swaps & carries state/AI
+				canonicalInsertStatements.push(
+					env.DB.prepare(
+						`INSERT OR IGNORE INTO articles (
+							id, feed_id, guid, url, title, author, published_at, fetched_at,
+							excerpt, content_r2_key, fulltext_status, ai_status,
+							is_muted, is_boosted, matched_rule_id,
+							canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+							simhash_hi, simhash_lo, comments_url,
+							dedup_cluster_id, canonical_article_id, dedup_state,
+							dedup_sibling_count, dedup_match_reason, dedup_score, semantic_state
+						) VALUES (
+							?, ?, ?, ?, ?, ?, ?, ?,
+							?, ?, 'rss', ?,
+							0, ?, ?,
+							?, ?, ?, ?,
+							?, ?, ?,
+							?, ?, 'duplicate',
+							0, ?, ?, 0
+						)`,
+					).bind(
+						s.articleId,
+						s.feed.id,
+						s.item.guid,
+						s.item.url,
+						s.item.title,
+						s.item.author,
+						s.item.publishedAt,
+						now,
+						excerpt,
+						contentKey,
+						s.willAutoSummarize ? "pending" : "skipped",
+						s.isBoosted,
+						s.matchedRuleId,
+						fp.canonicalUrl,
+						fp.canonicalUrlHash,
+						fp.normTitleHash,
+						fp.contentHash,
+						fp.simhashHi,
+						fp.simhashLo,
+						effectiveCommentsUrl,
+						dec.clusterId,
+						dec.matchedArticleId,
+						dec.reason,
+						dec.score,
+					),
+				);
+				state.insertedCount++;
+				survivingNewIds.push(s.articleId);
+				state.newArticles.push({ id: s.articleId, title: s.item.title });
+				state.workflowArticles.push({ id: s.articleId, isResync: false });
+			} else {
+				// Standalone or intra-batch canonical winner
+				const clusterMeta = batchCanonicalCluster.get(s.articleId);
+				canonicalInsertStatements.push(
+					env.DB.prepare(
+						`INSERT OR IGNORE INTO articles (
+							id, feed_id, guid, url, title, author, published_at, fetched_at,
+							excerpt, content_r2_key, fulltext_status, ai_status,
+							is_muted, is_boosted, matched_rule_id,
+							canonical_url, canonical_url_hash, norm_title_hash, content_hash,
+							simhash_hi, simhash_lo, comments_url,
+							dedup_cluster_id, canonical_article_id, dedup_state,
+							dedup_sibling_count, semantic_state
+						) VALUES (
+							?, ?, ?, ?, ?, ?, ?, ?,
+							?, ?, 'rss', ?,
+							0, ?, ?,
+							?, ?, ?, ?,
+							?, ?, ?,
+							?, NULL, ?,
+							0, 0
+						)`,
+					).bind(
+						s.articleId,
+						s.feed.id,
+						s.item.guid,
+						s.item.url,
+						s.item.title,
+						s.item.author,
+						s.item.publishedAt,
+						now,
+						excerpt,
+						contentKey,
+						s.willAutoSummarize ? "pending" : "skipped",
+						Math.max(s.isBoosted, clusterMeta?.boosted ?? 0),
+						s.matchedRuleId,
+						fp.canonicalUrl,
+						fp.canonicalUrlHash,
+						fp.normTitleHash,
+						fp.contentHash,
+						fp.simhashHi,
+						fp.simhashLo,
+						effectiveCommentsUrl,
+						clusterMeta?.clusterId ?? null,
+						clusterMeta ? "canonical" : "none",
+					),
+				);
+				state.insertedCount++;
+				survivingNewIds.push(s.articleId);
+				state.newArticles.push({ id: s.articleId, title: s.item.title });
+				state.workflowArticles.push({ id: s.articleId, isResync: false });
+			}
+		}
+
+		// Recompute exact sibling counts for intra-batch canonicals and matched DB canonicals
+		for (const [canonId, meta] of batchCanonicalCluster.entries()) {
+			clusterUpdateStatements.push(
+				env.DB.prepare(
+					`UPDATE articles
+					 SET dedup_cluster_id = ?,
+					     dedup_state = CASE WHEN (SELECT COUNT(*) FROM articles WHERE canonical_article_id = ?) > 0 THEN 'canonical' ELSE 'none' END,
+					     dedup_sibling_count = (SELECT COUNT(*) FROM articles WHERE canonical_article_id = ?),
+					     is_boosted = MAX(is_boosted, ?)
+					 WHERE id = ?`,
+				).bind(meta.clusterId, canonId, canonId, meta.boosted, canonId),
+			);
+		}
+		for (const [dbCanonId, meta] of dbCanonicalUpdates.entries()) {
+			clusterUpdateStatements.push(
+				env.DB.prepare(
+					`UPDATE articles
+					 SET dedup_cluster_id = COALESCE(dedup_cluster_id, ?),
+					     dedup_state = CASE WHEN (SELECT COUNT(*) FROM articles WHERE canonical_article_id = ?) > 0 THEN 'canonical' ELSE dedup_state END,
+					     dedup_sibling_count = (SELECT COUNT(*) FROM articles WHERE canonical_article_id = ?),
+					     is_boosted = MAX(is_boosted, ?)
+					 WHERE id = ? AND canonical_article_id IS NULL`,
+				).bind(meta.clusterId, dbCanonId, dbCanonId, meta.boosted, dbCanonId),
+			);
+		}
+	}
+
+	// Build feed metadata updates for all parsed feeds
+	for (const state of feedStates.values()) {
+		const { feed, parsed, etag, lastModified } = state;
 		const nextIntervalMin = computeNextFetchIntervalMin({
 			baseIntervalMin: feed.fetch_interval_min,
 			lastFetchedAt: feed.last_fetched_at,
 			nextFetchAt: feed.next_fetch_at,
 			errorCount: feed.error_count,
 			nowSec: now,
-			hasChanges: insertedCount > 0 || updatedCount > 0,
+			hasChanges: state.insertedCount > 0 || state.updatedCount > 0,
 			isManual,
 		});
 		const nextFetchAt = now + nextIntervalMin * 60;
 
-		await env.DB.prepare(
-			`UPDATE feeds SET
-				title = CASE WHEN title = feed_url THEN ? ELSE title END,
-				site_url = COALESCE(site_url, ?),
-				description = COALESCE(description, ?),
-				icon_url = COALESCE(icon_url, ?),
-				etag = ?,
-				last_modified = ?,
-				last_fetched_at = ?,
-				next_fetch_at = ?,
-				error_count = 0,
-				last_error = NULL,
-				updated_at = ?
-			WHERE id = ?`,
-		)
-			.bind(
+		feedUpdateStatements.push(
+			env.DB.prepare(
+				`UPDATE feeds SET
+					title = CASE WHEN title = feed_url THEN ? ELSE title END,
+					site_url = COALESCE(site_url, ?),
+					description = COALESCE(description, ?),
+					icon_url = COALESCE(icon_url, ?),
+					etag = ?,
+					last_modified = ?,
+					last_fetched_at = ?,
+					next_fetch_at = ?,
+					error_count = 0,
+					last_error = NULL,
+					updated_at = ?
+				WHERE id = ?`,
+			).bind(
 				parsed.title,
 				parsed.siteUrl,
 				parsed.description,
@@ -783,13 +1314,126 @@ export async function refreshFeed(
 				nextFetchAt,
 				now,
 				feed.id,
-			)
-			.run();
+			),
+		);
 
-		// Skip Workflow entirely for pure fast-news feeds (`fulltext_mode='off'` & `ai_summary_enabled=0`)
-		// to save Workflows steps, Browser Run minutes, and Workers AI Neurons.
-		if (needsWorkflow) {
-			for (const art of workflowArticles.slice(0, 15)) {
+		resultsByFeedId.set(feed.id, {
+			feedId: feed.id,
+			status: "updated",
+			insertedCount: state.insertedCount,
+			updatedCount: state.updatedCount,
+			dedupedCount: state.dedupedCount,
+		});
+	}
+
+	// Execute all Stage B D1 mutations in strict FK-safe order (chunked <= 90 statements per DB.batch)
+	await executeBatchChunked(env.DB, [
+		...overwriteStatements,
+		...mutedStatements,
+		...canonicalInsertStatements,
+		...duplicateInsertStatements,
+		...clusterUpdateStatements,
+		...feedUpdateStatements,
+	]);
+
+	if (ruleHitCounts.size > 0) {
+		await incrementRuleMatchCounts(env, ruleHitCounts).catch(() => {});
+	}
+
+	// Execute late-arriving canonical promotions cleanly via promoteClusterCanonical
+	const promotedWithCopiedAi = new Set<string>();
+	for (const promo of winningPromotions) {
+		try {
+			const res = await promoteClusterCanonical(env, promo.newcomerId, {
+				force: true,
+				reason: promo.reason,
+				score: promo.score,
+			});
+			if (res.promoted && res.copiedAiSummary) {
+				promotedWithCopiedAi.add(promo.newcomerId);
+			}
+		} catch (promoErr) {
+			console.error(
+				JSON.stringify({
+					message: "canonical promotion failed during batch ingest",
+					newcomerId: promo.newcomerId,
+					oldCanonicalId: promo.oldCanonicalId,
+					error: promoErr instanceof Error ? promoErr.message : String(promoErr),
+				}),
+			);
+		}
+	}
+
+	// 3. Stage B.5: Optional Semantic Barrier (Workers AI bge-m3 + Vectorize + optional LLM tie-breaker)
+	//    Runs BEFORE Stage C Workflow enqueue so semantic duplicates never burn Workflow/LLM budget!
+	if (
+		options.runSemanticBarrier !== false &&
+		survivingNewIds.length > 0 &&
+		settings &&
+		settings.dedup_enabled !== "false" &&
+		settings.dedup_semantic_enabled !== "false"
+	) {
+		const maxVectorizeQueries = options.maxVectorizeQueries ?? Math.max(0, 15 - networkFetchCount);
+		if (maxVectorizeQueries > 0) {
+			try {
+				await runSemanticDedupBatch(env, {
+					candidateIds: survivingNewIds,
+					maxVectorizeQueries,
+					settings,
+				});
+			} catch (semErr) {
+				console.error(
+					JSON.stringify({
+						message: "stage B.5 semantic dedup barrier failed",
+						error: semErr instanceof Error ? semErr.message : String(semErr),
+					}),
+				);
+			}
+		}
+	}
+
+	// 4. Stage C: Verify surviving canonicals (after Stage B promotions & Stage B.5 semantic folding)
+	//    and enqueue Workflows + batch title translations ONLY for canonicals!
+	const allCandidateIds = Array.from(
+		new Set(
+			Array.from(feedStates.values()).flatMap((st) => [
+				...st.workflowArticles.map((a) => a.id),
+				...st.newArticles.map((a) => a.id),
+			]),
+		),
+	);
+
+	const canonicalStatusById = new Map<string, { canonical_article_id: string | null; ai_status: string }>();
+	for (const chunk of chunkList(allCandidateIds, MAX_D1_IN_PARAMS)) {
+		const placeholders = chunk.map(() => "?").join(",");
+		const { results: statusRows } = await env.DB.prepare(
+			`SELECT id, canonical_article_id, ai_status FROM articles WHERE id IN (${placeholders})`,
+		)
+			.bind(...chunk)
+			.all<{ id: string; canonical_article_id: string | null; ai_status: string }>();
+		for (const row of statusRows) {
+			canonicalStatusById.set(row.id, {
+				canonical_article_id: row.canonical_article_id,
+				ai_status: row.ai_status,
+			});
+		}
+	}
+
+	for (const state of feedStates.values()) {
+		const { feed } = state;
+
+		if (state.needsWorkflow && state.workflowArticles.length > 0) {
+			const survivingWorkflow = state.workflowArticles.filter((art) => {
+				const st = canonicalStatusById.get(art.id);
+				if (!st || st.canonical_article_id !== null) return false;
+				// If promotion already reused a full AI summary and no fulltext/auto-translate is needed, skip Workflow
+				if (promotedWithCopiedAi.has(art.id) && !state.willRunFulltext && feed.auto_translate !== 1) {
+					return false;
+				}
+				return true;
+			});
+
+			for (const art of survivingWorkflow.slice(0, 15)) {
 				try {
 					await env.ARTICLE_PIPELINE.create({
 						id: art.isResync ? `art-re-${art.id.slice(0, 18)}-${now}` : `art-${art.id}`,
@@ -811,41 +1455,84 @@ export async function refreshFeed(
 			}
 		}
 
-		// For fast-news feeds without per-article AI summaries, pack up to 20 foreign titles into 1 cheap batch LLM call
-		if (!willAutoSummarize && newArticles.length > 0 && settings?.batch_title_translate === "true") {
-			try {
-				await batchTranslateArticleTitles(env, newArticles.slice(0, 20));
-			} catch (btErr) {
-				console.error(
-					JSON.stringify({
-						message: "batch title translation failed during refresh",
-						feedId: feed.id,
-						error: btErr instanceof Error ? btErr.message : String(btErr),
-					}),
-				);
+		// For fast-news feeds without per-article AI summaries, pack up to 20 surviving canonical foreign titles
+		if (!state.willAutoSummarize && state.newArticles.length > 0 && settings?.batch_title_translate === "true") {
+			const survivingTitles = state.newArticles.filter((art) => {
+				const st = canonicalStatusById.get(art.id);
+				return st && st.canonical_article_id === null;
+			});
+			if (survivingTitles.length > 0) {
+				try {
+					await batchTranslateArticleTitles(env, survivingTitles.slice(0, 20));
+				} catch (btErr) {
+					console.error(
+						JSON.stringify({
+							message: "batch title translation failed during refresh",
+							feedId: feed.id,
+							error: btErr instanceof Error ? btErr.message : String(btErr),
+						}),
+					);
+				}
 			}
 		}
-
-		return { feedId: feed.id, status: "updated", insertedCount, updatedCount };
-	} catch (err) {
-		const errorMsg = err instanceof Error ? err.message : String(err);
-		const nextErrors = (feed.error_count || 0) + 1;
-		// Exponential backoff starting from max(baseInterval, 15m), capped at 24h
-		const backoffMinutes = computeErrorBackoffMin(nextErrors, feed.fetch_interval_min);
-		const nextFetchAt = now + backoffMinutes * 60;
-
-		await env.DB.prepare(
-			"UPDATE feeds SET error_count = ?, last_error = ?, last_fetched_at = ?, next_fetch_at = ?, updated_at = ? WHERE id = ?",
-		)
-			.bind(nextErrors, errorMsg.slice(0, 500), now, nextFetchAt, now, feed.id)
-			.run();
-
-		console.error(JSON.stringify({ message: "feed refresh failed", feedId: feed.id, url: feed.feed_url, error: errorMsg }));
-		return { feedId: feed.id, status: "error", insertedCount: 0, error: errorMsg };
 	}
+
+	return outcomes.map(
+		(o) =>
+			resultsByFeedId.get(o.feed.id) || {
+				feedId: o.feed.id,
+				status: "not_modified",
+				insertedCount: 0,
+				updatedCount: 0,
+				dedupedCount: 0,
+			},
+	);
 }
 
-export async function refreshDueFeeds(env: Env, batchLimit = 12): Promise<RefreshFeedResult[]> {
+export async function refreshFeedsBatch(
+	env: Env,
+	feeds: Feed[],
+	options: RefreshFeedOptions = {},
+): Promise<RefreshFeedResult[]> {
+	if (feeds.length === 0) return [];
+	const now = Math.floor(Date.now() / 1000);
+
+	// Stage A: Parallel network fetch & XML/JSON parse across all feeds (no D1 writes yet)
+	const settled = await Promise.allSettled(feeds.map((feed) => fetchAndParseFeed(feed, options, now)));
+	const outcomes: StageAFetchOutcome[] = settled.map((item, idx) => {
+		if (item.status === "fulfilled") return item.value;
+		const feed = feeds[idx];
+		const errorMsg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+		const nextErrors = (feed.error_count || 0) + 1;
+		const backoffMinutes = computeErrorBackoffMin(nextErrors, feed.fetch_interval_min);
+		return {
+			kind: "error",
+			feed,
+			errorMsg,
+			nextErrors,
+			nextFetchAt: now + backoffMinutes * 60,
+			persistError: true,
+		};
+	});
+
+	// Stage B (cross-feed batched dedup + D1 batch insert) -> Stage B.5 (semantic) -> Stage C (Workflows)
+	return processFetchedFeedsBatch(env, outcomes, options, now);
+}
+
+export async function refreshFeed(
+	env: Env,
+	feed: Feed,
+	options: RefreshFeedOptions = {},
+): Promise<RefreshFeedResult> {
+	const [result] = await refreshFeedsBatch(env, [feed], options);
+	return result;
+}
+
+export async function refreshDueFeeds(
+	env: Env,
+	batchLimit = 12,
+	options: RefreshFeedOptions = {},
+): Promise<RefreshFeedResult[]> {
 	const now = Math.floor(Date.now() / 1000);
 	const { results } = await env.DB.prepare(
 		`SELECT * FROM feeds
@@ -856,19 +1543,7 @@ export async function refreshDueFeeds(env: Env, batchLimit = 12): Promise<Refres
 		.bind(now, batchLimit)
 		.all<Feed>();
 
-	if (results.length === 0) return [];
-
-	const settled = await Promise.allSettled(results.map((feed) => refreshFeed(env, feed)));
-	return settled.map((item, idx) =>
-		item.status === "fulfilled"
-			? item.value
-			: {
-					feedId: results[idx].id,
-					status: "error",
-					insertedCount: 0,
-					error: item.reason instanceof Error ? item.reason.message : String(item.reason),
-				},
-	);
+	return refreshFeedsBatch(env, results, options);
 }
 
 export function findMatchingFeedItem(

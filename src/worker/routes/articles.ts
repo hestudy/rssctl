@@ -8,9 +8,20 @@ import type {
 	ArticleSummarizeMode,
 	ArticleSummary,
 	ArticleTranslation,
+	DedupCanonicalRef,
+	DedupMatchReason,
+	DedupSibling,
+	DedupState,
 	FeedTier,
+	FulltextMode,
+	SourceRole,
 } from "../../shared/types";
 import { enrichArticleWithAi, translateArticleBilingual } from "../services/ai";
+import {
+	isAggregatorDiscussionUrl,
+	promoteClusterCanonical,
+	unmergeArticle,
+} from "../services/dedup";
 import { extractFulltextForArticle } from "../services/fulltext";
 import {
 	DEFAULT_SELF_HOSTS,
@@ -63,6 +74,42 @@ interface ArticleRow {
 	matched_rule_id: string | null;
 	opened_at: number | null;
 	read_at: number | null;
+	canonical_url?: string | null;
+	content_hash?: string | null;
+	comments_url?: string | null;
+	dedup_cluster_id?: string | null;
+	canonical_article_id?: string | null;
+	dedup_state?: string | null;
+	dedup_sibling_count?: number | null;
+	dedup_match_reason?: string | null;
+	dedup_score?: number | null;
+}
+
+interface ClusterSiblingListRow {
+	id: string;
+	dedup_cluster_id: string;
+	canonical_article_id: string | null;
+	comments_url: string | null;
+	feed_title: string;
+	source_role: string | null;
+}
+
+interface ClusterSiblingDetailRow {
+	id: string;
+	feed_id: string;
+	feed_title: string;
+	feed_icon_url: string | null;
+	source_role: string | null;
+	url: string | null;
+	comments_url: string | null;
+	title: string;
+	title_zh: string | null;
+	published_at: number;
+	fulltext_status: ArticleSummary["fulltext_status"];
+	ai_score: number | null;
+	dedup_match_reason: string | null;
+	dedup_score: number | null;
+	canonical_article_id: string | null;
 }
 
 const VALID_AI_CONTENT_TYPES = new Set<string>([
@@ -75,6 +122,57 @@ const VALID_AI_CONTENT_TYPES = new Set<string>([
 	"roundup",
 	"other",
 ]);
+
+const VALID_DEDUP_STATES = new Set<string>(["none", "canonical", "duplicate", "unmerged"]);
+const VALID_DEDUP_MATCH_REASONS = new Set<string>([
+	"exact_url",
+	"canonical_link",
+	"content_hash",
+	"title_sim",
+	"simhash",
+	"semantic",
+	"cross_lang_semantic",
+	"manual",
+]);
+const VALID_SOURCE_ROLES = new Set<string>(["auto", "original", "aggregator"]);
+
+function safeParseDedupState(raw: string | null | undefined): DedupState {
+	if (raw && VALID_DEDUP_STATES.has(raw)) return raw as DedupState;
+	return "none";
+}
+
+function safeParseDedupMatchReason(raw: string | null | undefined): DedupMatchReason | null {
+	if (raw && VALID_DEDUP_MATCH_REASONS.has(raw)) return raw as DedupMatchReason;
+	return null;
+}
+
+function safeParseSourceRole(raw: string | null | undefined): SourceRole {
+	if (raw && VALID_SOURCE_ROLES.has(raw)) return raw as SourceRole;
+	return "auto";
+}
+
+function chunkIds(ids: string[], size = 80): string[][] {
+	const chunks: string[][] = [];
+	for (let i = 0; i < ids.length; i += size) {
+		chunks.push(ids.slice(i, i + size));
+	}
+	return chunks;
+}
+
+function pickBestCommentsUrl(
+	candidates: Array<{ comments_url: string | null | undefined; source_role?: string | null }>,
+): string | null {
+	let fallback: string | null = null;
+	for (const item of candidates) {
+		const url = item.comments_url?.trim();
+		if (!url) continue;
+		if (item.source_role === "aggregator" || isAggregatorDiscussionUrl(url)) {
+			return url;
+		}
+		if (!fallback) fallback = url;
+	}
+	return fallback;
+}
 
 function safeParseArray(raw: string | null): string[] {
 	if (!raw) return [];
@@ -138,6 +236,14 @@ function mapArticleRow(row: ArticleRow): ArticleSummary {
 		opened_at: row.opened_at ?? null,
 		read_at: row.read_at,
 		has_translation: Boolean(row.translation_r2_key),
+		canonical_url: row.canonical_url ?? null,
+		comments_url: row.comments_url ?? null,
+		dedup_cluster_id: row.dedup_cluster_id ?? null,
+		canonical_article_id: row.canonical_article_id ?? null,
+		dedup_state: safeParseDedupState(row.dedup_state),
+		dedup_sibling_count: Number(row.dedup_sibling_count ?? 0),
+		dedup_match_reason: safeParseDedupMatchReason(row.dedup_match_reason),
+		dedup_score: typeof row.dedup_score === "number" ? row.dedup_score : null,
 	};
 }
 
@@ -157,6 +263,7 @@ function buildArticleFilterSql(params: {
 	q: string;
 	unreadOnly: boolean;
 	includeMuted?: boolean;
+	includeDuplicates?: boolean;
 }): { joinFts: string; where: string[]; binds: unknown[] } {
 	const where: string[] = [];
 	const binds: unknown[] = [];
@@ -182,6 +289,11 @@ function buildArticleFilterSql(params: {
 
 	if (!params.includeMuted) {
 		where.push("a.is_muted = 0");
+	}
+
+	const showDuplicates = params.view === "starred" || (Boolean(params.feedId) && Boolean(params.includeDuplicates));
+	if (!showDuplicates) {
+		where.push("a.canonical_article_id IS NULL");
 	}
 
 	if (params.view === "unread" || params.unreadOnly) {
@@ -220,11 +332,20 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const q = c.req.query("q")?.trim() || "";
 		const unreadOnly = c.req.query("unreadOnly") === "true";
 		const includeMuted = c.req.query("includeMuted") === "true";
+		const includeDuplicates = c.req.query("includeDuplicates") === "true";
 		const sort: ArticleSortMode = c.req.query("sort") === "score" ? "score" : "latest";
 		const limit = Math.min(100, Math.max(1, Number(c.req.query("limit")) || 40));
 		const offset = Math.max(0, Number(c.req.query("offset")) || 0);
 
-		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly, includeMuted });
+		const { joinFts, where, binds } = buildArticleFilterSql({
+			view,
+			feedId,
+			folderId,
+			q,
+			unreadOnly,
+			includeMuted,
+			includeDuplicates,
+		});
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
 		const orderBySql =
@@ -241,11 +362,107 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			LIMIT ? OFFSET ?
 		`;
 
-		const [{ results }, latestRow] = await Promise.all([
+		const shouldCountHiddenDuplicates = Boolean(feedId) && !includeDuplicates;
+		const hiddenDupPromise: Promise<number> = shouldCountHiddenDuplicates
+			? view === "starred"
+				? Promise.resolve(0)
+				: (async () => {
+						const dupFilter = buildArticleFilterSql({
+							view,
+							feedId,
+							folderId,
+							q,
+							unreadOnly,
+							includeMuted,
+							includeDuplicates: true,
+						});
+						dupFilter.where.push("a.canonical_article_id IS NOT NULL");
+						const dupSql = `
+							SELECT COUNT(*) AS count
+							FROM articles a
+							JOIN feeds f ON f.id = a.feed_id
+							${dupFilter.joinFts}
+							WHERE ${dupFilter.where.join(" AND ")}
+						`;
+						const row = await c.env.DB.prepare(dupSql)
+							.bind(...dupFilter.binds)
+							.first<{ count: number }>();
+						return Number(row?.count ?? 0);
+					})()
+			: Promise.resolve(0);
+
+		const [{ results }, latestRow, keepAggSetting, hiddenDuplicateCount] = await Promise.all([
 			c.env.DB.prepare(sql)
 				.bind(...binds, limit, offset)
 				.all<ArticleRow>(),
 			c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles").first<{ latest: number }>(),
+			c.env.DB.prepare("SELECT value FROM settings WHERE key = 'dedup_keep_aggregator_links'").first<{
+				value: string;
+			}>(),
+			hiddenDupPromise,
+		]);
+
+		const keepAggregatorLinks = keepAggSetting?.value !== "false";
+
+		// Batch query cluster siblings & canonical feed titles (zero N+1)
+		const clusterIds = Array.from(
+			new Set(
+				results
+					.map((r) => r.dedup_cluster_id)
+					.filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
+			),
+		);
+		const canonicalIds = Array.from(
+			new Set(
+				results
+					.map((r) => r.canonical_article_id)
+					.filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
+			),
+		);
+
+		const clusterSiblingsMap = new Map<string, ClusterSiblingListRow[]>();
+		const canonicalFeedTitleMap = new Map<string, string>();
+
+		await Promise.all([
+			(async () => {
+				for (const chunk of chunkIds(clusterIds)) {
+					const ph = chunk.map(() => "?").join(", ");
+					const res = await c.env.DB.prepare(
+						`SELECT a.id, a.dedup_cluster_id, a.canonical_article_id, a.comments_url,
+						        f.title AS feed_title, f.source_role
+						 FROM articles a
+						 JOIN feeds f ON f.id = a.feed_id
+						 WHERE a.dedup_cluster_id IN (${ph})
+						 ORDER BY CASE WHEN a.canonical_article_id IS NULL THEN 0 ELSE 1 END ASC, a.published_at ASC`,
+					)
+						.bind(...chunk)
+						.all<ClusterSiblingListRow>();
+					for (const sib of res.results) {
+						let list = clusterSiblingsMap.get(sib.dedup_cluster_id);
+						if (!list) {
+							list = [];
+							clusterSiblingsMap.set(sib.dedup_cluster_id, list);
+						}
+						list.push(sib);
+					}
+				}
+			})(),
+			(async () => {
+				for (const chunk of chunkIds(canonicalIds)) {
+					const ph = chunk.map(() => "?").join(", ");
+					const res = await c.env.DB.prepare(
+						`SELECT a.id, f.title AS feed_title
+						 FROM articles a
+						 JOIN feeds f ON f.id = a.feed_id
+						 WHERE a.id IN (${ph})`,
+					)
+						.bind(...chunk)
+						.all<{ id: string; feed_title: string }>();
+					for (const item of res.results) {
+						canonicalFeedTitleMap.set(item.id, item.feed_title);
+					}
+				}
+			})(),
 		]);
 
 		const iconCache = new Map<string, Promise<string | null>>();
@@ -258,6 +475,27 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 				}
 				const mapped = mapArticleRow(row);
 				mapped.feed_icon_url = await iconPromise;
+
+				const clusterMembers = row.dedup_cluster_id ? (clusterSiblingsMap.get(row.dedup_cluster_id) ?? []) : [];
+				const siblingFeeds: string[] = [];
+				const seenFeeds = new Set<string>();
+				for (const member of clusterMembers) {
+					if (member.id === row.id) continue;
+					if (member.feed_title && !seenFeeds.has(member.feed_title)) {
+						seenFeeds.add(member.feed_title);
+						siblingFeeds.push(member.feed_title);
+					}
+				}
+				mapped.dedup_sibling_feeds = siblingFeeds;
+				mapped.dedup_comments_url = keepAggregatorLinks
+					? clusterMembers.length > 0
+						? pickBestCommentsUrl(clusterMembers)
+						: (row.comments_url?.trim() || null)
+					: null;
+				mapped.canonical_feed_title = row.canonical_article_id
+					? (canonicalFeedTitleMap.get(row.canonical_article_id) ?? null)
+					: null;
+
 				return mapped;
 			}),
 		);
@@ -266,6 +504,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			articles,
 			has_more: results.length === limit,
 			synced_at: latestRow?.latest ?? 0,
+			...(shouldCountHiddenDuplicates ? { hidden_duplicate_count: hiddenDuplicateCount } : {}),
 		});
 	})
 	.get("/articles/updates", async (c) => {
@@ -275,8 +514,16 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const folderId = c.req.query("folderId");
 		const q = c.req.query("q")?.trim() || "";
 		const unreadOnly = c.req.query("unreadOnly") === "true";
+		const includeDuplicates = c.req.query("includeDuplicates") === "true";
 
-		const { joinFts, where, binds } = buildArticleFilterSql({ view, feedId, folderId, q, unreadOnly });
+		const { joinFts, where, binds } = buildArticleFilterSql({
+			view,
+			feedId,
+			folderId,
+			q,
+			unreadOnly,
+			includeDuplicates,
+		});
 		where.push("a.fetched_at > ?");
 		binds.push(since);
 
@@ -303,7 +550,7 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 
 		if (!row) return c.json({ error: "文章不存在" }, 404);
 
-		// Record first genuine open timestamp asynchronously (separate from bulk mark-all-read / auto-decay)
+		// Record first genuine open timestamp asynchronously (scoped strictly to the opened article.id)
 		if (row.opened_at === null) {
 			const now = Math.floor(Date.now() / 1000);
 			row.opened_at = now;
@@ -315,10 +562,73 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			);
 		}
 
+		const [canonicalRow, clusterRows, keepAggSetting] = await Promise.all([
+			row.canonical_article_id
+				? c.env.DB.prepare(
+						`SELECT a.*, f.title AS feed_title, f.type AS feed_type, f.tier AS feed_tier, f.icon_url AS feed_icon_url
+						 FROM articles a
+						 JOIN feeds f ON f.id = a.feed_id
+						 WHERE a.id = ?`,
+					)
+						.bind(row.canonical_article_id)
+						.first<ArticleRow>()
+				: Promise.resolve(null),
+			row.dedup_cluster_id
+				? c.env.DB.prepare(
+						`SELECT a.id, a.feed_id, f.title AS feed_title, f.icon_url AS feed_icon_url, f.source_role,
+						        a.url, a.comments_url, a.title, a.title_zh, a.published_at, a.fulltext_status,
+						        a.ai_score, a.dedup_match_reason, a.dedup_score, a.canonical_article_id
+						 FROM articles a
+						 JOIN feeds f ON f.id = a.feed_id
+						 WHERE a.dedup_cluster_id = ?
+						 ORDER BY CASE WHEN a.canonical_article_id IS NULL THEN 0 ELSE 1 END ASC, a.published_at ASC`,
+					)
+						.bind(row.dedup_cluster_id)
+						.all<ClusterSiblingDetailRow>()
+						.then((res) => res.results)
+				: Promise.resolve([] as ClusterSiblingDetailRow[]),
+			c.env.DB.prepare("SELECT value FROM settings WHERE key = 'dedup_keep_aggregator_links'").first<{
+				value: string;
+			}>(),
+		]);
+
+		const keepAggregatorLinks = keepAggSetting?.value !== "false";
+
+		// Fallback to canonical's R2 body if duplicate skipped R2 put
+		const effectiveContentR2Key = row.content_r2_key || canonicalRow?.content_r2_key || null;
 		let contentHtml = `<p>${row.excerpt}</p>`;
-		if (row.content_r2_key) {
-			const obj = await c.env.BUCKET.get(row.content_r2_key);
+		if (effectiveContentR2Key) {
+			const obj = await c.env.BUCKET.get(effectiveContentR2Key);
 			if (obj) contentHtml = await obj.text();
+		}
+
+		const mapped = mapArticleRow(row);
+		let aiReusedFromCanonical = false;
+		let effectiveTranslationR2Key = row.translation_r2_key;
+
+		// Hydrate AI summary & matching translation from canonical when viewing an un-enriched duplicate
+		if (canonicalRow && row.ai_status !== "done" && canonicalRow.ai_status === "done") {
+			mapped.ai_tldr = canonicalRow.ai_tldr;
+			mapped.ai_points = safeParseArray(canonicalRow.ai_points_json);
+			mapped.ai_tags = safeParseArray(canonicalRow.ai_tags_json);
+			mapped.ai_score = canonicalRow.ai_score;
+			mapped.ai_score_100 = typeof canonicalRow.ai_score_100 === "number" ? canonicalRow.ai_score_100 : null;
+			mapped.ai_content_type = safeParseAiContentType(canonicalRow.ai_content_type);
+			mapped.ai_meta = safeParseAiMeta(canonicalRow.ai_meta_json);
+			mapped.title_zh = row.title_zh || canonicalRow.title_zh;
+			mapped.ai_status = "done";
+			aiReusedFromCanonical = true;
+
+			if (
+				!effectiveTranslationR2Key &&
+				canonicalRow.translation_r2_key &&
+				row.content_hash &&
+				canonicalRow.content_hash &&
+				row.content_hash === canonicalRow.content_hash
+			) {
+				effectiveTranslationR2Key = canonicalRow.translation_r2_key;
+				mapped.has_translation = true;
+			}
 		}
 
 		let requestHost = "";
@@ -329,19 +639,48 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		}
 		const blockedHosts = requestHost ? [requestHost, ...DEFAULT_SELF_HOSTS] : [...DEFAULT_SELF_HOSTS];
 
-		const [rewrittenHtml, displayIconUrl] = await Promise.all([
+		const iconCache = new Map<string, Promise<string | null>>();
+		const getDisplayIcon = (feedId: string, iconUrl: string | null, articleUrl: string | null) => {
+			let pending = iconCache.get(feedId);
+			if (!pending) {
+				pending = resolveDisplayIconUrl(iconUrl, articleUrl, c.env.IMAGE_PROXY_SECRET);
+				iconCache.set(feedId, pending);
+			}
+			return pending;
+		};
+
+		const [rewrittenHtml, displayIconUrl, clusterSiblings] = await Promise.all([
 			rewriteHtmlImageProxyUrls(contentHtml, {
 				secret: c.env.IMAGE_PROXY_SECRET,
 				previousSecret: getPreviousProxySecret(c.env),
-				articleUrl: row.url,
+				articleUrl: row.url || canonicalRow?.url || null,
 				blockedHosts,
 			}),
-			resolveDisplayIconUrl(row.feed_icon_url, row.url, c.env.IMAGE_PROXY_SECRET),
+			getDisplayIcon(row.feed_id, row.feed_icon_url, row.url),
+			Promise.all(
+				clusterRows.map(async (s): Promise<DedupSibling> => ({
+					id: s.id,
+					feed_id: s.feed_id,
+					feed_title: s.feed_title,
+					feed_icon_url: await getDisplayIcon(s.feed_id, s.feed_icon_url, s.url),
+					source_role: safeParseSourceRole(s.source_role),
+					url: s.url,
+					comments_url: s.comments_url ?? null,
+					title: s.title,
+					title_zh: s.title_zh,
+					published_at: s.published_at,
+					fulltext_status: s.fulltext_status,
+					ai_score: s.ai_score,
+					dedup_match_reason: safeParseDedupMatchReason(s.dedup_match_reason),
+					dedup_score: typeof s.dedup_score === "number" ? s.dedup_score : null,
+					is_canonical: s.canonical_article_id === null,
+				})),
+			),
 		]);
 
 		let translation: ArticleTranslation | null = null;
-		if (row.translation_r2_key) {
-			const tObj = await c.env.BUCKET.get(row.translation_r2_key);
+		if (effectiveTranslationR2Key) {
+			const tObj = await c.env.BUCKET.get(effectiveTranslationR2Key);
 			if (tObj) {
 				try {
 					translation = (await tObj.json()) as ArticleTranslation;
@@ -351,11 +690,42 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 			}
 		}
 
+		const siblingFeeds: string[] = [];
+		const seenFeeds = new Set<string>();
+		for (const s of clusterSiblings) {
+			if (s.id === row.id) continue;
+			if (s.feed_title && !seenFeeds.has(s.feed_title)) {
+				seenFeeds.add(s.feed_title);
+				siblingFeeds.push(s.feed_title);
+			}
+		}
+
+		const canonicalArticle: DedupCanonicalRef | null = canonicalRow
+			? {
+					id: canonicalRow.id,
+					feed_id: canonicalRow.feed_id,
+					feed_title: canonicalRow.feed_title,
+					title: canonicalRow.title,
+					title_zh: canonicalRow.title_zh,
+				}
+			: null;
+
+		mapped.dedup_sibling_feeds = siblingFeeds;
+		mapped.dedup_comments_url = keepAggregatorLinks
+			? clusterSiblings.length > 0
+				? pickBestCommentsUrl(clusterSiblings)
+				: (row.comments_url?.trim() || null)
+			: null;
+		mapped.canonical_feed_title = canonicalRow?.feed_title ?? null;
+
 		const detail: ArticleDetail = {
-			...mapArticleRow(row),
+			...mapped,
 			feed_icon_url: displayIconUrl,
 			content_html: rewrittenHtml,
 			translation,
+			cluster_siblings: clusterSiblings,
+			canonical_article: canonicalArticle,
+			...(aiReusedFromCanonical ? { ai_reused_from_canonical: true } : {}),
 		};
 
 		return c.json({ article: detail });
@@ -394,21 +764,60 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		}
 
 		if (sets.length > 0) {
-			vals.push(id);
-			await c.env.DB.prepare(`UPDATE articles SET ${sets.join(", ")} WHERE id = ?`)
-				.bind(...vals)
-				.run();
+			const needsClusterSync = typeof body.is_read === "boolean" || body.is_disliked === true;
+			const existing = needsClusterSync
+				? await c.env.DB.prepare("SELECT dedup_cluster_id FROM articles WHERE id = ?")
+						.bind(id)
+						.first<{ dedup_cluster_id: string | null }>()
+				: null;
+
+			const statements: D1PreparedStatement[] = [
+				c.env.DB.prepare(`UPDATE articles SET ${sets.join(", ")} WHERE id = ?`).bind(...vals, id),
+			];
+
+			if (existing?.dedup_cluster_id) {
+				if (typeof body.is_read === "boolean") {
+					statements.push(
+						c.env.DB.prepare(
+							"UPDATE articles SET is_read = ?, read_at = ? WHERE dedup_cluster_id = ? AND id != ?",
+						).bind(body.is_read ? 1 : 0, body.is_read ? now : null, existing.dedup_cluster_id, id),
+					);
+				} else if (body.is_disliked === true) {
+					// Dislike stays scoped to target feed's article, while siblings in cluster are marked read
+					statements.push(
+						c.env.DB.prepare(
+							"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE dedup_cluster_id = ? AND id != ?",
+						).bind(now, existing.dedup_cluster_id, id),
+					);
+				}
+			}
+
+			if (statements.length === 1) {
+				await statements[0].run();
+			} else {
+				await c.env.DB.batch(statements);
+			}
 		}
 
 		// Pin starred article images in R2 (`images/pinned/`) so starred archive never suffers image rot
 		if (body.is_starred === true) {
 			c.executionCtx.waitUntil(
 				(async () => {
-					const row = await c.env.DB.prepare("SELECT content_r2_key, url FROM articles WHERE id = ?")
+					const row = await c.env.DB.prepare(
+						"SELECT content_r2_key, url, canonical_article_id FROM articles WHERE id = ?",
+					)
 						.bind(id)
-						.first<{ content_r2_key: string | null; url: string | null }>();
-					if (!row?.content_r2_key) return;
-					const obj = await c.env.BUCKET.get(row.content_r2_key);
+						.first<{ content_r2_key: string | null; url: string | null; canonical_article_id: string | null }>();
+					if (!row) return;
+					let r2Key = row.content_r2_key;
+					if (!r2Key && row.canonical_article_id) {
+						const canon = await c.env.DB.prepare("SELECT content_r2_key FROM articles WHERE id = ?")
+							.bind(row.canonical_article_id)
+							.first<{ content_r2_key: string | null }>();
+						r2Key = canon?.content_r2_key ?? null;
+					}
+					if (!r2Key) return;
+					const obj = await c.env.BUCKET.get(r2Key);
 					if (!obj) return;
 					const html = await obj.text();
 					await mirrorArticleImagesToR2(c.env, {
@@ -430,37 +839,163 @@ export const articlesRoutes = new Hono<{ Bindings: Env }>()
 		const now = Math.floor(Date.now() / 1000);
 
 		if (body.feedId) {
-			await c.env.DB.prepare("UPDATE articles SET is_read = 1, read_at = ? WHERE feed_id = ? AND is_read = 0")
-				.bind(now, body.feedId)
-				.run();
+			// Mark siblings of clusters whose canonical belongs to this feed, plus all rows in this feed.
+			// Do NOT mark another feed's canonical read when clearing this feed's folded duplicates.
+			await c.env.DB.batch([
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND canonical_article_id IS NOT NULL
+					   AND dedup_cluster_id IN (
+					     SELECT dedup_cluster_id FROM articles
+					     WHERE feed_id = ? AND canonical_article_id IS NULL AND dedup_cluster_id IS NOT NULL
+					   )`,
+				).bind(now, body.feedId),
+				c.env.DB.prepare(
+					"UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE feed_id = ? AND is_read = 0",
+				).bind(now, body.feedId),
+			]);
 		} else if (body.folderId) {
-			await c.env.DB.prepare(
-				`UPDATE articles SET is_read = 1, read_at = ?
-				 WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)`,
-			)
-				.bind(now, body.folderId)
-				.run();
+			await c.env.DB.batch([
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND dedup_cluster_id IN (
+					     SELECT dedup_cluster_id FROM articles
+					     WHERE is_read = 0
+					       AND canonical_article_id IS NULL
+					       AND dedup_cluster_id IS NOT NULL
+					       AND feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)
+					   )`,
+				).bind(now, body.folderId),
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND canonical_article_id IS NULL
+					   AND feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)`,
+				).bind(now, body.folderId),
+			]);
 		} else if (body.view === "newsletters") {
-			await c.env.DB.prepare(
-				`UPDATE articles SET is_read = 1, read_at = ?
-				 WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE type = 'newsletter')`,
-			)
-				.bind(now)
-				.run();
+			await c.env.DB.batch([
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND dedup_cluster_id IN (
+					     SELECT dedup_cluster_id FROM articles
+					     WHERE is_read = 0
+					       AND canonical_article_id IS NULL
+					       AND dedup_cluster_id IS NOT NULL
+					       AND feed_id IN (SELECT id FROM feeds WHERE type = 'newsletter')
+					   )`,
+				).bind(now),
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND canonical_article_id IS NULL
+					   AND feed_id IN (SELECT id FROM feeds WHERE type = 'newsletter')`,
+				).bind(now),
+			]);
 		} else if (body.view === "high-score") {
-			await c.env.DB.prepare(
-				`UPDATE articles SET is_read = 1, read_at = ?
-				 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND (ai_score >= 4 OR is_boosted = 1)`,
-			)
-				.bind(now)
-				.run();
+			await c.env.DB.batch([
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND dedup_cluster_id IN (
+					     SELECT dedup_cluster_id FROM articles
+					     WHERE is_read = 0
+					       AND canonical_article_id IS NULL
+					       AND is_muted = 0
+					       AND is_disliked = 0
+					       AND (ai_score >= 4 OR is_boosted = 1)
+					       AND dedup_cluster_id IS NOT NULL
+					   )`,
+				).bind(now),
+				c.env.DB.prepare(
+					`UPDATE articles
+					 SET is_read = 1, read_at = COALESCE(read_at, ?)
+					 WHERE is_read = 0
+					   AND canonical_article_id IS NULL
+					   AND is_muted = 0
+					   AND is_disliked = 0
+					   AND (ai_score >= 4 OR is_boosted = 1)`,
+				).bind(now),
+			]);
 		} else {
-			await c.env.DB.prepare("UPDATE articles SET is_read = 1, read_at = ? WHERE is_read = 0")
+			await c.env.DB.prepare("UPDATE articles SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE is_read = 0")
 				.bind(now)
 				.run();
 		}
 
 		return c.json({ ok: true });
+	})
+	.post("/articles/:id/unmerge", async (c) => {
+		const id = c.req.param("id");
+		const body = await c.req
+			.json<{ restoreUnread?: boolean; triggerPipeline?: boolean }>()
+			.catch(() => ({} as { restoreUnread?: boolean; triggerPipeline?: boolean }));
+
+		const article = await c.env.DB.prepare(
+			`SELECT a.id, a.feed_id, a.ai_status, f.ai_summary_enabled, f.fulltext_mode
+			 FROM articles a
+			 JOIN feeds f ON f.id = a.feed_id
+			 WHERE a.id = ?`,
+		)
+			.bind(id)
+			.first<{
+				id: string;
+				feed_id: string;
+				ai_status: ArticleSummary["ai_status"];
+				ai_summary_enabled: number;
+				fulltext_mode: FulltextMode;
+			}>();
+
+		if (!article) return c.json({ error: "文章不存在" }, 404);
+
+		const result = await unmergeArticle(c.env, id, {
+			markUnread: Boolean(body.restoreUnread),
+		});
+
+		if (result.unmerged && body.triggerPipeline) {
+			const canRunAi = article.ai_summary_enabled === 1;
+			const canRunFulltext = article.fulltext_mode !== "off";
+			if (canRunAi && article.ai_status === "skipped") {
+				await c.env.DB.prepare("UPDATE articles SET ai_status = 'pending', semantic_state = 0 WHERE id = ?")
+					.bind(id)
+					.run();
+			}
+			if ((canRunAi || canRunFulltext) && c.env.ARTICLE_PIPELINE) {
+				try {
+					const now = Math.floor(Date.now() / 1000);
+					await c.env.ARTICLE_PIPELINE.create({
+						id: `art-unmerge-${id.slice(0, 18)}-${now}`,
+						params: {
+							articleId: id,
+							feedId: article.feed_id,
+						},
+					});
+				} catch {
+					// Fallback: ai_status='pending' above lets scheduled cron pick it up
+				}
+			}
+		}
+
+		return c.json({ ok: true, result });
+	})
+	.post("/articles/:id/promote", async (c) => {
+		const id = c.req.param("id");
+		const exists = await c.env.DB.prepare("SELECT id FROM articles WHERE id = ?")
+			.bind(id)
+			.first<{ id: string }>();
+		if (!exists) return c.json({ error: "文章不存在" }, 404);
+
+		const result = await promoteClusterCanonical(c.env, id, { force: true });
+		return c.json({ ok: true, result });
 	})
 	.post("/articles/:id/refresh", async (c) => {
 		const id = c.req.param("id");

@@ -8,6 +8,8 @@ import type {
 	ArticleSummary,
 	ArticleTranslation,
 	DailyAiUsage,
+	DedupBackfillResult,
+	DedupMode,
 	DigestDetail,
 	DigestGenerateOptions,
 	DigestRecord,
@@ -23,6 +25,7 @@ import type {
 	FulltextMode,
 	ProfileEvolutionSuggestion,
 	SettingsUpdate,
+	SourceRole,
 	TranslationSegment,
 } from "../../shared/types";
 
@@ -40,6 +43,35 @@ export interface Capabilities {
 	hasAiGateway: boolean;
 	hasBrowserBinding: boolean;
 	hasImageProxySecret: boolean;
+	hasVectorizeBinding?: boolean;
+}
+
+export interface DedupStatsResponse {
+	total_duplicates: number;
+	total_clusters: number;
+	pending_semantic: number;
+}
+
+export interface UnmergeArticleResponse {
+	ok: boolean;
+	result: {
+		unmerged: boolean;
+		articleId: string;
+		formerCanonicalId: string | null;
+		exclusionRecorded: boolean;
+	};
+}
+
+export interface PromoteArticleResponse {
+	ok: boolean;
+	result: {
+		promoted: boolean;
+		clusterId: string | null;
+		oldCanonicalId: string | null;
+		newCanonicalId: string;
+		copiedAiSummary: boolean;
+		reason?: string;
+	};
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -73,6 +105,8 @@ export const api = {
 			ai_summary_enabled: boolean;
 			auto_translate: boolean;
 			fetch_interval_min: number;
+			dedup_mode: DedupMode;
+			source_role: SourceRole;
 		}>,
 	) =>
 		requestJson<{ ok: boolean; updatedFeeds: number }>(`/api/folders/${id}/policy`, {
@@ -91,6 +125,8 @@ export const api = {
 		ai_summary_enabled?: boolean;
 		auto_translate?: boolean;
 		fetch_interval_min?: number;
+		dedup_mode?: DedupMode;
+		source_role?: SourceRole;
 	}) =>
 		requestJson<{ feed: Feed; refresh: { status: string; insertedCount: number; error?: string } }>("/api/feeds", {
 			method: "POST",
@@ -107,6 +143,8 @@ export const api = {
 			auto_translate: boolean;
 			is_paused: boolean;
 			fetch_interval_min: number;
+			dedup_mode: DedupMode;
+			source_role: SourceRole;
 		}>,
 	) =>
 		requestJson<{ feed: Feed }>(`/api/feeds/${id}`, {
@@ -148,6 +186,7 @@ export const api = {
 		folderId?: string | null;
 		q?: string;
 		unreadOnly?: boolean;
+		includeDuplicates?: boolean;
 		sort?: ArticleSortMode;
 		limit?: number;
 		offset?: number;
@@ -158,12 +197,16 @@ export const api = {
 		if (params.folderId) sp.set("folderId", params.folderId);
 		if (params.q) sp.set("q", params.q);
 		if (params.unreadOnly) sp.set("unreadOnly", "true");
+		if (params.includeDuplicates) sp.set("includeDuplicates", "true");
 		if (params.sort) sp.set("sort", params.sort);
 		if (params.limit) sp.set("limit", String(params.limit));
 		if (params.offset) sp.set("offset", String(params.offset));
-		return requestJson<{ articles: ArticleSummary[]; has_more: boolean; synced_at: number }>(
-			`/api/articles?${sp.toString()}`,
-		);
+		return requestJson<{
+			articles: ArticleSummary[];
+			has_more: boolean;
+			synced_at: number;
+			hidden_duplicate_count?: number;
+		}>(`/api/articles?${sp.toString()}`);
 	},
 
 	getArticleUpdates: (params: {
@@ -173,6 +216,7 @@ export const api = {
 		folderId?: string | null;
 		q?: string;
 		unreadOnly?: boolean;
+		includeDuplicates?: boolean;
 	}) => {
 		const sp = new URLSearchParams();
 		sp.set("since", String(params.since));
@@ -181,6 +225,7 @@ export const api = {
 		if (params.folderId) sp.set("folderId", params.folderId);
 		if (params.q) sp.set("q", params.q);
 		if (params.unreadOnly) sp.set("unreadOnly", "true");
+		if (params.includeDuplicates) sp.set("includeDuplicates", "true");
 		return requestJson<{ count: number }>(`/api/articles/updates?${sp.toString()}`);
 	},
 
@@ -190,6 +235,22 @@ export const api = {
 			method: "PATCH",
 			body: JSON.stringify(payload),
 		}),
+	unmergeArticle: (id: string, opts?: { restoreUnread?: boolean; triggerPipeline?: boolean }) =>
+		requestJson<UnmergeArticleResponse>(`/api/articles/${encodeURIComponent(id)}/unmerge`, {
+			method: "POST",
+			body: JSON.stringify(opts || {}),
+		}),
+	promoteArticle: (id: string) =>
+		requestJson<PromoteArticleResponse>(`/api/articles/${encodeURIComponent(id)}/promote`, {
+			method: "POST",
+			body: JSON.stringify({}),
+		}),
+	runDedupBackfill: (opts?: { days?: number; dryRun?: boolean; cursor?: string; limit?: number }) =>
+		requestJson<DedupBackfillResult>("/api/dedup/backfill", {
+			method: "POST",
+			body: JSON.stringify(opts || {}),
+		}),
+	getDedupStats: () => requestJson<DedupStatsResponse>("/api/dedup/stats"),
 	markAllRead: (payload: { feedId?: string; folderId?: string; view?: string }) =>
 		requestJson<{ ok: boolean }>("/api/articles/mark-all-read", {
 			method: "POST",
