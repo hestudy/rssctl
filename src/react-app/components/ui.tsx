@@ -243,9 +243,15 @@ export interface ShortcutsModalProps {
 	onClose: () => void;
 }
 
+interface ShortcutItem {
+	keys: string[];
+	secondaryKeys?: string[];
+	label: string;
+}
+
 interface ShortcutGroup {
 	title: string;
-	items: Array<{ keys: string[]; label: string }>;
+	items: ShortcutItem[];
 }
 
 const SHORTCUT_GROUPS: ShortcutGroup[] = [
@@ -254,6 +260,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
 		items: [
 			{ keys: ["j"], label: "下一篇文章" },
 			{ keys: ["k"], label: "上一篇文章" },
+			{ keys: ["Space"], secondaryKeys: ["Shift", "Space"], label: "正文向下 / 向上翻页" },
 			{ keys: ["Esc"], label: "关闭弹窗 / 清空搜索 / 返回列表" },
 		],
 	},
@@ -264,6 +271,9 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
 			{ keys: ["s"], label: "星标收藏 / 取消收藏" },
 			{ keys: ["x"], label: "标记不感兴趣（优化画像）" },
 			{ keys: ["o"], label: "在新标签页打开原文" },
+			{ keys: ["t"], label: "切换原文 / 双语翻译" },
+			{ keys: ["f"], label: "抓取全文" },
+			{ keys: ["a"], label: "展开 / 折叠 AI 摘要卡片" },
 			{ keys: ["r"], label: "刷新当前视图 / 订阅源" },
 			{ keys: ["u"], label: "切换「仅看未读」筛选" },
 			{ keys: ["Shift", "A"], label: "当前视图全部标为已读" },
@@ -272,6 +282,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
 	{
 		title: "界面与搜索",
 		items: [
+			{ keys: ["z"], label: "专注 / 沉浸阅读模式（隐藏侧栏与文章列表）" },
 			{ keys: ["["], label: "折叠 / 展开左侧订阅栏" },
 			{ keys: ["/"], label: "聚焦文章搜索框" },
 			{ keys: ["?"], label: "打开 / 关闭此快捷键面板" },
@@ -382,6 +393,19 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
 														</kbd>
 													</span>
 												))}
+												{item.secondaryKeys && item.secondaryKeys.length > 0 && (
+													<>
+														<span className="px-0.5 text-[10px] text-stone-400">/</span>
+														{item.secondaryKeys.map((k, idx) => (
+															<span key={`alt-${k}-${idx}`} className="inline-flex items-center gap-1">
+																{idx > 0 && <span className="text-[10px] text-stone-400">+</span>}
+																<kbd className="inline-flex min-w-[22px] items-center justify-center rounded-md border border-stone-200/90 border-b-2 bg-white px-1.5 py-0.5 font-mono text-[11px] font-medium text-stone-700 shadow-2xs dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200">
+																	{k}
+																</kbd>
+															</span>
+														))}
+													</>
+												)}
 											</span>
 										</div>
 									))}
