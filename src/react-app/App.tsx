@@ -13,12 +13,14 @@ import type {
 	ArticleSortMode,
 	ArticleSummarizeMode,
 	ArticleSummary,
+	DigestArticleContext,
 	DigestDetail,
 	DigestGenerateOptions,
 	DigestHydratedArticle,
 	DigestRecord,
 	Feed,
 	Folder,
+	ReaderPreferences,
 } from "../shared/types";
 import { ArticleList } from "./components/ArticleList";
 import { ArticleReader } from "./components/ArticleReader";
@@ -45,6 +47,12 @@ import {
 } from "./lib/article-list";
 import { runViewTransition, scrollSmooth, syncDocumentTheme, usePresence } from "./lib/motion";
 import {
+	loadReaderPreferences,
+	parseCloudReaderPreferences,
+	sanitizeReaderPreferences,
+	saveReaderPreferences,
+} from "./lib/reader-dom";
+import {
 	buildRoutePath,
 	ensureInitialHistoryState,
 	getCurrentHistoryState,
@@ -69,6 +77,7 @@ type FeedsCache = { feeds: Feed[]; counts: FeedCounts };
 type FoldersCache = { folders: Folder[] };
 type ArticleDetailCache = { article: ArticleDetail };
 type DigestsCache = { digests: DigestRecord[] };
+type SettingsCache = Awaited<ReturnType<typeof api.getSettings>>;
 
 function isHighScoreArticle(article: { ai_score: number | null; is_boosted?: boolean }): boolean {
 	return Boolean(article.is_boosted || (article.ai_score !== null && article.ai_score >= 4));
@@ -102,6 +111,10 @@ const MIN_LIST_WIDTH = 280;
 const MAX_LIST_WIDTH = 540;
 const MIN_READER_WIDTH = 320;
 const SEARCH_DEBOUNCE_MS = 280;
+const READER_PREFS_SYNC_DEBOUNCE_MS = 800;
+const READER_PREFS_EVENT = "cf-rss-reader-prefs-changed";
+const READER_PREFS_STORAGE_KEY = "cf-rss-reader-prefs";
+const LIST_DENSITY_STORAGE_KEY = "cf-rss-list-density";
 
 function loadInitialSidebarCollapsed(): boolean {
 	if (typeof window === "undefined") return false;
@@ -158,6 +171,16 @@ export function App() {
 	const [includeDuplicates, setIncludeDuplicates] = useState(false);
 	const [sortMode, setSortMode] = useState<ArticleSortMode>("latest");
 	const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadInitialSidebarCollapsed);
+	const [focusMode, setFocusMode] = useState(false);
+	const [activeDigestContext, setActiveDigestContext] = useState<DigestArticleContext | null>(null);
+	const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPreferences());
+	const readerPrefsRef = useRef<ReaderPreferences>(readerPrefs);
+	readerPrefsRef.current = readerPrefs;
+	const readerPrefsJsonRef = useRef<string>(JSON.stringify(readerPrefs));
+	const lastCloudPrefsRawRef = useRef<string | undefined>(undefined);
+	const pendingCloudSyncJsonRef = useRef<string | null>(null);
+	const prefsSyncTimerRef = useRef<number | null>(null);
+	const applyingFromCloudRef = useRef(false);
 	const [listWidth, setListWidth] = useState<number | undefined>(loadInitialListWidth);
 	const [isResizingList, setIsResizingList] = useState(false);
 
@@ -331,6 +354,9 @@ export function App() {
 			if (searchDebounceTimerRef.current !== null) {
 				window.clearTimeout(searchDebounceTimerRef.current);
 			}
+			if (prefsSyncTimerRef.current !== null) {
+				window.clearTimeout(prefsSyncTimerRef.current);
+			}
 		};
 	}, [clearToastTimer]);
 
@@ -404,6 +430,133 @@ export function App() {
 	});
 	const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
 
+	const scheduleCloudPrefsSync = useCallback(
+		(nextJson: string) => {
+			if (prefsSyncTimerRef.current !== null) {
+				window.clearTimeout(prefsSyncTimerRef.current);
+				prefsSyncTimerRef.current = null;
+			}
+			if (nextJson === lastCloudPrefsRawRef.current) {
+				pendingCloudSyncJsonRef.current = null;
+				return;
+			}
+			pendingCloudSyncJsonRef.current = nextJson;
+			prefsSyncTimerRef.current = window.setTimeout(() => {
+				prefsSyncTimerRef.current = null;
+				void api
+					.updateSettings({ reader_prefs: nextJson })
+					.then((res) => {
+						const persisted = res.settings.reader_prefs ?? nextJson;
+						lastCloudPrefsRawRef.current = persisted;
+						queryClient.setQueryData<SettingsCache>(["settings"], (old) =>
+							old ? { ...old, settings: { ...old.settings, reader_prefs: persisted } } : old,
+						);
+					})
+					.catch(() => {
+						// Preferences remain safely persisted in localStorage; avoid noisy toast spam
+					})
+					.finally(() => {
+						if (pendingCloudSyncJsonRef.current === nextJson) {
+							pendingCloudSyncJsonRef.current = null;
+						}
+					});
+			}, READER_PREFS_SYNC_DEBOUNCE_MS);
+		},
+		[queryClient],
+	);
+
+	const handleReaderPrefsChange = useCallback(
+		(next: ReaderPreferences) => {
+			const sanitized = sanitizeReaderPreferences(next);
+			const nextJson = JSON.stringify(sanitized);
+			if (nextJson === readerPrefsJsonRef.current) return;
+			readerPrefsRef.current = sanitized;
+			readerPrefsJsonRef.current = nextJson;
+			setReaderPrefs(sanitized);
+			try {
+				if (sanitized.listDensity) {
+					localStorage.setItem(LIST_DENSITY_STORAGE_KEY, sanitized.listDensity);
+				}
+			} catch {
+				// Ignore storage quota errors
+			}
+			saveReaderPreferences(sanitized);
+			scheduleCloudPrefsSync(nextJson);
+		},
+		[scheduleCloudPrefsSync],
+	);
+
+	// Sync readerPrefs across ArticleReader, DigestView, ArticleList, SettingsModal, and other tabs
+	useEffect(() => {
+		const onPrefsChanged = (e: Event) => {
+			if (applyingFromCloudRef.current) return;
+			const detail =
+				e instanceof CustomEvent && e.detail && typeof e.detail === "object"
+					? (e.detail as Partial<ReaderPreferences>)
+					: null;
+			const next = detail
+				? sanitizeReaderPreferences({ ...readerPrefsRef.current, ...detail })
+				: loadReaderPreferences();
+			const nextJson = JSON.stringify(next);
+			if (nextJson === readerPrefsJsonRef.current) return;
+			readerPrefsRef.current = next;
+			readerPrefsJsonRef.current = nextJson;
+			setReaderPrefs(next);
+			scheduleCloudPrefsSync(nextJson);
+		};
+		const onStorage = (e: StorageEvent) => {
+			if (e.key && e.key !== READER_PREFS_STORAGE_KEY && e.key !== LIST_DENSITY_STORAGE_KEY) return;
+			const next = loadReaderPreferences();
+			const nextJson = JSON.stringify(next);
+			if (nextJson === readerPrefsJsonRef.current) return;
+			readerPrefsRef.current = next;
+			readerPrefsJsonRef.current = nextJson;
+			setReaderPrefs(next);
+		};
+		window.addEventListener(READER_PREFS_EVENT, onPrefsChanged);
+		window.addEventListener("storage", onStorage);
+		return () => {
+			window.removeEventListener(READER_PREFS_EVENT, onPrefsChanged);
+			window.removeEventListener("storage", onStorage);
+		};
+	}, [scheduleCloudPrefsSync]);
+
+	// Merge cloud reader_prefs on initial load or external backend updates without overwriting active local edits
+	const cloudReaderPrefsRaw = settingsQuery.data?.settings.reader_prefs;
+	useEffect(() => {
+		if (cloudReaderPrefsRaw === undefined) return;
+		if (cloudReaderPrefsRaw === lastCloudPrefsRawRef.current) return;
+		lastCloudPrefsRawRef.current = cloudReaderPrefsRaw;
+
+		if (prefsSyncTimerRef.current !== null || pendingCloudSyncJsonRef.current !== null) {
+			return;
+		}
+
+		const parsedCloud = parseCloudReaderPreferences(cloudReaderPrefsRaw);
+		if (!parsedCloud) return;
+
+		const merged = sanitizeReaderPreferences({ ...readerPrefsRef.current, ...parsedCloud });
+		const mergedJson = JSON.stringify(merged);
+		if (mergedJson === readerPrefsJsonRef.current) return;
+
+		applyingFromCloudRef.current = true;
+		try {
+			readerPrefsRef.current = merged;
+			readerPrefsJsonRef.current = mergedJson;
+			setReaderPrefs(merged);
+			try {
+				if (merged.listDensity) {
+					localStorage.setItem(LIST_DENSITY_STORAGE_KEY, merged.listDensity);
+				}
+			} catch {
+				// Ignore storage quota errors
+			}
+			saveReaderPreferences(merged);
+		} finally {
+			applyingFromCloudRef.current = false;
+		}
+	}, [cloudReaderPrefsRaw]);
+
 	const feedsRef = useRef<Feed[]>([]);
 	feedsRef.current = feedsQuery.data?.feeds ?? [];
 	const foldersRef = useRef<Folder[]>([]);
@@ -427,6 +580,10 @@ export function App() {
 				setSelection(parsed.selection);
 				setUnreadOnly(true);
 				setIncludeDuplicates(false);
+			}
+			const isParsedDigest = parsed.selection.kind === "view" && parsed.selection.view === "digest";
+			if (!parsed.articleId || !isParsedDigest) {
+				setActiveDigestContext(null);
 			}
 			const isMobileReturningToList =
 				Boolean(prevArticleIdRef.current) &&
@@ -594,6 +751,8 @@ export function App() {
 			setUnreadOnly(true);
 			setIncludeDuplicates(false);
 			setSelectedArticleId(null);
+			setActiveDigestContext(null);
+			setFocusMode(false);
 			setRetainedArticle(null);
 			setInstantSwitch(false);
 			queryClient.invalidateQueries({ queryKey: ["articles"] });
@@ -618,6 +777,13 @@ export function App() {
 	const isDigestMode = selection.kind === "view" && selection.view === "digest";
 	const isHealthMode = selection.kind === "view" && selection.view === "health";
 	const isFullWidthView = isDigestMode || isHealthMode;
+	const isReaderFocusMode = focusMode && Boolean(selectedArticleId) && !isHealthMode;
+
+	useEffect(() => {
+		if (!selectedArticleId || isHealthMode) {
+			setFocusMode(false);
+		}
+	}, [selectedArticleId, isHealthMode]);
 	const selectedDigestDate = isDigestMode ? (selection.digestDate ?? null) : null;
 	const isUnreadView = selection.kind === "view" && selection.view === "unread";
 	const isSingleFeedView = selection.kind === "feed";
@@ -1040,6 +1206,7 @@ export function App() {
 			const nextPath = buildRoutePath(nextSelection, null, digest.digest_date);
 			setSelection(nextSelection);
 			setSelectedArticleId(null);
+			setActiveDigestContext(null);
 			if (nextPath !== window.location.pathname) {
 				replaceHistoryEntry({ __cfRss: true, layer: "list", inApp: true }, nextPath);
 			}
@@ -1196,6 +1363,7 @@ export function App() {
 			const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 768;
 
 			setInstantSwitch(Boolean(options?.rapid));
+			setActiveDigestContext(null);
 
 			if (isOpeningFromList) {
 				savedListScrollTopRef.current = listScrollRef.current?.scrollTop ?? 0;
@@ -1255,6 +1423,8 @@ export function App() {
 		const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 768;
 
 		const performClose = () => {
+			setActiveDigestContext(null);
+			setFocusMode(false);
 			if (currentState?.layer === "article" && currentState.inApp) {
 				window.history.back();
 				return;
@@ -1746,6 +1916,7 @@ export function App() {
 		const nextPath = buildRoutePath(nextSelection, null, date);
 		setSelection(nextSelection);
 		setSelectedArticleId(null);
+		setActiveDigestContext(null);
 		if (nextPath !== window.location.pathname) {
 			pushHistoryEntry({ __cfRss: true, layer: "list", inApp: true }, nextPath);
 		}
@@ -1753,7 +1924,11 @@ export function App() {
 
 	// Open an article directly from DigestView (preserves /digest/:date/articles/:id and auto-marks read)
 	const handleOpenDigestArticle = useCallback(
-		async (articleId: string, digestDate?: string, options?: { replace?: boolean }) => {
+		async (
+			articleId: string,
+			digestDate?: string,
+			options?: { replace?: boolean; context?: DigestArticleContext | null },
+		) => {
 			const targetDate = digestDate || activeDigestDate || undefined;
 			const targetSelection: NavSelection = {
 				kind: "view",
@@ -1764,6 +1939,24 @@ export function App() {
 			const currentState = getCurrentHistoryState();
 			const isOpeningFromDigest = !selectedArticleId;
 			const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 768;
+
+			if (options && "context" in options) {
+				setActiveDigestContext(options.context ?? null);
+			} else {
+				const matchedMustRead = digestDetailQuery.data?.content_json?.must_reads?.find(
+					(item) => item.article_id === articleId,
+				);
+				if (matchedMustRead) {
+					setActiveDigestContext({
+						digestId: digestDetailQuery.data?.id,
+						digestDate: targetDate,
+						whyItMatters: matchedMustRead.why_it_matters,
+						readingAngle: matchedMustRead.reading_angle,
+					});
+				} else {
+					setActiveDigestContext(null);
+				}
+			}
 
 			setSelection(targetSelection);
 			setRetainedArticle(null);
@@ -1819,7 +2012,15 @@ export function App() {
 				}
 			}
 		},
-		[activeDigestDate, selectedArticleId, digestDetailQuery.data?.articles, queryClient, markArticleReadOptimistically],
+		[
+			activeDigestDate,
+			selectedArticleId,
+			digestDetailQuery.data?.id,
+			digestDetailQuery.data?.articles,
+			digestDetailQuery.data?.content_json?.must_reads,
+			queryClient,
+			markArticleReadOptimistically,
+		],
 	);
 
 	// Global keyboard triage shortcuts & rapid-switch rhythm gate
@@ -1856,6 +2057,8 @@ export function App() {
 			}
 
 			if (mobileDrawerOpen || hasModalOpen) return;
+			if (e.defaultPrevented) return;
+			if (document.querySelector('[aria-modal="true"]')) return;
 			if (target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable)) return;
 			if (e.metaKey || e.ctrlKey || e.altKey) return;
 			if (getCurrentHistoryState()?.layer === "overlay") return;
@@ -1884,11 +2087,56 @@ export function App() {
 					handleClearSearch();
 					return;
 				}
+				if (focusMode) {
+					e.preventDefault();
+					setFocusMode(false);
+					return;
+				}
 				if (selectedArticleId && (isDigestMode || (typeof window !== "undefined" && window.innerWidth < 768))) {
 					e.preventDefault();
 					handleBackToList();
 				}
 				return;
+			}
+
+			// Reader reading-flow shortcuts (active whenever an article is open in normal or digest mode)
+			if (selectedArticleId && !isHealthMode) {
+				if (e.key === " " || e.code === "Space" || e.key === "PageDown" || e.key === "PageUp") {
+					e.preventDefault();
+					window.dispatchEvent(
+						new CustomEvent("cf-rss-reader-scroll", {
+							detail: {
+								direction: e.shiftKey || e.key === "PageUp" ? "up" : "down",
+								page: true,
+							},
+						}),
+					);
+					return;
+				}
+				if (e.key === "z" && !e.shiftKey) {
+					e.preventDefault();
+					setFocusMode((v) => !v);
+					return;
+				}
+				if (e.key === "t" && !e.shiftKey) {
+					e.preventDefault();
+					window.dispatchEvent(
+						new CustomEvent("cf-rss-reader-action", { detail: { action: "toggle-translate" } }),
+					);
+					return;
+				}
+				if (e.key === "f" && !e.shiftKey) {
+					e.preventDefault();
+					window.dispatchEvent(
+						new CustomEvent("cf-rss-reader-action", { detail: { action: "fetch-fulltext" } }),
+					);
+					return;
+				}
+				if (e.key === "a" && !e.shiftKey) {
+					e.preventDefault();
+					window.dispatchEvent(new CustomEvent("cf-rss-reader-action", { detail: { action: "toggle-ai" } }));
+					return;
+				}
 			}
 
 			if (e.key === "r" && !e.shiftKey) {
@@ -1984,7 +2232,9 @@ export function App() {
 	}, [
 		isFullWidthView,
 		isDigestMode,
+		isHealthMode,
 		isUnreadView,
+		focusMode,
 		articles,
 		selectedArticleId,
 		articleDetailQuery.data,
@@ -2045,6 +2295,7 @@ export function App() {
 
 	const handleOpenArticleById = useCallback(
 		(id: string) => {
+			setActiveDigestContext(null);
 			const found = articles.find((a) => a.id === id);
 			if (found) {
 				void handleSelectArticle(found);
@@ -2159,8 +2410,10 @@ export function App() {
 
 	return (
 		<div className="flex h-full w-full overflow-hidden">
-			{/* Desktop Sidebar (collapsible) */}
-			{!sidebarCollapsed && <div className="hidden h-full md:block">{renderSidebar(false)}</div>}
+			{/* Desktop Sidebar (collapsible, hidden in Zen focus mode) */}
+			{!sidebarCollapsed && (
+				<div className={isReaderFocusMode ? "hidden" : "hidden h-full md:block"}>{renderSidebar(false)}</div>
+			)}
 			{sidebarCollapsed && isFullWidthView && !selectedArticleId && (
 				<div className="hidden h-full shrink-0 flex-col items-center border-r border-stone-200/80 bg-stone-100/80 pt-3 md:flex md:w-12 dark:border-stone-800/80 dark:bg-stone-900/90">
 					<button
@@ -2323,6 +2576,11 @@ export function App() {
 											}}
 											sidebarCollapsed={sidebarCollapsed}
 											onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+											focusMode={isReaderFocusMode}
+											onToggleFocusMode={() => setFocusMode((v) => !v)}
+											digestContext={activeDigestContext}
+											readerPrefs={readerPrefs}
+											onReaderPrefsChange={handleReaderPrefsChange}
 											onBack={handleBackToList}
 											hasPrev={hasPrev}
 											hasNext={hasNext}
@@ -2371,6 +2629,9 @@ export function App() {
 						onToggleArticleStar={(article) => void handleToggleStar(article)}
 						onOpenMobileMenu={() => openOverlay("drawer")}
 						onOpenArticle={(articleId, date) => void handleOpenDigestArticle(articleId, date)}
+						onOpenDigestArticle={(articleId, context) =>
+							void handleOpenDigestArticle(articleId, context?.digestDate, { context })
+						}
 					/>
 				)
 			) : isHealthMode ? (
@@ -2392,10 +2653,10 @@ export function App() {
 				/>
 			) : (
 				<div className="flex min-w-0 flex-1 overflow-hidden">
-					{/* Article List: hidden on mobile when an article is open */}
+					{/* Article List: hidden on mobile when an article is open, and hidden on desktop in Zen focus mode */}
 					<div
 						ref={listPaneRef}
-						className={`${selectedArticleId ? "hidden md:flex" : "flex"} h-full w-full shrink-0 md:w-auto`}
+						className={`${isReaderFocusMode ? "hidden" : selectedArticleId ? "hidden md:flex" : "flex"} h-full w-full shrink-0 md:w-auto`}
 					>
 						<ArticleList
 							title={listTitle}
@@ -2452,21 +2713,24 @@ export function App() {
 							onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
 							width={listWidth}
 							instantSwitch={instantSwitch}
+							listDensity={readerPrefs.listDensity}
 						/>
 					</div>
 
 					{/* Desktop Draggable Column Divider */}
-					<div
-						role="separator"
-						aria-orientation="vertical"
-						aria-label="拖拽调整文章列表宽度（双击恢复默认）"
-						title="拖拽调整列表宽度，双击恢复默认"
-						onPointerDown={handleStartResizeList}
-						onDoubleClick={() => setListWidth(undefined)}
-						className={`group relative z-10 -ml-px hidden w-1.5 shrink-0 cursor-col-resize select-none transition-colors md:block ${
-							isResizingList ? "bg-orange-500/40" : "hover:bg-orange-400/35"
-						}`}
-					/>
+					{!isReaderFocusMode && (
+						<div
+							role="separator"
+							aria-orientation="vertical"
+							aria-label="拖拽调整文章列表宽度（双击恢复默认）"
+							title="拖拽调整列表宽度，双击恢复默认"
+							onPointerDown={handleStartResizeList}
+							onDoubleClick={() => setListWidth(undefined)}
+							className={`group relative z-10 -ml-px hidden w-1.5 shrink-0 cursor-col-resize select-none transition-colors md:block ${
+								isResizingList ? "bg-orange-500/40" : "hover:bg-orange-400/35"
+							}`}
+						/>
+					)}
 
 					{/* Article Reader (supports mobile left-edge swipe right to return to list) */}
 					<div
@@ -2544,6 +2808,11 @@ export function App() {
 									}}
 									sidebarCollapsed={sidebarCollapsed}
 									onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+									focusMode={isReaderFocusMode}
+									onToggleFocusMode={() => setFocusMode((v) => !v)}
+									digestContext={null}
+									readerPrefs={readerPrefs}
+									onReaderPrefsChange={handleReaderPrefsChange}
 									onBack={handleBackToList}
 									hasPrev={hasPrev}
 									hasNext={hasNext}
@@ -2611,6 +2880,12 @@ export function App() {
 					feeds={feedsQuery.data?.feeds ?? []}
 					onClose={closeOverlay}
 					onSaved={() => {
+						if (prefsSyncTimerRef.current !== null) {
+							window.clearTimeout(prefsSyncTimerRef.current);
+							prefsSyncTimerRef.current = null;
+						}
+						pendingCloudSyncJsonRef.current = null;
+						lastCloudPrefsRawRef.current = readerPrefsJsonRef.current;
 						queryClient.invalidateQueries({ queryKey: ["settings"] });
 						invalidateAll();
 					}}
