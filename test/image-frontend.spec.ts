@@ -232,6 +232,7 @@ describe("Reader preferences sanitization, cloud parsing & class helpers", () =>
 			defaultAiExpanded: false,
 			defaultTranslateMode: "bilingual",
 			listDensity: "compact",
+			showSidebarToc: true,
 		});
 		expect(custom).toEqual({
 			fontFamily: "serif",
@@ -244,6 +245,7 @@ describe("Reader preferences sanitization, cloud parsing & class helpers", () =>
 			defaultAiExpanded: false,
 			defaultTranslateMode: "bilingual",
 			listDensity: "compact",
+			showSidebarToc: true,
 		});
 
 		expect(getReaderProseClasses(custom)).toBe(
@@ -262,6 +264,7 @@ describe("Reader preferences sanitization, cloud parsing & class helpers", () =>
 			defaultAiExpanded: "true" as never,
 			defaultTranslateMode: "auto" as never,
 			listDensity: "tiny" as never,
+			showSidebarToc: "no" as never,
 		});
 		expect(invalid).toEqual(DEFAULT_READER_PREFS);
 	});
@@ -282,6 +285,7 @@ describe("Reader preferences sanitization, cloud parsing & class helpers", () =>
 					codeWrap: true,
 					darkImageMode: "invert",
 					defaultAiExpanded: false,
+					showSidebarToc: true,
 					bogus: 123,
 				}),
 			),
@@ -291,6 +295,7 @@ describe("Reader preferences sanitization, cloud parsing & class helpers", () =>
 			codeWrap: true,
 			darkImageMode: "invert",
 			defaultAiExpanded: false,
+			showSidebarToc: true,
 		});
 	});
 

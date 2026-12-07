@@ -26,6 +26,8 @@ import {
 	Minimize2,
 	PanelLeftClose,
 	PanelLeftOpen,
+	PanelRightClose,
+	PanelRightOpen,
 	Pause,
 	Play,
 	RefreshCw,
@@ -2786,6 +2788,10 @@ export function ArticleReader({
 		</div>
 	);
 
+	const canShowSidebarToc = tocItems.length >= 2 && !isLegacyBilingualView;
+	const sidebarTocOpen = readerPrefs.showSidebarToc ?? false;
+	const hasSidebarToc = canShowSidebarToc && sidebarTocOpen;
+
 	// Popover 2: Table of Contents (TOC, threshold >= 2 items)
 	const tocPopover = tocPresence.mounted && tocItems.length >= 2 && (
 		<div
@@ -2793,9 +2799,34 @@ export function ArticleReader({
 				tocPresence.state === "exiting" ? "anim-popover-exit" : "anim-popover-enter"
 			}`}
 		>
-			<div className="flex items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-[var(--reader-muted)]">
-				<span>文章目录</span>
-				<span className="tabular-nums">{tocItems.length} 节</span>
+			<div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--reader-muted)]">
+				<div className="flex items-center gap-1.5">
+					<span>文章目录</span>
+					<span className="tabular-nums opacity-75">{tocItems.length} 节</span>
+				</div>
+				{canShowSidebarToc && (
+					<button
+						type="button"
+						onClick={() => {
+							updateReaderPrefs({ showSidebarToc: !sidebarTocOpen });
+							setActiveMenu(null);
+						}}
+						title={sidebarTocOpen ? "收起右侧文章大纲" : "固定显示右侧文章大纲"}
+						className={`${focusMode ? "hidden xl:inline-flex" : "hidden 2xl:inline-flex"} items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--reader-muted)] transition hover:bg-[var(--reader-surface)] hover:text-[var(--reader-heading)]`}
+					>
+						{sidebarTocOpen ? (
+							<>
+								<PanelRightClose className="h-3 w-3" />
+								<span>收起侧栏</span>
+							</>
+						) : (
+							<>
+								<PanelRightOpen className="h-3 w-3" />
+								<span>展开侧栏</span>
+							</>
+						)}
+					</button>
+				)}
 			</div>
 			<nav aria-label="文章目录" className="max-h-72 space-y-0.5 overflow-y-auto px-1 pb-1">
 				{tocItems.map((item) => {
@@ -3030,7 +3061,6 @@ export function ArticleReader({
 
 	const canGoPrev = Boolean(prevArticle || hasPrev);
 	const canGoNext = Boolean(nextArticle || hasNext);
-	const hasSidebarToc = tocItems.length >= 2 && !isLegacyBilingualView;
 	const mobileHideActive = mobileChromeHidden && activeMenu === null;
 
 	const iconBtnBase =
@@ -3338,6 +3368,23 @@ export function ArticleReader({
 							</div>
 						)}
 
+						{canShowSidebarToc && (
+							<button
+								type="button"
+								onClick={() => updateReaderPrefs({ showSidebarToc: !sidebarTocOpen })}
+								title={sidebarTocOpen ? "收起右侧文章大纲" : "展开右侧文章大纲"}
+								aria-label={sidebarTocOpen ? "收起右侧文章大纲" : "展开右侧文章大纲"}
+								aria-pressed={sidebarTocOpen}
+								className={`${focusMode ? "hidden xl:flex" : "hidden 2xl:flex"} h-8 w-8 items-center justify-center rounded-lg transition active:scale-[0.97] ${
+									sidebarTocOpen
+										? "bg-[color-mix(in_srgb,var(--reader-accent)_14%,transparent)] text-[var(--reader-accent)]"
+										: "text-[var(--reader-muted)] hover:bg-[var(--reader-surface)] hover:text-[var(--reader-heading)]"
+								}`}
+							>
+								{sidebarTocOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
+							</button>
+						)}
+
 						<div className="relative" ref={desktopTypoMenuRef}>
 							<button
 								type="button"
@@ -3394,7 +3441,11 @@ export function ArticleReader({
 				data-reader-scroll="true"
 				className="flex-1 overflow-y-auto px-5 py-7 max-md:pt-[76px] max-md:pb-24 sm:px-10 sm:py-10"
 			>
-				<div className={`mx-auto flex w-full justify-center ${hasSidebarToc ? "gap-10" : ""}`}>
+				<div
+					className={`mx-auto flex w-full justify-center ${
+						hasSidebarToc ? (focusMode ? "xl:gap-10" : "2xl:gap-10") : ""
+					}`}
+				>
 					<article
 						key={article.id}
 						data-instant-switch={instantSwitch ? "true" : undefined}
@@ -4341,9 +4392,20 @@ export function ArticleReader({
 							className={`${focusMode ? "hidden xl:block" : "hidden 2xl:block"} w-56 shrink-0`}
 						>
 							<div className="sticky top-6 max-h-[calc(100vh-8rem)] overflow-y-auto border-l border-[var(--reader-border)] pl-3.5">
-								<div className="mb-2 flex items-center justify-between text-[11px] font-semibold tracking-wide text-[var(--reader-muted)]">
-									<span>文章大纲</span>
-									<span className="tabular-nums opacity-75">{tocItems.length}</span>
+								<div className="mb-2 flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-[var(--reader-muted)]">
+									<div className="flex items-center gap-1.5">
+										<span>文章大纲</span>
+										<span className="tabular-nums opacity-75">{tocItems.length}</span>
+									</div>
+									<button
+										type="button"
+										onClick={() => updateReaderPrefs({ showSidebarToc: false })}
+										title="收起文章大纲"
+										aria-label="收起文章大纲"
+										className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--reader-muted)] transition hover:bg-[var(--reader-surface)] hover:text-[var(--reader-heading)] active:scale-[0.97]"
+									>
+										<PanelRightClose className="h-3.5 w-3.5" />
+									</button>
 								</div>
 								<nav aria-label="文章大纲导航" className="space-y-0.5">
 									{tocItems.map((item) => {

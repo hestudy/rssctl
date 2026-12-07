@@ -63,6 +63,7 @@ export interface ReaderPreferences {
 	defaultAiExpanded?: boolean;
 	defaultTranslateMode?: ReaderDefaultTranslateMode;
 	listDensity?: ReaderListDensity;
+	showSidebarToc?: boolean;
 }
 
 export interface DigestArticleContext {

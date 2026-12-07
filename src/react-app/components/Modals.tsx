@@ -1570,6 +1570,7 @@ const DEFAULT_READER_DISPLAY_PREFS: Required<ReaderPreferences> = {
 	defaultAiExpanded: true,
 	defaultTranslateMode: "original",
 	listDensity: "comfortable",
+	showSidebarToc: false,
 };
 
 const VALID_PAPER_THEMES = new Set<ReaderPaperTheme>(["auto", "light", "sepia", "dark", "oled"]);
@@ -1673,6 +1674,8 @@ function sanitizeReaderPrefs(raw: Partial<ReaderPreferences> | null | undefined)
 				? r.defaultTranslateMode
 				: DEFAULT_READER_DISPLAY_PREFS.defaultTranslateMode,
 		listDensity: r.listDensity === "compact" ? "compact" : "comfortable",
+		showSidebarToc:
+			typeof r.showSidebarToc === "boolean" ? r.showSidebarToc : DEFAULT_READER_DISPLAY_PREFS.showSidebarToc,
 	};
 }
 
@@ -3222,6 +3225,20 @@ export function SettingsModal({
 										AI 摘要卡片默认展开
 										<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
 											关闭后打开文章默认收起 AI 摘要卡片，直入正文首屏（随时可按 a 键展开）
+										</span>
+									</span>
+								</label>
+								<label className="flex cursor-pointer items-start gap-2.5">
+									<input
+										type="checkbox"
+										checked={readerPrefs.showSidebarToc}
+										onChange={(e) => updateReaderPrefsForm({ showSidebarToc: e.target.checked })}
+										className="mt-0.5 accent-orange-500"
+									/>
+									<span>
+										宽屏侧边栏显示文章大纲
+										<span className="mt-0.5 block text-[11px] text-stone-500 dark:text-stone-400">
+											在宽屏阅读包含多级标题的文章时固定展示右侧文章大纲，也可在阅读页随时一键收起或展开
 										</span>
 									</span>
 								</label>

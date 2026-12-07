@@ -51,6 +51,7 @@ export const DEFAULT_READER_PREFS: ReaderPreferences = {
 	defaultAiExpanded: true,
 	defaultTranslateMode: "original",
 	listDensity: "comfortable",
+	showSidebarToc: false,
 };
 
 export function sanitizeReaderPreferences(raw: Partial<ReaderPreferences> | null | undefined): ReaderPreferences {
@@ -95,6 +96,8 @@ export function sanitizeReaderPreferences(raw: Partial<ReaderPreferences> | null
 			typeof raw.listDensity === "string" && VALID_LIST_DENSITIES.has(raw.listDensity as ReaderListDensity)
 				? (raw.listDensity as ReaderListDensity)
 				: DEFAULT_READER_PREFS.listDensity,
+		showSidebarToc:
+			typeof raw.showSidebarToc === "boolean" ? raw.showSidebarToc : DEFAULT_READER_PREFS.showSidebarToc,
 	};
 }
 
@@ -141,6 +144,9 @@ export function parseCloudReaderPreferences(raw: string | null | undefined): Par
 		}
 		if (typeof record.listDensity === "string" && VALID_LIST_DENSITIES.has(record.listDensity as ReaderListDensity)) {
 			out.listDensity = record.listDensity as ReaderListDensity;
+		}
+		if (typeof record.showSidebarToc === "boolean") {
+			out.showSidebarToc = record.showSidebarToc;
 		}
 
 		return Object.keys(out).length > 0 ? out : null;
