@@ -11,7 +11,7 @@ import {
 	isValidRuleScope,
 	validateRulePattern,
 } from "../services/filter-rules";
-import { countActionableFeedHealth, getFeedHealthReport } from "../services/maintenance";
+import { countActionableFeedHealth, getFeedHealthReport, invalidateFeedHealthCountCache } from "../services/maintenance";
 import {
 	clampFetchIntervalMin,
 	generateOpml,
@@ -245,6 +245,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				.run();
 		}
 
+		await invalidateFeedHealthCountCache(c.env.DB);
 		return c.json({ ok: true, updatedFeeds: res.meta?.changes ?? 0 });
 	})
 	.delete("/folders/:id", async (c) => {
@@ -254,7 +255,22 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 	})
 	.get("/feeds", async (c) => {
 		const recentCutoff = Math.floor(Date.now() / 1000) - 7 * 86400;
-		const [[feedsRes, unreadRes, totalRes, starredRes, latestRes], autoArchivedRow, healthActionCount] =
+		const totalPromise = c.env.DB.prepare("SELECT value AS cnt FROM stats_counters WHERE key = 'canonical_unmuted'")
+			.first<{ cnt: number }>()
+			.then((row) =>
+				row !== null && row !== undefined
+					? Number(row.cnt)
+					: c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL")
+							.first<{ cnt: number }>()
+							.then((fallback) => Number(fallback?.cnt ?? 0)),
+			)
+			.catch(() =>
+				c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL")
+					.first<{ cnt: number }>()
+					.then((fallback) => Number(fallback?.cnt ?? 0)),
+			);
+
+		const [[feedsRes, unreadRes, starredRes, latestRes], total, autoArchivedRow, healthActionCount] =
 			await Promise.all([
 				c.env.DB.batch([
 					c.env.DB.prepare(
@@ -270,15 +286,16 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 						 WHERE is_read = 0 AND is_muted = 0 AND is_disliked = 0 AND canonical_article_id IS NULL
 						 GROUP BY feed_id`,
 					),
-					c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL"),
 					c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM articles WHERE is_starred = 1 AND is_muted = 0"),
 					c.env.DB.prepare("SELECT COALESCE(MAX(fetched_at), 0) AS latest FROM articles"),
 				]),
+				totalPromise,
 				c.env.DB.prepare(
 					`SELECT COUNT(*) AS cnt
 					 FROM articles
 					 WHERE canonical_article_id IS NULL
 					   AND is_muted = 0
+					   AND read_source IS NOT NULL
 					   AND read_source IN ('auto_decay_seen', 'auto_decay_ttl')
 					   AND read_at >= ?`,
 				)
@@ -290,7 +307,6 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 
 		const feeds = (feedsRes.results ?? []) as Feed[];
 		const unreadRows = (unreadRes.results ?? []) as FeedUnreadRow[];
-		const total = Number(((totalRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
 		const starred = Number(((starredRes.results?.[0] as { cnt?: number } | undefined)?.cnt) ?? 0);
 		const latest_fetched_at = Number(((latestRes.results?.[0] as { latest?: number } | undefined)?.latest) ?? 0);
 		const auto_archived_recent_count = Number(autoArchivedRow?.cnt ?? 0);
@@ -416,6 +432,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 				}
 			: updated;
 
+		await invalidateFeedHealthCountCache(c.env.DB);
 		return c.json({ feed: displayFeed, refresh: refreshResult }, 201);
 	})
 	.patch("/feeds/:id", async (c) => {
@@ -490,6 +507,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			await c.env.DB.prepare(`UPDATE feeds SET ${fields.join(", ")} WHERE id = ?`)
 				.bind(...values)
 				.run();
+			await invalidateFeedHealthCountCache(c.env.DB);
 		}
 
 		const feed = await c.env.DB.prepare("SELECT * FROM feeds WHERE id = ?").bind(id).first<Feed>();
@@ -513,6 +531,7 @@ export const feedsRoutes = new Hono<{ Bindings: Env }>()
 			.all<{ content_r2_key: string | null; translation_r2_key: string | null; raw_email_r2_key: string | null }>();
 
 		await c.env.DB.prepare("DELETE FROM feeds WHERE id = ?").bind(id).run();
+		await invalidateFeedHealthCountCache(c.env.DB);
 
 		const toDelete = Array.from(
 			new Set(

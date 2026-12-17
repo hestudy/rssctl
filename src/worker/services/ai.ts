@@ -1404,24 +1404,52 @@ export async function enrichArticleWithAi(
 			const needed = 3 - dislikedExamples.length;
 			const cutoff30d = nowSec - 30 * 86400;
 			const cutoff24h = nowSec - 86400;
-			const implicitNegRes = await env.DB.prepare(
-				`SELECT title, title_zh FROM articles
-				 WHERE id != ?
-				   AND is_disliked = 0
-				   AND is_starred = 0
-				   AND is_muted = 0
-				   AND outbound_clicked = 0
-				   AND (
-				     (opened_at IS NOT NULL AND opened_at >= ? AND read_dwell_sec > 0 AND read_dwell_sec < 6 AND COALESCE(word_count, 400) >= 150)
-				     OR (ai_score >= 4 AND first_impressed_at IS NOT NULL AND first_impressed_at <= ? AND first_impressed_at >= ? AND opened_at IS NULL AND COALESCE(ai_content_type, '') NOT IN ('news', 'release', 'roundup') AND COALESCE(word_count, 400) >= 300)
-				   )
-				 ORDER BY COALESCE(opened_at, first_impressed_at, published_at) DESC
-				 LIMIT ?`,
-			)
-				.bind(articleId, cutoff30d, cutoff24h, cutoff30d, needed)
-				.all<{ title: string; title_zh: string | null }>()
-				.catch(() => ({ results: [] as Array<{ title: string; title_zh: string | null }> }));
-			for (const r of implicitNegRes.results) {
+			// Split into two partial-indexed queries (idx_articles_implicit_bounce & idx_articles_implicit_skip)
+			// so D1 never full-scans articles when explicit dislikes < 3.
+			const [bounceRes, skipRes] = await Promise.all([
+				env.DB.prepare(
+					`SELECT title, title_zh, COALESCE(opened_at, published_at) AS sort_ts FROM articles
+					 WHERE id != ?
+					   AND is_disliked = 0
+					   AND is_starred = 0
+					   AND is_muted = 0
+					   AND outbound_clicked = 0
+					   AND opened_at IS NOT NULL
+					   AND opened_at >= ?
+					   AND read_dwell_sec > 0
+					   AND read_dwell_sec < 6
+					   AND COALESCE(word_count, 400) >= 150
+					 ORDER BY opened_at DESC
+					 LIMIT ?`,
+				)
+					.bind(articleId, cutoff30d, needed)
+					.all<{ title: string; title_zh: string | null; sort_ts: number }>()
+					.catch(() => ({ results: [] as Array<{ title: string; title_zh: string | null; sort_ts: number }> })),
+				env.DB.prepare(
+					`SELECT title, title_zh, COALESCE(first_impressed_at, published_at) AS sort_ts FROM articles
+					 WHERE id != ?
+					   AND is_disliked = 0
+					   AND is_starred = 0
+					   AND is_muted = 0
+					   AND outbound_clicked = 0
+					   AND ai_score >= 4
+					   AND first_impressed_at IS NOT NULL
+					   AND first_impressed_at <= ?
+					   AND first_impressed_at >= ?
+					   AND opened_at IS NULL
+					   AND COALESCE(ai_content_type, '') NOT IN ('news', 'release', 'roundup')
+					   AND COALESCE(word_count, 400) >= 300
+					 ORDER BY first_impressed_at DESC
+					 LIMIT ?`,
+				)
+					.bind(articleId, cutoff24h, cutoff30d, needed)
+					.all<{ title: string; title_zh: string | null; sort_ts: number }>()
+					.catch(() => ({ results: [] as Array<{ title: string; title_zh: string | null; sort_ts: number }> })),
+			]);
+			const combinedImplicit = [...bounceRes.results, ...skipRes.results]
+				.sort((a, b) => Number(b.sort_ts ?? 0) - Number(a.sort_ts ?? 0))
+				.slice(0, needed);
+			for (const r of combinedImplicit) {
 				dislikedExamples.push(`(隐式跳过，仅用于校准相关度) ${r.title_zh || r.title}`);
 			}
 		}
@@ -1645,8 +1673,9 @@ Keep proper nouns, product names, and acronyms (AI, LLM, API, React, Cloudflare,
 export async function drainPendingBatchTitleTranslations(
 	env: Env,
 	limit = 20,
+	preloadedSettings?: AppSettings,
 ): Promise<{ translatedCount: number; skippedReason?: string }> {
-	const settings = await getAppSettings(env);
+	const settings = preloadedSettings || (await getAppSettings(env));
 	if (settings.ai_enabled !== "true" || settings.batch_title_translate !== "true") {
 		return { translatedCount: 0, skippedReason: "disabled" };
 	}
@@ -1666,7 +1695,7 @@ export async function drainPendingBatchTitleTranslations(
 		   AND is_disliked = 0
 		   AND (title_zh IS NULL OR title_zh = '')
 		   AND fetched_at >= ?
-		 ORDER BY published_at DESC
+		 ORDER BY fetched_at DESC
 		 LIMIT 60`,
 	)
 		.bind(cutoff)

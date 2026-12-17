@@ -431,15 +431,17 @@ export function App() {
 	const foldersQuery = useQuery({
 		queryKey: ["folders"],
 		queryFn: api.getFolders,
+		staleTime: 60_000,
 		refetchOnWindowFocus: true,
-		refetchInterval: 60_000,
+		refetchInterval: 5 * 60_000,
 		refetchIntervalInBackground: false,
 	});
 	const feedsQuery = useQuery({
 		queryKey: ["feeds"],
 		queryFn: api.getFeeds,
+		staleTime: 60_000,
 		refetchOnWindowFocus: true,
-		refetchInterval: 60_000,
+		refetchInterval: 5 * 60_000,
 		refetchIntervalInBackground: false,
 	});
 	const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });

@@ -50,6 +50,14 @@ export default {
 				);
 				return { ran: false, skippedReason: "error" };
 			});
+			// Daily D1 maintenance: reconcile O(1) canonical counter & refresh sqlite_stat1 via PRAGMA optimize
+			await env.DB.prepare(
+				`INSERT OR REPLACE INTO stats_counters (key, value)
+				 SELECT 'canonical_unmuted', COUNT(*) FROM articles WHERE is_muted = 0 AND canonical_article_id IS NULL`,
+			)
+				.run()
+				.catch(() => {});
+			await env.DB.prepare("PRAGMA optimize").run().catch(() => {});
 			console.log(
 				JSON.stringify({
 					message: "daily digest generated",
@@ -99,18 +107,23 @@ export default {
 			}
 		}
 
-		// Lightweight idempotent cross-isolate safety net for duplicate canonical_url_hash groups
+		const isHourlyWindow = new Date(controller.scheduledTime).getUTCMinutes() < 5;
+
+		// Lightweight idempotent cross-isolate safety net for duplicate canonical_url_hash groups.
+		// Runs immediately when this tick inserted new articles, plus hourly as a safety net for manual/email ingests.
 		let sweptDuplicates = 0;
-		try {
-			const sweepRes = await sweepDuplicateCanonicals(env);
-			sweptDuplicates = sweepRes.foldedCount;
-		} catch (sweepErr) {
-			console.error(
-				JSON.stringify({
-					message: "cron duplicate canonical sweep failed",
-					error: sweepErr instanceof Error ? sweepErr.message : String(sweepErr),
-				}),
-			);
+		if (inserted > 0 || isHourlyWindow) {
+			try {
+				const sweepRes = await sweepDuplicateCanonicals(env, undefined, settings);
+				sweptDuplicates = sweepRes.foldedCount;
+			} catch (sweepErr) {
+				console.error(
+					JSON.stringify({
+						message: "cron duplicate canonical sweep failed",
+						error: sweepErr instanceof Error ? sweepErr.message : String(sweepErr),
+					}),
+				);
+			}
 		}
 
 		// Gently drain up to 6 recent pending canonical AI summaries per tick (respecting global toggle & daily cap)
@@ -153,7 +166,7 @@ export default {
 		// Batch-translate recent foreign titles that skipped full AI summary (fast-news feeds or short posts)
 		let batchTranslated = 0;
 		try {
-			const bt = await drainPendingBatchTitleTranslations(env, 20);
+			const bt = await drainPendingBatchTitleTranslations(env, 20, settings);
 			batchTranslated = bt.translatedCount;
 		} catch (btErr) {
 			console.error(
@@ -164,18 +177,20 @@ export default {
 			);
 		}
 
-		// Auto-archive expired unread low-score articles (with cluster cascade)
+		// Auto-archive expired unread low-score articles once per hour (decay windows are 24h-72h)
 		let autoDecayed = 0;
-		try {
-			const decay = await runLowScoreAutoDecay(env);
-			autoDecayed = decay.archivedCount;
-		} catch (decayErr) {
-			console.error(
-				JSON.stringify({
-					message: "cron auto decay failed",
-					error: decayErr instanceof Error ? decayErr.message : String(decayErr),
-				}),
-			);
+		if (isHourlyWindow) {
+			try {
+				const decay = await runLowScoreAutoDecay(env, { settings });
+				autoDecayed = decay.archivedCount;
+			} catch (decayErr) {
+				console.error(
+					JSON.stringify({
+						message: "cron auto decay failed",
+						error: decayErr instanceof Error ? decayErr.message : String(decayErr),
+					}),
+				);
+			}
 		}
 
 		console.log(

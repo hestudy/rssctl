@@ -1,4 +1,5 @@
 import type {
+	AppSettings,
 	FeedHealthItem,
 	FeedHealthRecommendation,
 	FeedHealthResponse,
@@ -63,7 +64,7 @@ async function markCanonicalsAndSiblingsRead(
 				.prepare(
 					`UPDATE articles
 					 SET is_read = 1, read_at = COALESCE(read_at, ?), read_source = COALESCE(read_source, ?)
-					 WHERE is_read = 0 AND dedup_cluster_id IN (${ph})`,
+					 WHERE is_read = 0 AND dedup_cluster_id IS NOT NULL AND dedup_cluster_id IN (${ph})`,
 				)
 				.bind(now, readSource, ...chunk),
 		);
@@ -82,9 +83,9 @@ async function markCanonicalsAndSiblingsRead(
  */
 export async function runLowScoreAutoDecay(
 	env: Env,
-	options: { force?: boolean } = {},
+	options: { force?: boolean; settings?: AppSettings } = {},
 ): Promise<AutoDecayResult> {
-	const settings = await getAppSettings(env);
+	const settings = options.settings || (await getAppSettings(env));
 	const enabled = settings.auto_decay_enabled === "true";
 	const cutoffHours = parseBoundedInt(settings.auto_decay_hours, DEFAULT_AUTO_DECAY_HOURS, 12, 720);
 	const maxScore = parseBoundedInt(settings.auto_decay_max_score, DEFAULT_AUTO_DECAY_MAX_SCORE, 1, 3);
@@ -114,17 +115,23 @@ export async function runLowScoreAutoDecay(
 	if (seenDecayHours > 0 || seen4StarDecayHours > 0) {
 		const seenClauses: string[] = [];
 		const seenBinds: unknown[] = [];
+		let maxSeenCutoff = 0;
 		if (seenDecayHours > 0) {
+			const c1 = now - seenDecayHours * 3600;
+			maxSeenCutoff = Math.max(maxSeenCutoff, c1);
 			seenClauses.push(
 				`(a.first_impressed_at <= ? AND ((a.ai_score IS NOT NULL AND a.ai_score <= ?) OR (a.ai_status = 'skipped' AND a.feed_id IN (SELECT id FROM feeds WHERE tier != 'core'))))`,
 			);
-			seenBinds.push(now - seenDecayHours * 3600, maxScore);
+			seenBinds.push(c1, maxScore);
 		}
 		if (seen4StarDecayHours > 0) {
+			const c2 = now - seen4StarDecayHours * 3600;
+			maxSeenCutoff = Math.max(maxSeenCutoff, c2);
 			seenClauses.push(`(a.first_impressed_at <= ? AND a.ai_score = 4)`);
-			seenBinds.push(now - seen4StarDecayHours * 3600);
+			seenBinds.push(c2);
 		}
 
+		// Top-level first_impressed_at <= maxSeenCutoff bounds the idx_articles_seen_decay_v2 range scan
 		const { results: seenCanonicals } = await env.DB.prepare(
 			`SELECT a.id, a.dedup_cluster_id
 			 FROM articles a
@@ -133,6 +140,7 @@ export async function runLowScoreAutoDecay(
 			   AND a.is_boosted = 0
 			   AND a.canonical_article_id IS NULL
 			   AND a.first_impressed_at IS NOT NULL
+			   AND a.first_impressed_at <= ?
 			   AND a.opened_at IS NULL
 			   AND a.outbound_clicked = 0
 			   AND (${seenClauses.join(" OR ")})
@@ -146,31 +154,35 @@ export async function runLowScoreAutoDecay(
 			   )
 			 LIMIT 1000`,
 		)
-			.bind(...seenBinds)
+			.bind(maxSeenCutoff, ...seenBinds)
 			.all<{ id: string; dedup_cluster_id: string | null }>();
 
 		seenArchivedCount = await markCanonicalsAndSiblingsRead(env.DB, seenCanonicals, now, "auto_decay_seen");
 	}
 
-	// Pass 2: Unseen low-score TTL decay
+	// Pass 2: Unseen low-score TTL decay (materialized CTE ensures idx_articles_unread_decay_pub range scan)
 	const cutoffTs = now - cutoffHours * 3600;
 	const { results: eligibleCanonicals } = await env.DB.prepare(
-		`SELECT a.id, a.dedup_cluster_id
-		 FROM articles a
-		 WHERE a.is_read = 0
-		   AND a.is_starred = 0
-		   AND a.is_boosted = 0
-		   AND a.canonical_article_id IS NULL
-		   AND a.published_at < ?
-		   AND (
-		     (a.ai_score IS NOT NULL AND a.ai_score <= ?)
-		     OR (a.ai_status = 'skipped' AND a.feed_id IN (SELECT id FROM feeds WHERE tier != 'core'))
+		`WITH candidates AS MATERIALIZED (
+			SELECT a.id, a.feed_id, a.ai_score, a.ai_status, a.dedup_cluster_id
+			FROM articles a
+			WHERE a.is_read = 0
+			  AND a.is_starred = 0
+			  AND a.is_boosted = 0
+			  AND a.canonical_article_id IS NULL
+			  AND a.published_at < ?
+		 )
+		 SELECT c.id, c.dedup_cluster_id
+		 FROM candidates c
+		 WHERE (
+		     (c.ai_score IS NOT NULL AND c.ai_score <= ?)
+		     OR (c.ai_status = 'skipped' AND c.feed_id IN (SELECT id FROM feeds WHERE tier != 'core'))
 		   )
 		   AND (
-		     a.dedup_cluster_id IS NULL
+		     c.dedup_cluster_id IS NULL
 		     OR NOT EXISTS (
 		       SELECT 1 FROM articles s
-		       WHERE s.dedup_cluster_id = a.dedup_cluster_id
+		       WHERE s.dedup_cluster_id = c.dedup_cluster_id
 		         AND (s.is_starred = 1 OR s.is_boosted = 1)
 		     )
 		   )
@@ -591,6 +603,12 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 	});
 
 	const profileDraft = parseProfileEvolutionDraft(draftRow?.value);
+	const suggestFilterCount = feeds.filter((f) => f.recommendation === "suggest_filter").length;
+	const suggestUnsubscribeCount = feeds.filter((f) => f.recommendation === "suggest_unsubscribe").length;
+
+	if (days === 30) {
+		await writeFeedHealthCountCache(env.DB, suggestFilterCount + suggestUnsubscribeCount, now);
+	}
 
 	return {
 		days,
@@ -599,8 +617,8 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 			core_feeds: feeds.filter((f) => f.tier === "core").length,
 			normal_feeds: feeds.filter((f) => f.tier === "normal").length,
 			filter_feeds: feeds.filter((f) => f.tier === "filter").length,
-			suggest_filter_count: feeds.filter((f) => f.recommendation === "suggest_filter").length,
-			suggest_unsubscribe_count: feeds.filter((f) => f.recommendation === "suggest_unsubscribe").length,
+			suggest_filter_count: suggestFilterCount,
+			suggest_unsubscribe_count: suggestUnsubscribeCount,
 			starred_recent: Number(feedbackRow?.starred_recent ?? 0),
 			disliked_recent: Number(feedbackRow?.disliked_recent ?? 0),
 		},
@@ -610,36 +628,86 @@ export async function getFeedHealthReport(env: Env, rawDays = 30): Promise<FeedH
 	};
 }
 
-export async function countActionableFeedHealth(env: Env, days = 30): Promise<number> {
-	const cutoff = Math.floor(Date.now() / 1000) - Math.min(90, Math.max(7, days)) * 86400;
-	const [{ results: rows }, draftRow] = await Promise.all([
-		env.DB.prepare(
-			`SELECT
-				f.tier,
-				f.is_paused,
-				f.error_count,
-				COUNT(a.id) AS article_count,
-				SUM(CASE WHEN a.ai_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
-				SUM(CASE WHEN a.ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_count,
-				AVG(CASE WHEN a.ai_score IS NOT NULL THEN CAST(a.ai_score AS REAL) ELSE NULL END) AS avg_score,
-				SUM(CASE WHEN a.opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened_count,
-				SUM(CASE WHEN a.first_impressed_at IS NOT NULL THEN 1 ELSE 0 END) AS exposed_count,
-				SUM(CASE WHEN a.is_starred = 1 OR a.outbound_clicked = 1 OR a.read_dwell_sec >= 15 OR (a.opened_at IS NOT NULL AND a.read_dwell_sec = 0) THEN 1 ELSE 0 END) AS engaged_count,
-				SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred_count,
-				SUM(CASE WHEN a.is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_count,
-				SUM(CASE WHEN a.is_muted = 1 THEN 1 ELSE 0 END) AS muted_count
-			 FROM feeds f
-			 LEFT JOIN articles a ON a.feed_id = f.id AND a.published_at >= ?
-			 GROUP BY f.id`,
+const HEALTH_ACTION_CACHE_KEY = "health_action_count_cache";
+const HEALTH_ACTION_CACHE_TTL_SEC = 1800;
+
+async function writeFeedHealthCountCache(db: D1Database, feedActionableCount: number, now: number): Promise<void> {
+	await db
+		.prepare(
+			"INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
 		)
-			.bind(cutoff)
-			.all<RawFeedHealthInput>(),
+		.bind(HEALTH_ACTION_CACHE_KEY, JSON.stringify({ count: feedActionableCount, computed_at: now }), now)
+		.run()
+		.catch(() => {});
+}
+
+export async function invalidateFeedHealthCountCache(db: D1Database): Promise<void> {
+	await db
+		.prepare("DELETE FROM settings WHERE key = ?")
+		.bind(HEALTH_ACTION_CACHE_KEY)
+		.run()
+		.catch(() => {});
+}
+
+export async function countActionableFeedHealth(env: Env, days = 30): Promise<number> {
+	const resolvedDays = Math.min(90, Math.max(7, days));
+	const now = Math.floor(Date.now() / 1000);
+
+	const [cacheRow, draftRow] = await Promise.all([
+		resolvedDays === 30
+			? env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+					.bind(HEALTH_ACTION_CACHE_KEY)
+					.first<{ value: string }>()
+					.catch(() => null)
+			: Promise.resolve(null),
 		env.DB.prepare("SELECT value FROM settings WHERE key = 'profile_evolution_draft_json'")
 			.first<{ value: string }>()
 			.catch(() => null),
 	]);
 
-	let actionable = 0;
+	const draftBonus = parseProfileEvolutionDraft(draftRow?.value) ? 1 : 0;
+
+	if (resolvedDays === 30 && cacheRow?.value) {
+		try {
+			const parsed = JSON.parse(cacheRow.value) as { count?: unknown; computed_at?: unknown };
+			if (
+				typeof parsed.count === "number" &&
+				Number.isFinite(parsed.count) &&
+				typeof parsed.computed_at === "number" &&
+				now - parsed.computed_at >= 0 &&
+				now - parsed.computed_at < HEALTH_ACTION_CACHE_TTL_SEC
+			) {
+				return parsed.count + draftBonus;
+			}
+		} catch {
+			// Fall through and recompute on malformed cache
+		}
+	}
+
+	const cutoff = now - resolvedDays * 86400;
+	const { results: rows } = await env.DB.prepare(
+		`SELECT
+			f.tier,
+			f.is_paused,
+			f.error_count,
+			COUNT(a.id) AS article_count,
+			SUM(CASE WHEN a.ai_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
+			SUM(CASE WHEN a.ai_score >= 4 THEN 1 ELSE 0 END) AS high_score_count,
+			AVG(CASE WHEN a.ai_score IS NOT NULL THEN CAST(a.ai_score AS REAL) ELSE NULL END) AS avg_score,
+			SUM(CASE WHEN a.opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened_count,
+			SUM(CASE WHEN a.first_impressed_at IS NOT NULL THEN 1 ELSE 0 END) AS exposed_count,
+			SUM(CASE WHEN a.is_starred = 1 OR a.outbound_clicked = 1 OR a.read_dwell_sec >= 15 OR (a.opened_at IS NOT NULL AND a.read_dwell_sec = 0) THEN 1 ELSE 0 END) AS engaged_count,
+			SUM(CASE WHEN a.is_starred = 1 THEN 1 ELSE 0 END) AS starred_count,
+			SUM(CASE WHEN a.is_disliked = 1 THEN 1 ELSE 0 END) AS disliked_count,
+			SUM(CASE WHEN a.is_muted = 1 THEN 1 ELSE 0 END) AS muted_count
+		 FROM feeds f
+		 LEFT JOIN articles a ON a.feed_id = f.id AND a.published_at >= ?
+		 GROUP BY f.id`,
+	)
+		.bind(cutoff)
+		.all<RawFeedHealthInput>();
+
+	let feedActionable = 0;
 	for (const row of rows) {
 		const metrics = computeFeedHealthMetrics({
 			tier: row.tier || "normal",
@@ -657,13 +725,13 @@ export async function countActionableFeedHealth(env: Env, days = 30): Promise<nu
 			muted_count: Number(row.muted_count ?? 0),
 		});
 		if (metrics.recommendation === "suggest_filter" || metrics.recommendation === "suggest_unsubscribe") {
-			actionable++;
+			feedActionable++;
 		}
 	}
 
-	if (parseProfileEvolutionDraft(draftRow?.value)) {
-		actionable++;
+	if (resolvedDays === 30) {
+		await writeFeedHealthCountCache(env.DB, feedActionable, now);
 	}
 
-	return actionable;
+	return feedActionable + draftBonus;
 }

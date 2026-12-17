@@ -1411,7 +1411,8 @@ export async function matchAndClusterBatch(
 		queryPromises.push(
 			env.DB.prepare(
 				`${baseSelect}
-				 WHERE a.canonical_url_hash IN (${placeholders})
+				 WHERE a.canonical_url_hash IS NOT NULL
+				   AND a.canonical_url_hash IN (${placeholders})
 				   AND a.published_at >= ?
 				   AND a.canonical_article_id IS NULL
 				   AND a.is_muted = 0`,
@@ -1428,7 +1429,8 @@ export async function matchAndClusterBatch(
 		queryPromises.push(
 			env.DB.prepare(
 				`${baseSelect}
-				 WHERE a.norm_title_hash IN (${placeholders})
+				 WHERE a.norm_title_hash IS NOT NULL
+				   AND a.norm_title_hash IN (${placeholders})
 				   AND a.published_at >= ?
 				   AND a.canonical_article_id IS NULL
 				   AND a.is_muted = 0`,
@@ -1444,7 +1446,8 @@ export async function matchAndClusterBatch(
 		queryPromises.push(
 			env.DB.prepare(
 				`${baseSelect}
-				 WHERE a.content_hash IN (${placeholders})
+				 WHERE a.content_hash IS NOT NULL
+				   AND a.content_hash IN (${placeholders})
 				   AND a.published_at >= ?
 				   AND a.canonical_article_id IS NULL
 				   AND a.is_muted = 0`,
@@ -2196,8 +2199,9 @@ export async function repairClustersBeforeFeedDelete(
 export async function sweepDuplicateCanonicals(
 	env: Env,
 	windowHours?: number,
+	preloadedSettings?: AppSettings,
 ): Promise<SweepDuplicateCanonicalsResult> {
-	const settings = await getAppSettings(env);
+	const settings = preloadedSettings || (await getAppSettings(env));
 	if (settings.dedup_enabled === "false") {
 		return { groupsFound: 0, foldedCount: 0 };
 	}
@@ -2205,17 +2209,24 @@ export async function sweepDuplicateCanonicals(
 		windowHours ?? parseBoundedInt(settings.dedup_window_hours, DEFAULT_DEDUP_WINDOW_HOURS, 12, 720);
 	const cutoff = Math.floor(Date.now() / 1000) - Math.max(resolvedHours, 72) * 3600;
 
+	// Materialize the bounded recent window first via idx_articles_pub so SQLite never scans
+	// the entire canonical_url_hash index across historical articles just to satisfy GROUP BY.
 	const { results: dupHashes } = await env.DB.prepare(
-		`SELECT a.canonical_url_hash
-		 FROM articles a
-		 JOIN feeds f ON f.id = a.feed_id
-		 WHERE a.canonical_url_hash IS NOT NULL
-		   AND a.published_at >= ?
-		   AND a.canonical_article_id IS NULL
-		   AND a.is_muted = 0
-		   AND a.dedup_state != 'unmerged'
-		   AND f.dedup_mode != 'disabled'
-		 GROUP BY a.canonical_url_hash
+		`WITH recent AS MATERIALIZED (
+			SELECT a.canonical_url_hash, a.feed_id
+			FROM articles a
+			WHERE a.canonical_url_hash IS NOT NULL
+			  AND a.published_at >= ?
+			  AND a.canonical_article_id IS NULL
+			  AND a.is_muted = 0
+			  AND a.dedup_state != 'unmerged'
+			ORDER BY a.published_at DESC
+		 )
+		 SELECT r.canonical_url_hash
+		 FROM recent r
+		 JOIN feeds f ON f.id = r.feed_id
+		 WHERE f.dedup_mode != 'disabled'
+		 GROUP BY r.canonical_url_hash
 		 HAVING COUNT(*) > 1
 		 LIMIT 50`,
 	)
@@ -2745,7 +2756,7 @@ export async function runSemanticDedupBatch(
 			   AND a.dedup_state != 'unmerged'
 			   AND f.dedup_mode != 'disabled'
 			   AND a.published_at >= ?
-			 ORDER BY a.fetched_at DESC
+			 ORDER BY a.published_at DESC
 			 LIMIT ?`,
 		)
 			.bind(windowCutoff, maxCandidates)

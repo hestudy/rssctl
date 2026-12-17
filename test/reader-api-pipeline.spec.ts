@@ -7,6 +7,7 @@ import migration0004 from "../migrations/0004_ai_enrichment_v2.sql?raw";
 import migration0005 from "../migrations/0005_article_dedup.sql?raw";
 import migration0006 from "../migrations/0006_reader_display_metadata.sql?raw";
 import migration0007 from "../migrations/0007_implicit_feedback.sql?raw";
+import migration0008 from "../migrations/0008_d1_read_optimization.sql?raw";
 import type { ArticleDetail, ArticleSummary, ArticleTranslation, Feed } from "../src/shared/types";
 import app from "../src/worker/app";
 import {
@@ -77,6 +78,7 @@ async function applyAllMigrations(db: D1Database): Promise<void> {
 		migration0005,
 		migration0006,
 		migration0007,
+		migration0008,
 	]) {
 		for (const stmt of splitSqlStatements(sql)) {
 			if (/^PRAGMA\s+/i.test(stmt)) continue;
