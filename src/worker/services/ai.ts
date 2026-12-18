@@ -1307,14 +1307,19 @@ export async function summarizeArticleContent(
 	};
 }
 
+export function isNonRetryableAiQuotaError(err: unknown): boolean {
+	const msg = err instanceof Error ? err.message : String(err ?? "");
+	return /\b4006\b|daily free allocation|neurons.*upgrade|quota exceeded/i.test(msg);
+}
+
 export async function enrichArticleWithAi(
 	env: Env,
 	articleId: string,
-	options: { preloadedHtml?: string; mode?: ArticleSummarizeMode } = {},
+	options: { preloadedHtml?: string; mode?: ArticleSummarizeMode; skipProcessingWrite?: boolean } = {},
 ): Promise<ArticleSummaryOutput> {
 	const article = await env.DB.prepare(
 		`SELECT a.id, a.feed_id, a.title, a.url, a.author, a.published_at, a.fetched_at,
-		        a.content_r2_key, a.excerpt, a.fulltext_status, a.ai_status, a.ai_tldr,
+		        a.content_r2_key, a.excerpt, a.fulltext_status, a.ai_status, a.ai_error, a.ai_tldr,
 		        f.title AS feed_title, f.type AS feed_type,
 		        fl.name AS folder_name
 		 FROM articles a
@@ -1335,6 +1340,7 @@ export async function enrichArticleWithAi(
 			excerpt: string;
 			fulltext_status: FulltextStatus;
 			ai_status: string;
+			ai_error: string | null;
 			ai_tldr: string | null;
 			feed_title: string;
 			feed_type: FeedType;
@@ -1344,7 +1350,7 @@ export async function enrichArticleWithAi(
 	if (!article) throw new Error(`Article ${articleId} not found`);
 
 	const hasExistingSummary = article.ai_status === "done" && Boolean(article.ai_tldr && article.ai_tldr.trim());
-	if (!hasExistingSummary) {
+	if (!hasExistingSummary && !options.skipProcessingWrite && article.ai_status !== "processing") {
 		await env.DB.prepare("UPDATE articles SET ai_status = 'processing', ai_error = NULL WHERE id = ?")
 			.bind(articleId)
 			.run();
@@ -1503,10 +1509,12 @@ export async function enrichArticleWithAi(
 		return result;
 	} catch (err) {
 		if (!hasExistingSummary) {
-			const msg = err instanceof Error ? err.message : String(err);
-			await env.DB.prepare("UPDATE articles SET ai_status = 'failed', ai_error = ? WHERE id = ?")
-				.bind(msg.slice(0, 400), articleId)
-				.run();
+			const msg = (err instanceof Error ? err.message : String(err)).slice(0, 400);
+			if (article.ai_status !== "failed" || article.ai_error !== msg) {
+				await env.DB.prepare("UPDATE articles SET ai_status = 'failed', ai_error = ? WHERE id = ?")
+					.bind(msg, articleId)
+					.run();
+			}
 		}
 		throw err;
 	}
@@ -1551,17 +1559,21 @@ export async function enrichArticleIfEligible(
 
 	const settings = await getAppSettings(env);
 	if (settings.ai_enabled !== "true") {
-		await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
-			.bind(articleId)
-			.run();
+		if (article.ai_status !== "skipped") {
+			await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+				.bind(articleId)
+				.run();
+		}
 		return { skipped: true, reason: "disabled" };
 	}
 
 	const usage = await getDailyAutoAiUsage(env, settings);
 	if (usage.limit > 0 && usage.used >= usage.limit) {
-		await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
-			.bind(articleId)
-			.run();
+		if (article.ai_status !== "skipped") {
+			await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+				.bind(articleId)
+				.run();
+		}
 		return { skipped: true, reason: "daily_limit" };
 	}
 
@@ -1571,19 +1583,32 @@ export async function enrichArticleIfEligible(
 	const minWords = parseNonNegativeInt(settings.ai_min_words, DEFAULT_AI_MIN_WORDS, 20_000);
 
 	if (minWords > 0 && wordCount < minWords) {
-		await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
-			.bind(articleId)
-			.run();
+		if (article.ai_status !== "skipped") {
+			await env.DB.prepare("UPDATE articles SET ai_status = 'skipped', ai_error = NULL WHERE id = ?")
+				.bind(articleId)
+				.run();
+		}
 		return { skipped: true, reason: "too_short", wordCount };
 	}
 
-	// Pass preloadedHtml to eliminate duplicate R2 read inside enrichArticleWithAi
-	const summary = await enrichArticleWithAi(env, articleId, {
-		preloadedHtml: contentHtml,
-		mode: options.mode,
-	});
-	await incrementDailyAutoAiUsage(env, 1).catch(() => {});
-	return { skipped: false, summary, wordCount };
+	// Pass preloadedHtml to eliminate duplicate R2 read, and skip intermediate `processing` D1 write
+	// during background auto-enrichment so articles transition directly to `done`/`failed` in one write.
+	try {
+		const summary = await enrichArticleWithAi(env, articleId, {
+			preloadedHtml: contentHtml,
+			mode: options.mode,
+			skipProcessingWrite: true,
+		});
+		await incrementDailyAutoAiUsage(env, 1).catch(() => {});
+		return { skipped: false, summary, wordCount };
+	} catch (err) {
+		// Short-circuit Workers AI daily free allocation (4006) errors so Workflows do not
+		// burn 3x exponential retries & repeated D1 writes against an already-exhausted daily quota.
+		if (isNonRetryableAiQuotaError(err)) {
+			return { skipped: true, reason: "daily_limit", wordCount };
+		}
+		throw err;
+	}
 }
 
 /**

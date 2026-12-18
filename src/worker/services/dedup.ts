@@ -1691,11 +1691,15 @@ export async function linkAsDuplicate(env: Env, params: LinkAsDuplicateParams): 
 				is_boosted: number;
 				read_at: number | null;
 			}>(),
-		env.DB.prepare("SELECT id, dedup_cluster_id, is_read, is_boosted, read_at FROM articles WHERE id = ?")
+		env.DB.prepare(
+			"SELECT id, dedup_cluster_id, dedup_state, dedup_sibling_count, is_read, is_boosted, read_at FROM articles WHERE id = ?",
+		)
 			.bind(duplicateId)
 			.first<{
 				id: string;
 				dedup_cluster_id: string | null;
+				dedup_state: DedupState;
+				dedup_sibling_count: number;
 				is_read: number;
 				is_boosted: number;
 				read_at: number | null;
@@ -1724,14 +1728,19 @@ export async function linkAsDuplicate(env: Env, params: LinkAsDuplicateParams): 
 	const mergedBoosted = Math.max(canonRow.is_boosted, dupRow.is_boosted);
 	const mergedReadAt = mergedRead === 1 ? canonRow.read_at || dupRow.read_at || Math.floor(Date.now() / 1000) : null;
 
-	const statements: D1PreparedStatement[] = [
+	const statements: D1PreparedStatement[] = [];
+	if (dupRow.dedup_sibling_count > 0 || dupRow.dedup_state === "canonical") {
 		// Re-point any children that previously pointed to duplicateId (flatten cluster)
-		env.DB.prepare(
-			`UPDATE articles
-			 SET canonical_article_id = ?, dedup_cluster_id = ?, dedup_state = 'duplicate',
-			     is_read = ?, read_at = COALESCE(read_at, ?)
-			 WHERE canonical_article_id = ?`,
-		).bind(canonicalId, clusterId, mergedRead, mergedReadAt, duplicateId),
+		statements.push(
+			env.DB.prepare(
+				`UPDATE articles
+				 SET canonical_article_id = ?, dedup_cluster_id = ?, dedup_state = 'duplicate',
+				     is_read = ?, read_at = COALESCE(read_at, ?)
+				 WHERE canonical_article_id = ?`,
+			).bind(canonicalId, clusterId, mergedRead, mergedReadAt, duplicateId),
+		);
+	}
+	statements.push(
 		// Mark duplicateId as folded duplicate
 		env.DB.prepare(
 			`UPDATE articles
@@ -1759,7 +1768,7 @@ export async function linkAsDuplicate(env: Env, params: LinkAsDuplicateParams): 
 			     is_boosted = ?
 			 WHERE id = ?`,
 		).bind(clusterId, canonicalId, mergedRead, mergedReadAt, mergedBoosted, canonicalId),
-	];
+	);
 
 	await executeBatchChunked(env.DB, statements);
 	return { clusterId };
@@ -1891,34 +1900,56 @@ export async function promoteClusterCanonical(
 
 	const shouldCopyAi = oldCanon.ai_status === "done" && target.ai_status !== "done" && !targetIsMuchRicher;
 
+	const demoteReason = options.reason ?? null;
+	const demoteScore = options.reason ? (options.score ?? 1.0) : null;
 	const statements: D1PreparedStatement[] = [
-		// 1. Re-point all siblings in this cluster (except newCanonicalId) to newCanonicalId
+		// 1. Re-point all siblings in this cluster (except newCanonicalId) to newCanonicalId,
+		//    recording demotion reason on oldCanon.id in the same statement (avoiding a 2nd UPDATE).
 		env.DB.prepare(
 			`UPDATE articles
 			 SET canonical_article_id = ?,
 			     dedup_cluster_id = ?,
 			     dedup_state = 'duplicate',
 			     dedup_sibling_count = 0,
+			     dedup_match_reason = CASE WHEN id = ? AND ? IS NOT NULL THEN COALESCE(dedup_match_reason, ?) ELSE dedup_match_reason END,
+			     dedup_score = CASE WHEN id = ? AND ? IS NOT NULL THEN COALESCE(dedup_score, ?) ELSE dedup_score END,
 			     ai_status = CASE WHEN ai_status IN ('pending', 'processing') THEN 'skipped' ELSE ai_status END,
 			     semantic_state = 2,
 			     is_read = ?,
 			     read_at = COALESCE(read_at, ?)
 			 WHERE (dedup_cluster_id = ? OR canonical_article_id = ? OR id = ?)
-			   AND id != ?`,
-		).bind(newCanonicalId, clusterId, mergedRead, mergedReadAt, clusterId, oldCanon.id, oldCanon.id, newCanonicalId),
+			   AND id != ?
+			   AND (
+			     canonical_article_id IS NOT ?
+			     OR dedup_cluster_id IS NOT ?
+			     OR dedup_state != 'duplicate'
+			     OR semantic_state != 2
+			     OR is_read != ?
+			     OR ai_status IN ('pending', 'processing')
+			     OR (id = ? AND ? IS NOT NULL AND dedup_match_reason IS NULL)
+			   )`,
+		).bind(
+			newCanonicalId,
+			clusterId,
+			oldCanon.id,
+			demoteReason,
+			demoteReason,
+			oldCanon.id,
+			demoteReason,
+			demoteScore,
+			mergedRead,
+			mergedReadAt,
+			clusterId,
+			oldCanon.id,
+			oldCanon.id,
+			newCanonicalId,
+			newCanonicalId,
+			clusterId,
+			mergedRead,
+			oldCanon.id,
+			demoteReason,
+		),
 	];
-
-	// Record reason on demoted old canonical if provided
-	if (options.reason) {
-		statements.push(
-			env.DB.prepare(
-				`UPDATE articles
-				 SET dedup_match_reason = COALESCE(dedup_match_reason, ?),
-				     dedup_score = COALESCE(dedup_score, ?)
-				 WHERE id = ?`,
-			).bind(options.reason, options.score ?? 1.0, oldCanon.id),
-		);
-	}
 
 	// 2. Promote target row (preserving R2 key fallback if target skipped R2 put)
 	if (shouldCopyAi) {
@@ -2215,8 +2246,8 @@ export async function sweepDuplicateCanonicals(
 		`WITH recent AS MATERIALIZED (
 			SELECT a.canonical_url_hash, a.feed_id
 			FROM articles a
-			WHERE a.canonical_url_hash IS NOT NULL
-			  AND a.published_at >= ?
+			WHERE a.published_at >= ?
+			  AND +a.canonical_url_hash IS NOT NULL
 			  AND a.canonical_article_id IS NULL
 			  AND a.is_muted = 0
 			  AND a.dedup_state != 'unmerged'
@@ -2781,10 +2812,13 @@ export async function runSemanticDedupBatch(
 	}
 
 	if (skippedIds.length > 0) {
-		await executeBatchChunked(
-			env.DB,
-			skippedIds.map((id) => env.DB.prepare("UPDATE articles SET semantic_state = 2 WHERE id = ?").bind(id)),
-		);
+		const stmts = chunkArray(skippedIds, 80).map((chunk) => {
+			const ph = chunk.map(() => "?").join(",");
+			return env.DB.prepare(`UPDATE articles SET semantic_state = 2 WHERE id IN (${ph}) AND semantic_state != 2`).bind(
+				...chunk,
+			);
+		});
+		await executeBatchChunked(env.DB, stmts);
 	}
 
 	if (eligible.length === 0) {
@@ -3053,10 +3087,13 @@ export async function runSemanticDedupBatch(
 	}
 
 	if (!vectorizeFailed && markedIndexedIds.length > 0) {
-		await executeBatchChunked(
-			env.DB,
-			markedIndexedIds.map((id) => env.DB.prepare("UPDATE articles SET semantic_state = 1 WHERE id = ?").bind(id)),
-		);
+		const stmts = chunkArray(markedIndexedIds, 80).map((chunk) => {
+			const ph = chunk.map(() => "?").join(",");
+			return env.DB.prepare(`UPDATE articles SET semantic_state = 1 WHERE id IN (${ph}) AND semantic_state != 1`).bind(
+				...chunk,
+			);
+		});
+		await executeBatchChunked(env.DB, stmts);
 	}
 
 	return {
@@ -3101,10 +3138,13 @@ export async function pruneExpiredDedupVectors(
 	for (const chunk of chunkArray(ids, 100)) {
 		try {
 			await env.VECTORIZE.deleteByIds(chunk);
-			await executeBatchChunked(
-				env.DB,
-				chunk.map((id) => env.DB.prepare("UPDATE articles SET semantic_state = 2 WHERE id = ?").bind(id)),
-			);
+			const stmts = chunkArray(chunk, 80).map((sub) => {
+				const ph = sub.map(() => "?").join(",");
+				return env.DB.prepare(`UPDATE articles SET semantic_state = 2 WHERE id IN (${ph}) AND semantic_state != 2`).bind(
+					...sub,
+				);
+			});
+			await executeBatchChunked(env.DB, stmts);
 			deletedCount += chunk.length;
 		} catch {
 			return { deletedCount, skippedReason: "vectorize_unavailable" };

@@ -107,7 +107,9 @@ export default {
 			}
 		}
 
-		const isHourlyWindow = new Date(controller.scheduledTime).getUTCMinutes() < 5;
+		const scheduledDate = new Date(controller.scheduledTime);
+		const isHourlyWindow = scheduledDate.getUTCMinutes() < 5;
+		const isUtcMidnightWindow = scheduledDate.getUTCHours() === 0 && isHourlyWindow;
 
 		// Lightweight idempotent cross-isolate safety net for duplicate canonical_url_hash groups.
 		// Runs immediately when this tick inserted new articles, plus hourly as a safety net for manual/email ingests.
@@ -177,9 +179,10 @@ export default {
 			);
 		}
 
-		// Auto-archive expired unread low-score articles once per hour (decay windows are 24h-72h)
+		// Auto-archive expired unread low-score articles once per hour (decay windows are 24h-72h).
+		// Skip UTC 00:00 since the `0 0 * * *` daily cron already runs `runLowScoreAutoDecay`.
 		let autoDecayed = 0;
-		if (isHourlyWindow) {
+		if (isHourlyWindow && !isUtcMidnightWindow) {
 			try {
 				const decay = await runLowScoreAutoDecay(env, { settings });
 				autoDecayed = decay.archivedCount;

@@ -160,13 +160,15 @@ export async function runLowScoreAutoDecay(
 		seenArchivedCount = await markCanonicalsAndSiblingsRead(env.DB, seenCanonicals, now, "auto_decay_seen");
 	}
 
-	// Pass 2: Unseen low-score TTL decay (materialized CTE ensures idx_articles_unread_decay_pub range scan)
+	// Pass 2: Unseen low-score TTL decay (materialized CTE reuses idx_articles_unread_canonical_pub range scan)
 	const cutoffTs = now - cutoffHours * 3600;
 	const { results: eligibleCanonicals } = await env.DB.prepare(
 		`WITH candidates AS MATERIALIZED (
 			SELECT a.id, a.feed_id, a.ai_score, a.ai_status, a.dedup_cluster_id
 			FROM articles a
 			WHERE a.is_read = 0
+			  AND a.is_muted = 0
+			  AND a.is_disliked = 0
 			  AND a.is_starred = 0
 			  AND a.is_boosted = 0
 			  AND a.canonical_article_id IS NULL

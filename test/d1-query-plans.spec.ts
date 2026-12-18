@@ -8,7 +8,9 @@ import migration0005 from "../migrations/0005_article_dedup.sql?raw";
 import migration0006 from "../migrations/0006_reader_display_metadata.sql?raw";
 import migration0007 from "../migrations/0007_implicit_feedback.sql?raw";
 import migration0008 from "../migrations/0008_d1_read_optimization.sql?raw";
+import migration0009 from "../migrations/0009_d1_write_optimization.sql?raw";
 import app from "../src/worker/app";
+import { enrichArticleIfEligible, isNonRetryableAiQuotaError } from "../src/worker/services/ai";
 import { countActionableFeedHealth, invalidateFeedHealthCountCache } from "../src/worker/services/maintenance";
 
 function splitSqlStatements(sql: string): string[] {
@@ -54,6 +56,7 @@ async function applyAllMigrations(db: D1Database): Promise<void> {
 		migration0006,
 		migration0007,
 		migration0008,
+		migration0009,
 	]) {
 		for (const stmt of splitSqlStatements(sql)) {
 			if (/^PRAGMA\s+/i.test(stmt)) continue;
@@ -76,7 +79,7 @@ async function explain(db: D1Database, sql: string, binds: unknown[] = []): Prom
 	return (res.results ?? []).map((r) => r.detail ?? "").join("\n");
 }
 
-describe("D1 read-amplification regression guards (migration 0008)", () => {
+describe("D1 read & write optimization regression guards (migrations 0008 + 0009)", () => {
 	beforeAll(async () => {
 		await applyAllMigrations(env.DB);
 	});
@@ -104,7 +107,7 @@ describe("D1 read-amplification regression guards (migration 0008)", () => {
 					WHERE fetched_at >= ? AND id != ? AND canonical_article_id IS NULL AND is_muted = 0 AND ai_status = 'done'
 					ORDER BY fetched_at DESC LIMIT 80`,
 				binds: [cutoff, "a1"],
-				expectMatch: /USING INDEX idx_articles_ai_done_fetched/,
+				expectMatch: /USING INDEX idx_articles_fetched_at/,
 				forbidMatch: /TEMP B-TREE/,
 			},
 			{
@@ -112,8 +115,8 @@ describe("D1 read-amplification regression guards (migration 0008)", () => {
 				sql: `WITH recent AS MATERIALIZED (
 					SELECT a.canonical_url_hash, a.feed_id
 					FROM articles a
-					WHERE a.canonical_url_hash IS NOT NULL
-					  AND a.published_at >= ?
+					WHERE a.published_at >= ?
+					  AND +a.canonical_url_hash IS NOT NULL
 					  AND a.canonical_article_id IS NULL
 					  AND a.is_muted = 0
 					  AND a.dedup_state != 'unmerged'
@@ -135,7 +138,7 @@ describe("D1 read-amplification regression guards (migration 0008)", () => {
 					WHERE a.fetched_at >= ? AND a.canonical_article_id IS NULL AND a.is_muted = 0 AND a.dedup_state != 'unmerged'
 					ORDER BY a.fetched_at DESC LIMIT 400`,
 				binds: [cutoff],
-				expectMatch: /USING INDEX idx_articles_l2_fetched/,
+				expectMatch: /USING INDEX idx_articles_fetched_at/,
 				forbidMatch: /TEMP B-TREE/,
 			},
 			{
@@ -204,14 +207,14 @@ describe("D1 read-amplification regression guards (migration 0008)", () => {
 				sql: `WITH candidates AS MATERIALIZED (
 					SELECT a.id, a.feed_id, a.ai_score, a.ai_status, a.dedup_cluster_id
 					FROM articles a
-					WHERE a.is_read = 0 AND a.is_starred = 0 AND a.is_boosted = 0
+					WHERE a.is_read = 0 AND a.is_muted = 0 AND a.is_disliked = 0 AND a.is_starred = 0 AND a.is_boosted = 0
 					  AND a.canonical_article_id IS NULL AND a.published_at < ?
 				)
 				SELECT c.id, c.dedup_cluster_id FROM candidates c
 				WHERE ((c.ai_score IS NOT NULL AND c.ai_score <= ?) OR (c.ai_status = 'skipped' AND c.feed_id IN (SELECT id FROM feeds WHERE tier != 'core')))
 				LIMIT 1000`,
 				binds: [cutoff, 3],
-				expectMatch: /USING INDEX idx_articles_unread_decay_pub \(published_at<\?\)/,
+				expectMatch: /USING INDEX idx_articles_unread_canonical_pub \(published_at<\?\)/,
 			},
 			{
 				name: "maintenance.ts seen decay with upper bound",
@@ -263,7 +266,8 @@ describe("D1 read-amplification regression guards (migration 0008)", () => {
 					  AND (title_zh IS NULL OR title_zh = '') AND fetched_at >= ?
 					ORDER BY fetched_at DESC LIMIT 60`,
 				binds: [cutoff],
-				expectMatch: /USING INDEX idx_articles_title_translate_pending/,
+				expectMatch: /USING INDEX idx_articles_fetched_at/,
+				forbidMatch: /TEMP B-TREE/,
 			},
 			{
 				name: "ai.ts implicit negative bounce",
@@ -393,5 +397,67 @@ describe("D1 read-amplification regression guards (migration 0008)", () => {
 		// Invalidating cache (as PATCH /api/feeds/:id does) recomputes to 0 + 1 = 1
 		await invalidateFeedHealthCountCache(env.DB);
 		expect(await countActionableFeedHealth(env, 30)).toBe(1);
+	});
+
+	it("drops the 6 redundant write-amplifying indexes on articles (migration 0009)", async () => {
+		const res = await env.DB.prepare(
+			"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles' AND sql IS NOT NULL",
+		).all<{ name: string }>();
+		const names = new Set((res.results ?? []).map((r) => r.name));
+		for (const dropped of [
+			"idx_articles_score100_pub",
+			"idx_articles_score_pub",
+			"idx_articles_ai_done_fetched",
+			"idx_articles_l2_fetched",
+			"idx_articles_title_translate_pending",
+			"idx_articles_unread_decay_pub",
+		]) {
+			expect(names.has(dropped), `Expected ${dropped} to be dropped`).toBe(false);
+		}
+		expect(names.size).toBeLessThanOrEqual(18);
+	});
+
+	it("short-circuits non-retryable Workers AI 4006 daily quota errors in automatic enrichment without throwing", async () => {
+		expect(
+			isNonRetryableAiQuotaError(
+				new Error("4006: you have used up your daily free allocation of 10,000 neurons, please upgrade"),
+			),
+		).toBe(true);
+		expect(isNonRetryableAiQuotaError(new Error("3046: Request timeout"))).toBe(false);
+
+		const now = Math.floor(Date.now() / 1000);
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO feeds (id, type, title, feed_url) VALUES ('f-q', 'rss', 'Quota Feed', 'https://quota.example.com/rss')",
+			),
+			env.DB.prepare(
+				`INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, excerpt, ai_status)
+				 VALUES ('a-q', 'f-q', 'g-q', 'https://quota.example.com/p1', 'Deep Systems Post', ?, ?, ?, 'pending')`,
+			).bind(now, now, "Long enough article body ".repeat(40)),
+			env.DB.prepare(
+				"INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?), ('ai_min_words', '20', ?), ('ai_provider', 'workers-ai', ?)",
+			).bind(now, now, now),
+		]);
+
+		const fakeEnv = {
+			...env,
+			AI: {
+				run: async () => {
+					throw new Error("4006: you have used up your daily free allocation of 10,000 neurons, please upgrade");
+				},
+			},
+		} as unknown as Env;
+
+		const result = await enrichArticleIfEligible(fakeEnv, "a-q");
+		expect(result.skipped).toBe(true);
+		if (result.skipped) {
+			expect(result.reason).toBe("daily_limit");
+		}
+		const row = await env.DB.prepare("SELECT ai_status, ai_error FROM articles WHERE id = 'a-q'").first<{
+			ai_status: string;
+			ai_error: string | null;
+		}>();
+		expect(row?.ai_status).toBe("failed");
+		expect(row?.ai_error).toContain("4006");
 	});
 });

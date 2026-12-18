@@ -8,6 +8,7 @@ import migration0005 from "../migrations/0005_article_dedup.sql?raw";
 import migration0006 from "../migrations/0006_reader_display_metadata.sql?raw";
 import migration0007 from "../migrations/0007_implicit_feedback.sql?raw";
 import migration0008 from "../migrations/0008_d1_read_optimization.sql?raw";
+import migration0009 from "../migrations/0009_d1_write_optimization.sql?raw";
 import {
 	buildSemanticCard,
 	canonicalizeUrl,
@@ -75,7 +76,7 @@ function splitSqlStatements(sql: string): string[] {
 }
 
 async function applyAllMigrations(db: D1Database): Promise<void> {
-	for (const sql of [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006, migration0007, migration0008]) {
+	for (const sql of [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006, migration0007, migration0008, migration0009]) {
 		for (const stmt of splitSqlStatements(sql)) {
 			// Skip PRAGMA foreign_keys inside prepared statements if unsupported; run all DDL/DML
 			if (/^PRAGMA\s+/i.test(stmt)) continue;

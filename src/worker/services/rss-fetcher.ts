@@ -1781,6 +1781,13 @@ async function processFetchedFeedsBatch(
 			}
 
 			const effectiveCommentsUrl = fp.commentsUrl || s.item.commentsUrl || null;
+			const initialSemanticState =
+				s.feed.dedup_mode === "disabled" ||
+				fp.isRoundup ||
+				s.feed.type === "newsletter" ||
+				countEffectiveWords(`${s.item.title} ${excerpt}`.trim()) < 10
+					? 2
+					: 0;
 
 			if (isFoldedDuplicate && dec) {
 				// Folded duplicate: ai_status='skipped', semantic_state=2, inherit read state if DB canonical was read
@@ -1919,7 +1926,7 @@ async function processFetchedFeedsBatch(
 								?, ?, ?, ?,
 								?, ?, ?,
 								?, ?, 'duplicate',
-								0, ?, ?, 0,
+								0, ?, ?, ?,
 								?, ?, ?,
 								?, ?, ?
 							)`,
@@ -1948,6 +1955,7 @@ async function processFetchedFeedsBatch(
 							dec.matchedArticleId,
 							dec.reason,
 							dec.score,
+							initialSemanticState,
 							displayMeta.wordCount,
 							displayMeta.readingTimeMin,
 							displayMeta.coverImageUrl,
@@ -1974,7 +1982,7 @@ async function processFetchedFeedsBatch(
 								?, ?, ?, ?,
 								?, ?, ?,
 								?, ?, 'duplicate',
-								0, ?, ?, 0
+								0, ?, ?, ?
 							)`,
 						).bind(
 							s.articleId,
@@ -2001,6 +2009,7 @@ async function processFetchedFeedsBatch(
 							dec.matchedArticleId,
 							dec.reason,
 							dec.score,
+							initialSemanticState,
 						),
 					);
 				}
@@ -2031,7 +2040,7 @@ async function processFetchedFeedsBatch(
 								?, ?, ?, ?,
 								?, ?, ?,
 								?, NULL, ?,
-								0, 0,
+								0, ?,
 								?, ?, ?,
 								?, ?, ?
 							)`,
@@ -2058,6 +2067,7 @@ async function processFetchedFeedsBatch(
 							effectiveCommentsUrl,
 							clusterMeta?.clusterId ?? null,
 							clusterMeta ? "canonical" : "none",
+							initialSemanticState,
 							displayMeta.wordCount,
 							displayMeta.readingTimeMin,
 							displayMeta.coverImageUrl,
@@ -2084,7 +2094,7 @@ async function processFetchedFeedsBatch(
 								?, ?, ?, ?,
 								?, ?, ?,
 								?, NULL, ?,
-								0, 0
+								0, ?
 							)`,
 						).bind(
 							s.articleId,
@@ -2109,6 +2119,7 @@ async function processFetchedFeedsBatch(
 							effectiveCommentsUrl,
 							clusterMeta?.clusterId ?? null,
 							clusterMeta ? "canonical" : "none",
+							initialSemanticState,
 						),
 					);
 				}
