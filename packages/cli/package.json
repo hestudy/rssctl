@@ -28,7 +28,7 @@
 		"node": ">=22.5.0"
 	},
 	"bin": {
-		"rssctl": "./dist/index.js"
+		"rssctl": "dist/index.js"
 	},
 	"files": [
 		"dist",
