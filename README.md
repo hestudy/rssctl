@@ -19,22 +19,20 @@
 ### 零侵入试用（不安装全局包、无后台守护进程）
 
 ```bash
-# 1. 初始化本地库（加 --starter 一键导入内置 239 个精选订阅，不加则为空库）
-npx rssctl init --starter
-
-# 2. 本机并发抓取全部订阅源
-npx rssctl sync --local-only
-
-# 3. 打开交互式 TUI 阅读器
-npx rssctl tui
+# 直接启动交互式 TUI（首次运行会自动弹出傻瓜式欢迎引导，一键导入 239 个精选源并抓取）
+npx rssctl
 ```
 
-### 全局安装
+### 全局安装与一键升级
 
 ```bash
 npm i -g rssctl
-# 或
-pnpm add -g rssctl
+# 直接运行进入 TUI
+rssctl
+
+# 随时检查或升级到最新版
+rssctl upgrade --check
+rssctl upgrade
 ```
 
 数据仅存于 `~/.config/rssctl/config.json` 与 `~/.local/share/rssctl/rss.db`（也可通过 `--db <path>` 或 `RSSCTL_DB` 放到任意目录），删除即可彻底无残留。
@@ -117,6 +115,7 @@ rssctl sync
 | `d` / `f` | 切换至 Agent 日报列表 / 订阅源列表 |
 | `m` / `s` / `e` | 切换已读 / 收藏 / 归档 |
 | `g` | 对当前文章触发本机 Readability 全文提取 |
+| `a` | 在 TUI 内直接粘贴 URL 添加新订阅源 |
 | `r` | 执行同步（云端同步 + 邮件拉取 + 本地抓源） |
 | `R` | 重新加载本地 SQLite（立刻看到 Agent 刚写入的标注与日报） |
 | `/` / `Esc` | FTS5 全文搜索 / 清除筛选 |

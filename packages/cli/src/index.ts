@@ -13,6 +13,18 @@ import {
 	parseDurationOrDateToUnix,
 } from "./output.js";
 import { SKILL_MD } from "./skill-content.js";
+import {
+	APP_VERSION,
+	type PackageManagerKind,
+	checkForUpdate,
+	detectPackageManager,
+	executeUpgrade,
+} from "./version.js";
+
+export function loadBundledStarterOpml(): string {
+	const starterUrl = new URL("../assets/starter-feeds.opml", import.meta.url);
+	return readFileSync(starterUrl, "utf8");
+}
 
 function readInputFileOrStdin(pathOrDash: string): string {
 	if (pathOrDash === "-") {
@@ -40,13 +52,26 @@ const program = new Command();
 program
 	.name("rssctl")
 	.description("Local-first, Agent-first RSS & Newsletter CLI + TUI reader with optional minimal Cloudflare sync.")
-	.version("0.1.0")
+	.version(APP_VERSION)
 	.option("--db <path>", "Override SQLite database path (or RSSCTL_DB)")
 	.option("--config <path>", "Override config file path (or RSSCTL_CONFIG)")
 	.option("--json", "Output structured JSON (recommended for agents)")
+	.action(async () => {
+		if (!process.stdin.isTTY || !process.stdout.isTTY || isJson(program)) {
+			program.outputHelp();
+			return;
+		}
+		const svc = createServiceFromProgram(program);
+		const { runTui } = await import("./tui/run.js");
+		await runTui(svc, { starterOpmlLoader: loadBundledStarterOpml });
+	})
 	.addHelpText(
 		"after",
 		`
+Quick Start:
+  rssctl               Launch interactive TUI (with first-run onboarding if empty)
+  rssctl upgrade       Check and upgrade to the latest version from npm
+
 Agent Quickstart (zero config):
   1. rssctl sync --json
   2. rssctl list --unread --since 24h --min-words 300 --dedup --json
@@ -71,8 +96,7 @@ program
 			let skipped = 0;
 			let foldersCreated = 0;
 			if (cmdOpts.starter) {
-				const starterUrl = new URL("../assets/starter-feeds.opml", import.meta.url);
-				const xml = readFileSync(starterUrl, "utf8");
+				const xml = loadBundledStarterOpml();
 				const res = svc.importOpml(xml);
 				imported = res.imported;
 				skipped = res.skipped;
@@ -697,6 +721,67 @@ program
 		}
 	});
 
+// ---------------- upgrade ----------------
+program
+	.command("upgrade")
+	.alias("update")
+	.description("Check for updates and upgrade rssctl to the latest npm release")
+	.option("--check", "Only check if a newer version is available without installing")
+	.option("--manager <pm>", "Package manager to use: npm | pnpm | bun (auto-detected by default)")
+	.option("--target <version>", "Target version or dist-tag", "latest")
+	.option("--force", "Reinstall even if already on the latest version")
+	.action(async (cmdOpts) => {
+		const svc = createServiceFromProgram(program);
+		try {
+			const check = await checkForUpdate(svc, { force: true, timeoutMs: 8000 });
+			const rawPm = typeof cmdOpts.manager === "string" ? cmdOpts.manager.trim().toLowerCase() : "";
+			const manager: PackageManagerKind =
+				rawPm === "pnpm" || rawPm === "bun" || rawPm === "npm" ? rawPm : detectPackageManager();
+
+			if (cmdOpts.check) {
+				if (isJson(program)) {
+					printJson({ ...check, manager });
+				} else if (!check.latestVersion) {
+					console.log(`Current version: v${check.currentVersion} (unable to reach npm registry)`);
+				} else if (check.updateAvailable) {
+					console.log(
+						`Update available: v${check.currentVersion} -> v${check.latestVersion}\nRun \`rssctl upgrade\` to install.`,
+					);
+				} else {
+					console.log(`rssctl is already up to date (v${check.currentVersion}).`);
+				}
+				return;
+			}
+
+			const target = String(cmdOpts.target || "latest");
+			if (!cmdOpts.force && target === "latest" && check.latestVersion && !check.updateAvailable) {
+				if (isJson(program)) {
+					printJson({ ok: true, upgraded: false, ...check, manager });
+				} else {
+					console.log(`rssctl is already up to date (v${check.currentVersion}). Use --force to reinstall.`);
+				}
+				return;
+			}
+
+			if (!isJson(program)) {
+				console.log(
+					`Upgrading rssctl (${check.currentVersion} -> ${target === "latest" && check.latestVersion ? check.latestVersion : target}) via ${manager}...`,
+				);
+			}
+			const result = executeUpgrade(manager, target, { quiet: isJson(program) });
+			if (isJson(program)) {
+				printJson({ ...result, currentVersion: check.currentVersion, latestVersion: check.latestVersion, manager });
+			} else if (result.ok) {
+				console.log(`Successfully upgraded rssctl (${result.command}).`);
+			} else {
+				console.error(`Upgrade failed (${result.command}): ${result.error || "unknown error"}`);
+				process.exitCode = result.exitCode || 1;
+			}
+		} finally {
+			svc.close();
+		}
+	});
+
 // ---------------- tui ----------------
 program
 	.command("tui")
@@ -704,7 +789,7 @@ program
 	.action(async () => {
 		const svc = createServiceFromProgram(program);
 		const { runTui } = await import("./tui/run.js");
-		await runTui(svc);
+		await runTui(svc, { starterOpmlLoader: loadBundledStarterOpml });
 	});
 
 	try {

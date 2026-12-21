@@ -29,10 +29,15 @@ describe("rssctl CLI binary (standalone bundle)", () => {
 		rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	it("exposes Agent Quickstart in --help and prints embedded SKILL.md via `skill` (read-only and explicit --write)", () => {
+	it("exposes Agent Quickstart in --help, falls back to help when non-TTY, and prints embedded SKILL.md via `skill`", () => {
 		const help = runCli(["--help"]);
 		expect(help).toContain("Agent Quickstart");
 		expect(help).toContain("rssctl skill");
+		expect(help).toContain("rssctl upgrade");
+
+		// Bare `rssctl` in non-TTY (piped/Agent) gracefully outputs help instead of hanging in TUI
+		const bareOut = runCli([]);
+		expect(bareOut).toContain("Usage: rssctl");
 
 		const skillStdout = runCli(["skill"]);
 		expect(skillStdout).toContain("name: rssctl");
@@ -43,6 +48,13 @@ describe("rssctl CLI binary (standalone bundle)", () => {
 		expect(writeRes.ok).toBe(true);
 		expect(existsSync(join(skillTargetDir, "SKILL.md"))).toBe(true);
 		expect(readFileSync(join(skillTargetDir, "SKILL.md"), "utf8")).toContain("name: rssctl");
+
+		const upgradeCheck = JSON.parse(
+			runCli(["--db", dbPath, "--config", cfgPath, "--json", "upgrade", "--check"]),
+		);
+		expect(typeof upgradeCheck.currentVersion).toBe("string");
+		expect(typeof upgradeCheck.updateAvailable).toBe("boolean");
+		expect(["npm", "pnpm", "bun"]).toContain(upgradeCheck.manager);
 	});
 
 	it("bootstraps via `init --starter`, supports status, digest save/list, and prune with clean JSON output", () => {
