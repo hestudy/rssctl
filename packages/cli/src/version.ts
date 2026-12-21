@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { type RssService, getMeta, setMeta } from "@rssctl/core";
 
@@ -96,6 +96,7 @@ export async function checkForUpdate(
 }
 
 export type PackageManagerKind = "npm" | "pnpm" | "bun";
+export const PACKAGE_MANAGERS: readonly PackageManagerKind[] = ["npm", "pnpm", "bun"];
 
 export function detectPackageManager(execPath = process.argv[1] || ""): PackageManagerKind {
 	const lower = execPath.toLowerCase();
@@ -137,4 +138,73 @@ export function executeUpgrade(
 		return { ok: false, command: display, exitCode: res.status ?? 1, error: errText };
 	}
 	return { ok: true, command: display, exitCode: 0 };
+}
+
+export function executeUpgradeAsync(
+	manager: PackageManagerKind,
+	targetVersion = "latest",
+	options: { onOutput?: (line: string) => void } = {},
+): Promise<{ ok: boolean; command: string; exitCode: number; error?: string; output: string }> {
+	const { cmd, args, display } = buildUpgradeCommand(manager, targetVersion);
+	return new Promise((resolve) => {
+		const child = spawn(cmd, args, {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const stdoutChunks: string[] = [];
+		const stderrChunks: string[] = [];
+		let pendingLine = "";
+
+		const handleChunk = (chunk: Buffer, target: string[]) => {
+			const text = chunk.toString("utf8");
+			target.push(text);
+			if (options.onOutput) {
+				pendingLine += text.replace(/\r/g, "\n");
+				const parts = pendingLine.split("\n");
+				pendingLine = parts.pop() ?? "";
+				for (const line of parts) {
+					const trimmed = line.trim();
+					if (trimmed) options.onOutput(trimmed);
+				}
+			}
+		};
+
+		child.stdout?.on("data", (chunk: Buffer) => handleChunk(chunk, stdoutChunks));
+		child.stderr?.on("data", (chunk: Buffer) => handleChunk(chunk, stderrChunks));
+
+		child.on("error", (err) => {
+			resolve({
+				ok: false,
+				command: display,
+				exitCode: 1,
+				error: err.message,
+				output: `${stdoutChunks.join("")}${stderrChunks.join("")}`.trim(),
+			});
+		});
+
+		child.on("close", (code) => {
+			if (options.onOutput && pendingLine.trim()) {
+				options.onOutput(pendingLine.trim());
+			}
+			const combined = `${stdoutChunks.join("")}${stderrChunks.join("")}`.trim();
+			const stderrText = stderrChunks.join("").trim();
+			const exitCode = code ?? 1;
+			if (exitCode !== 0) {
+				resolve({
+					ok: false,
+					command: display,
+					exitCode,
+					error: stderrText || `Exited with code ${exitCode}`,
+					output: combined,
+				});
+				return;
+			}
+			resolve({
+				ok: true,
+				command: display,
+				exitCode: 0,
+				output: combined,
+			});
+		});
+	});
 }

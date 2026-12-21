@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { RssService } from "@rssctl/core";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { RssService, loadConfigFile } from "@rssctl/core";
 import type {
 	CloudEmailInboxItem,
 	SyncArticleStateRecord,
@@ -83,6 +84,10 @@ function createMockFetch(cloudState: {
 				status: 200,
 				headers: { "content-type": "text/html; charset=utf-8" },
 			});
+		}
+
+		if (url === "https://sync.example.com/health") {
+			return Response.json({ ok: true, service: "rssctl-sync", version: "0.1.0" });
 		}
 
 		if (url.startsWith("https://sync.example.com/api/")) {
@@ -314,6 +319,71 @@ describe("rssctl local-first core & cloud sync", () => {
 		} finally {
 			deviceA.close();
 			deviceB.close();
+		}
+	});
+
+	it("supports runtime cloud sync configuration updates, connection tests, and clearing", async () => {
+		const cloud = {
+			cursor: 7,
+			folders: new Map<string, SyncFolderRecord & { rev: number }>(),
+			feeds: new Map<string, SyncFeedRecord & { rev: number }>(),
+			states: new Map<string, SyncArticleStateRecord & { rev: number }>(),
+			inbox: [] as CloudEmailInboxItem[],
+		};
+		const mockFetch = createMockFetch(cloud);
+		const tempDir = mkdtempSync(join(tmpdir(), "rssctl-sync-cfg-test-"));
+		const configPath = join(tempDir, "config.json");
+
+		const svc = new RssService({
+			dbPath: ":memory:",
+			configPath,
+			fetchImpl: mockFetch,
+		});
+
+		try {
+			expect(svc.getStats().syncConfigured).toBe(false);
+
+			// Missing credentials fail fast
+			const missingRes = await svc.testSyncConnection({ syncUrl: "", syncToken: "" });
+			expect(missingRes.ok).toBe(false);
+
+			// Invalid token fails with HTTP 401
+			const badAuthRes = await svc.testSyncConnection({
+				syncUrl: "sync.example.com/",
+				syncToken: "wrong-token",
+			});
+			expect(badAuthRes.ok).toBe(false);
+			expect(badAuthRes.error).toContain("401");
+
+			// Valid credentials pass health + authenticated pull check
+			const okRes = await svc.testSyncConnection({
+				syncUrl: "sync.example.com/",
+				syncToken: "test-secret",
+			});
+			expect(okRes.ok).toBe(true);
+			expect(okRes.service).toBe("rssctl-sync");
+			expect(okRes.cursor).toBe(7);
+
+			// Runtime update normalizes URL, writes config.json, and immediately activates sync
+			const updated = svc.updateSyncConfig({
+				syncUrl: "sync.example.com/",
+				syncToken: " test-secret ",
+			});
+			expect(updated.syncUrl).toBe("https://sync.example.com");
+			expect(updated.syncToken).toBe("test-secret");
+			expect(svc.getStats().syncConfigured).toBe(true);
+			expect(loadConfigFile(configPath)).toMatchObject({
+				syncUrl: "https://sync.example.com",
+				syncToken: "test-secret",
+			});
+
+			// Clearing removes from both runtime config and persisted config file
+			svc.updateSyncConfig({ syncUrl: "", syncToken: "" });
+			expect(svc.getStats().syncConfigured).toBe(false);
+			expect(loadConfigFile(configPath)).toEqual({});
+		} finally {
+			svc.close();
+			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
 });

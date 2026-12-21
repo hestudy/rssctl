@@ -3,10 +3,22 @@ import type { Article, ArticleCompact, Digest, FeedWithStats } from "@rssctl/sha
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { formatTimestamp } from "../output.js";
-import { APP_VERSION, checkForUpdate } from "../version.js";
+import {
+	APP_VERSION,
+	PACKAGE_MANAGERS,
+	type PackageManagerKind,
+	type UpdateCheckResult,
+	buildUpgradeCommand,
+	checkForUpdate,
+	detectPackageManager,
+	executeUpgradeAsync,
+} from "../version.js";
 
 type ViewMode = "unread" | "all" | "starred" | "annotated" | "digests" | "feeds";
-type InputOverlay = null | "search" | "add-feed";
+type InputOverlay = null | "search" | "add-feed" | "sync-config" | "upgrade";
+type FeedbackTone = "info" | "success" | "error";
+
+const SYNC_ACTIONS = ["保存并同步", "仅保存", "测试连接", "清除配置"] as const;
 
 interface TuiAppProps {
 	service: RssService;
@@ -17,6 +29,12 @@ function truncate(str: string, max: number): string {
 	if (max <= 1) return str.slice(0, Math.max(0, max));
 	if (str.length <= max) return str;
 	return `${str.slice(0, max - 1)}…`;
+}
+
+function tailTruncate(str: string, max: number): string {
+	if (max <= 1) return str.slice(Math.max(0, str.length - Math.max(0, max)));
+	if (str.length <= max) return str;
+	return `…${str.slice(-(max - 1))}`;
 }
 
 function wrapLines(text: string, width: number): string[] {
@@ -37,6 +55,16 @@ function wrapLines(text: string, width: number): string[] {
 	return out;
 }
 
+function maskToken(token: string): string {
+	if (!token) return "";
+	if (token.length <= 6) return "•".repeat(token.length);
+	return `${token.slice(0, 4)}${"•".repeat(Math.min(24, token.length - 4))}`;
+}
+
+function sanitizePastedInput(input: string): string {
+	return input.replace(/[\r\n]+/g, "");
+}
+
 const ONBOARDING_OPTIONS = [
 	{
 		key: "starter",
@@ -49,9 +77,14 @@ const ONBOARDING_OPTIONS = [
 		desc: "直接粘贴任意博客或网站 Feed URL 立即订阅并抓取",
 	},
 	{
+		key: "cloud",
+		label: "3. 配置 Cloudflare 云同步并拉取已有订阅",
+		desc: "输入 Sync Worker URL 与 Token，同步订阅列表、已读状态与 Newsletter",
+	},
+	{
 		key: "empty",
-		label: "3. 直接进入空阅读器（稍后再导入或配置云同步）",
-		desc: "随时可在界面内按 a 添加订阅，或用 rssctl config set 接入云同步",
+		label: "4. 直接进入空阅读器（稍后再导入或配置云同步）",
+		desc: "随时可在界面内按 a 添加订阅、按 c 配置云同步、按 u 检查更新",
 	},
 ] as const;
 
@@ -81,9 +114,29 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 	const [selectedIndex, setSelectedIndex] = useState(0);
 	const [currentArticle, setCurrentArticle] = useState<Article | null>(null);
 	const [readerScroll, setReaderScroll] = useState(0);
-	const [statusMsg, setStatusMsg] = useState<string>("Ready · press a to add feed, r to sync");
+	const [statusMsg, setStatusMsg] = useState<string>("Ready · a:add r:sync c:cloud u:update");
 	const [busy, setBusy] = useState(false);
 	const [updateVersion, setUpdateVersion] = useState<string | null>(null);
+
+	// Cloud sync configuration panel state
+	const [syncUrlInput, setSyncUrlInput] = useState<string>(() => service.config.syncUrl ?? "");
+	const [syncTokenInput, setSyncTokenInput] = useState<string>(() => service.config.syncToken ?? "");
+	const [syncFocus, setSyncFocus] = useState<0 | 1 | 2>(0);
+	const [syncActionIdx, setSyncActionIdx] = useState(0);
+	const [syncShowToken, setSyncShowToken] = useState(false);
+	const [syncBusy, setSyncBusy] = useState(false);
+	const [syncFeedback, setSyncFeedback] = useState<{ tone: FeedbackTone; text: string } | null>(null);
+
+	// Update / upgrade panel state
+	const [upgradeManager, setUpgradeManager] = useState<PackageManagerKind>(() => detectPackageManager());
+	const [upgradeChecking, setUpgradeChecking] = useState(false);
+	const [upgradeCheck, setUpgradeCheck] = useState<UpdateCheckResult | null>(null);
+	const [upgradeRunning, setUpgradeRunning] = useState(false);
+	const [upgradeDone, setUpgradeDone] = useState(false);
+	const [upgradeFeedback, setUpgradeFeedback] = useState<{ tone: FeedbackTone; text: string } | null>(null);
+	const [upgradeLogs, setUpgradeLogs] = useState<string[]>([]);
+
+	const hasSyncEnvOverride = Boolean(process.env.RSSCTL_SYNC_URL?.trim() || process.env.RSSCTL_SYNC_TOKEN?.trim());
 
 	const listHeight = Math.max(8, termRows - 6);
 	const leftWidth = Math.max(30, Math.floor(termCols * 0.38));
@@ -210,6 +263,196 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 		[service, reloadData],
 	);
 
+	const openSyncConfigPanel = useCallback(() => {
+		setSyncUrlInput(service.config.syncUrl ?? "");
+		setSyncTokenInput(service.config.syncToken ?? "");
+		setSyncFocus(0);
+		setSyncActionIdx(0);
+		setSyncShowToken(false);
+		setSyncFeedback(null);
+		setOverlay("sync-config");
+	}, [service]);
+
+	const runUpgradeCheck = useCallback(() => {
+		setUpgradeChecking(true);
+		setUpgradeFeedback({ tone: "info", text: "正在查询 npm 最新版本..." });
+		checkForUpdate(service, { force: true, timeoutMs: 8000 })
+			.then((res) => {
+				setUpgradeCheck(res);
+				if (res.updateAvailable && res.latestVersion) {
+					setUpdateVersion(res.latestVersion);
+					setUpgradeFeedback({
+						tone: "info",
+						text: `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}），按 Enter 立即升级`,
+					});
+				} else if (res.latestVersion) {
+					setUpdateVersion(null);
+					setUpgradeFeedback({
+						tone: "success",
+						text: `当前已是最新版本 v${res.currentVersion}（按 Enter 可强制重装）`,
+					});
+				} else {
+					setUpgradeFeedback({
+						tone: "error",
+						text: "无法连接 npm registry，请检查网络后按 r 重试",
+					});
+				}
+			})
+			.catch((err) => {
+				setUpgradeFeedback({
+					tone: "error",
+					text: `检查更新失败: ${err instanceof Error ? err.message : String(err)}`,
+				});
+			})
+			.finally(() => setUpgradeChecking(false));
+	}, [service]);
+
+	const openUpgradePanel = useCallback(() => {
+		setUpgradeManager(detectPackageManager());
+		setUpgradeDone(false);
+		setUpgradeLogs([]);
+		setOverlay("upgrade");
+		runUpgradeCheck();
+	}, [runUpgradeCheck]);
+
+	const runSyncConfigAction = useCallback(
+		(actionIdx: number) => {
+			if (syncBusy) return;
+			const action = SYNC_ACTIONS[actionIdx];
+
+			if (action === "清除配置") {
+				try {
+					service.updateSyncConfig({ syncUrl: "", syncToken: "" });
+					setSyncUrlInput("");
+					setSyncTokenInput("");
+					setStats(service.getStats());
+					setSyncFeedback({ tone: "success", text: "✓ 已清除云同步配置（已切换为纯本地模式）" });
+					setStatusMsg("Cloud sync cleared (local-only)");
+				} catch (err) {
+					setSyncFeedback({
+						tone: "error",
+						text: `清除失败: ${err instanceof Error ? err.message : String(err)}`,
+					});
+				}
+				return;
+			}
+
+			const trimmedUrl = syncUrlInput.trim();
+			const trimmedToken = syncTokenInput.trim();
+
+			if (action === "测试连接") {
+				setSyncBusy(true);
+				setSyncFeedback({ tone: "info", text: "正在测试 Cloudflare Sync Worker 连接与鉴权..." });
+				service
+					.testSyncConnection({ syncUrl: trimmedUrl, syncToken: trimmedToken })
+					.then((res) => {
+						if (res.ok) {
+							setSyncFeedback({
+								tone: "success",
+								text: `✓ 连接成功 (${res.service || "rssctl-sync"}, cursor=${res.cursor ?? 0})`,
+							});
+						} else {
+							setSyncFeedback({ tone: "error", text: `✗ 连接失败: ${res.error || "unknown error"}` });
+						}
+					})
+					.catch((err) => {
+						setSyncFeedback({
+							tone: "error",
+							text: `✗ 连接失败: ${err instanceof Error ? err.message : String(err)}`,
+						});
+					})
+					.finally(() => setSyncBusy(false));
+				return;
+			}
+
+			if (!trimmedUrl || !trimmedToken) {
+				setSyncFeedback({ tone: "error", text: "请同时填写 Sync URL 和 Sync Token（清空请使用「清除配置」）" });
+				return;
+			}
+
+			let savedConfig: ReturnType<RssService["updateSyncConfig"]>;
+			try {
+				savedConfig = service.updateSyncConfig({ syncUrl: trimmedUrl, syncToken: trimmedToken });
+				setSyncUrlInput(savedConfig.syncUrl ?? "");
+				setSyncTokenInput(savedConfig.syncToken ?? "");
+				setStats(service.getStats());
+			} catch (err) {
+				setSyncFeedback({
+					tone: "error",
+					text: `保存失败: ${err instanceof Error ? err.message : String(err)}`,
+				});
+				return;
+			}
+
+			if (action === "仅保存") {
+				setSyncFeedback({ tone: "success", text: `✓ 已保存到 ${savedConfig.configPath}` });
+				setStatusMsg("Cloud sync config saved · press r to sync");
+				return;
+			}
+
+			// 保存并同步
+			setSyncBusy(true);
+			setBusy(true);
+			setSyncFeedback({ tone: "info", text: "配置已保存，正在与云端同步并抓取订阅..." });
+			service
+				.sync({ force: true })
+				.then((summary) => {
+					const nextStats = service.getStats();
+					setStats(nextStats);
+					const msg = `Synced: +${summary.articlesInserted} articles, ${summary.newslettersIngested} newsletters, ${summary.feedErrors.length} err`;
+					setStatusMsg(msg);
+					if (onboarding && nextStats.feeds > 0) {
+						setOnboarding(false);
+					}
+					setOverlay(null);
+					reloadData();
+				})
+				.catch((err) => {
+					setSyncFeedback({
+						tone: "error",
+						text: `配置已保存，但同步失败: ${err instanceof Error ? err.message : String(err)}`,
+					});
+				})
+				.finally(() => {
+					setSyncBusy(false);
+					setBusy(false);
+				});
+		},
+		[syncBusy, syncUrlInput, syncTokenInput, service, onboarding, reloadData],
+	);
+
+	const runUpgradeInstall = useCallback(() => {
+		if (upgradeRunning || upgradeChecking) return;
+		const { display } = buildUpgradeCommand(upgradeManager, "latest");
+		setUpgradeRunning(true);
+		setUpgradeDone(false);
+		setUpgradeLogs([]);
+		setUpgradeFeedback({ tone: "info", text: `正在执行: ${display} ...` });
+		executeUpgradeAsync(upgradeManager, "latest", {
+			onOutput: (line) => {
+				setUpgradeLogs((prev) => [...prev.slice(-5), line]);
+			},
+		})
+			.then((res) => {
+				if (res.ok) {
+					setUpgradeDone(true);
+					setUpdateVersion(null);
+					const nextVer = upgradeCheck?.latestVersion ? `v${upgradeCheck.latestVersion}` : "latest";
+					setUpgradeFeedback({
+						tone: "success",
+						text: `✓ 升级成功 (${nextVer})！按 Enter 或 q 退出后重新运行 rssctl 即生效`,
+					});
+					setStatusMsg(`Upgraded rssctl via ${upgradeManager} · restart to apply`);
+				} else {
+					setUpgradeFeedback({
+						tone: "error",
+						text: `✗ 升级失败 (${res.command}): ${res.error || "unknown error"}`,
+					});
+				}
+			})
+			.finally(() => setUpgradeRunning(false));
+	}, [upgradeRunning, upgradeChecking, upgradeManager, upgradeCheck]);
+
 	const selectedArticleCompact =
 		mode !== "feeds" && mode !== "digests" ? (articles[selectedIndex] ?? null) : null;
 	const selectedDigest = mode === "digests" ? (digests[selectedIndex] ?? null) : null;
@@ -266,6 +509,8 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 				"Tips:",
 				"  • Press `a` to subscribe to a new RSS/Atom feed",
 				"  • Press `r` to sync cloud subscriptions & fetch RSS feeds",
+				"  • Press `c` to configure Cloudflare cloud sync",
+				"  • Press `u` to check for updates & upgrade rssctl",
 				"  • Press `2` to view all articles (including read)",
 				"  • Press `d` to view Agent-generated digests",
 			];
@@ -321,6 +566,113 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 			return;
 		}
 
+		// Cloud Sync Configuration Panel input handling (works from onboarding or main reader)
+		if (overlay === "sync-config") {
+			if (syncBusy) return;
+			if (key.escape) {
+				setOverlay(null);
+				return;
+			}
+			if (key.ctrl && input.toLowerCase() === "t") {
+				setSyncShowToken((v) => !v);
+				return;
+			}
+			if (key.ctrl && input.toLowerCase() === "u") {
+				if (syncFocus === 0) setSyncUrlInput("");
+				else if (syncFocus === 1) setSyncTokenInput("");
+				return;
+			}
+			if (key.tab) {
+				setSyncFocus((f) => ((key.shift ? f + 2 : f + 1) % 3) as 0 | 1 | 2);
+				return;
+			}
+			if (key.downArrow) {
+				setSyncFocus((f) => Math.min(2, f + 1) as 0 | 1 | 2);
+				return;
+			}
+			if (key.upArrow) {
+				setSyncFocus((f) => Math.max(0, f - 1) as 0 | 1 | 2);
+				return;
+			}
+			if (syncFocus === 2) {
+				if (key.leftArrow || input === "h") {
+					setSyncActionIdx((i) => (i + SYNC_ACTIONS.length - 1) % SYNC_ACTIONS.length);
+					return;
+				}
+				if (key.rightArrow || input === "l") {
+					setSyncActionIdx((i) => (i + 1) % SYNC_ACTIONS.length);
+					return;
+				}
+				if (key.return || input === " ") {
+					runSyncConfigAction(syncActionIdx);
+					return;
+				}
+				return;
+			}
+
+			// URL (0) or Token (1) text inputs
+			if (key.return) {
+				setSyncFocus((f) => (f === 0 ? 1 : 2));
+				return;
+			}
+			if (key.backspace || key.delete) {
+				if (syncFocus === 0) setSyncUrlInput((s) => s.slice(0, -1));
+				else setSyncTokenInput((s) => s.slice(0, -1));
+				return;
+			}
+			if (input && !key.ctrl && !key.meta) {
+				const clean = sanitizePastedInput(input);
+				if (clean) {
+					if (syncFocus === 0) setSyncUrlInput((s) => s + clean);
+					else setSyncTokenInput((s) => s + clean);
+				}
+			}
+			return;
+		}
+
+		// Update / Upgrade Panel input handling (works from onboarding or main reader)
+		if (overlay === "upgrade") {
+			if (upgradeRunning) return;
+			if (upgradeDone) {
+				if (key.escape) {
+					setOverlay(null);
+					return;
+				}
+				if (key.return || input === "q") {
+					exit();
+					return;
+				}
+				return;
+			}
+			if (key.escape) {
+				setOverlay(null);
+				return;
+			}
+			if (key.leftArrow || input === "h") {
+				setUpgradeManager((pm) => {
+					const idx = PACKAGE_MANAGERS.indexOf(pm);
+					return PACKAGE_MANAGERS[(idx + PACKAGE_MANAGERS.length - 1) % PACKAGE_MANAGERS.length];
+				});
+				return;
+			}
+			if (key.rightArrow || input === "l" || input === "m" || key.tab) {
+				setUpgradeManager((pm) => {
+					const idx = PACKAGE_MANAGERS.indexOf(pm);
+					return PACKAGE_MANAGERS[(idx + 1) % PACKAGE_MANAGERS.length];
+				});
+				return;
+			}
+			if (input === "r" && !upgradeChecking) {
+				runUpgradeCheck();
+				return;
+			}
+			if ((key.return || input === "i") && !upgradeChecking) {
+				runUpgradeInstall();
+				return;
+			}
+			return;
+		}
+
 		// Onboarding screen input handling
 		if (onboarding) {
 			if (busy) return;
@@ -339,13 +691,22 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 					return;
 				}
 				if (input && !key.ctrl && !key.meta) {
-					setOnboardingCustomUrl((s) => `${s ?? ""}${input}`);
+					const clean = sanitizePastedInput(input);
+					if (clean) setOnboardingCustomUrl((s) => `${s ?? ""}${clean}`);
 				}
 				return;
 			}
 
 			if (input === "q") {
 				exit();
+				return;
+			}
+			if (input === "c") {
+				openSyncConfigPanel();
+				return;
+			}
+			if (input === "u") {
+				openUpgradePanel();
 				return;
 			}
 			if (input === "j" || key.downArrow) {
@@ -363,17 +724,21 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 						? 1
 						: input === "3"
 							? 2
-							: key.return
-								? onboardingIndex
-								: -1;
+							: input === "4"
+								? 3
+								: key.return
+									? onboardingIndex
+									: -1;
 			if (picked === 0) {
 				runStarterOnboarding();
 			} else if (picked === 1) {
 				setOnboardingCustomUrl("");
 				setOnboardingStatus(null);
 			} else if (picked === 2) {
+				openSyncConfigPanel();
+			} else if (picked === 3) {
 				setOnboarding(false);
-				setStatusMsg("已进入空阅读器 · 按 a 添加订阅源");
+				setStatusMsg("已进入空阅读器 · 按 a 添加订阅，按 c 配置云同步");
 			}
 			return;
 		}
@@ -405,7 +770,8 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 				return;
 			}
 			if (input && !key.ctrl && !key.meta) {
-				setPromptInput((s) => s + input);
+				const clean = sanitizePastedInput(input);
+				if (clean) setPromptInput((s) => s + clean);
 			}
 			return;
 		}
@@ -422,6 +788,14 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 		if (input === "a" && !busy) {
 			setOverlay("add-feed");
 			setPromptInput("");
+			return;
+		}
+		if (input === "c" && !busy) {
+			openSyncConfigPanel();
+			return;
+		}
+		if (input === "u" && !busy) {
+			openUpgradePanel();
 			return;
 		}
 		if (key.escape) {
@@ -561,6 +935,182 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 		}
 	});
 
+	// Render Cloud Sync Configuration Panel
+	if (overlay === "sync-config") {
+		const panelWidth = Math.min(termCols - 4, 80);
+		const inputDisplayWidth = Math.max(20, panelWidth - 12);
+		const displayToken = syncShowToken ? syncTokenInput : maskToken(syncTokenInput);
+		const feedbackColor =
+			syncFeedback?.tone === "success" ? "green" : syncFeedback?.tone === "error" ? "red" : "yellow";
+
+		return (
+			<Box flexDirection="column" height={termRows} justifyContent="center" alignItems="center" paddingX={2}>
+				<Box
+					flexDirection="column"
+					borderStyle="round"
+					borderColor="cyan"
+					paddingX={3}
+					paddingY={1}
+					width={panelWidth}
+				>
+					<Box justifyContent="space-between">
+						<Text bold color="cyan">
+							云同步配置 · Cloudflare Sync Worker
+						</Text>
+						<Text color={stats.syncConfigured ? "green" : "gray"}>
+							{stats.syncConfigured ? "● 已配置" : "○ 纯本地模式"}
+						</Text>
+					</Box>
+					<Text dimColor>配置文件：{truncate(service.config.configPath, panelWidth - 16)}</Text>
+					{stats.syncConfigured && (
+						<Text dimColor>
+							上次同步：{formatTimestamp(stats.lastSyncAt)} · cursor={stats.lastSyncCursor}
+						</Text>
+					)}
+					{hasSyncEnvOverride && (
+						<Text color="yellow">
+							注意：检测到环境变量 RSSCTL_SYNC_URL / RSSCTL_SYNC_TOKEN，下次启动时将覆盖配置文件
+						</Text>
+					)}
+					<Text> </Text>
+
+					<Text bold color={syncFocus === 0 ? "cyan" : "white"}>
+						{syncFocus === 0 ? "▸ " : "  "}Sync Worker URL
+					</Text>
+					<Box borderStyle="single" borderColor={syncFocus === 0 ? "cyan" : "gray"} paddingX={1}>
+						<Text color={syncUrlInput ? "white" : "gray"}>
+							{syncUrlInput
+								? `${syncFocus === 0 ? tailTruncate(syncUrlInput, inputDisplayWidth) : truncate(syncUrlInput, inputDisplayWidth)}${syncFocus === 0 ? "▌" : ""}`
+								: syncFocus === 0
+									? "▌ https://rssctl-sync.<subdomain>.workers.dev"
+									: "https://rssctl-sync.<subdomain>.workers.dev"}
+						</Text>
+					</Box>
+
+					<Box justifyContent="space-between" marginTop={1}>
+						<Text bold color={syncFocus === 1 ? "cyan" : "white"}>
+							{syncFocus === 1 ? "▸ " : "  "}Sync Bearer Token
+						</Text>
+						<Text dimColor>Ctrl+T {syncShowToken ? "隐藏" : "显示"}</Text>
+					</Box>
+					<Box borderStyle="single" borderColor={syncFocus === 1 ? "cyan" : "gray"} paddingX={1}>
+						<Text color={displayToken ? "white" : "gray"}>
+							{displayToken
+								? `${syncFocus === 1 ? tailTruncate(displayToken, inputDisplayWidth) : truncate(displayToken, inputDisplayWidth)}${syncFocus === 1 ? "▌" : ""}`
+								: syncFocus === 1
+									? "▌ 输入部署 Worker 时设置的 SYNC_API_TOKEN"
+									: "输入部署 Worker 时设置的 SYNC_API_TOKEN"}
+						</Text>
+					</Box>
+
+					<Box marginTop={1} gap={2}>
+						{SYNC_ACTIONS.map((label, idx) => {
+							const active = syncFocus === 2 && syncActionIdx === idx;
+							const isDanger = label === "清除配置";
+							return (
+								<Text
+									key={label}
+									inverse={active}
+									bold={active}
+									color={active ? (isDanger ? "red" : "cyan") : isDanger ? "red" : "white"}
+								>
+									{` [ ${label} ] `}
+								</Text>
+							);
+						})}
+					</Box>
+
+					{syncFeedback && (
+						<Box marginTop={1}>
+							<Text color={feedbackColor}>{truncate(syncFeedback.text, panelWidth - 8)}</Text>
+						</Box>
+					)}
+
+					<Box marginTop={1} justifyContent="space-between">
+						<Text dimColor>Tab/↑↓ 切换 · ←/→ 选按钮 · Enter 确认 · Ctrl+U 清空</Text>
+						<Text dimColor>Esc 返回</Text>
+					</Box>
+				</Box>
+			</Box>
+		);
+	}
+
+	// Render Version Check & Upgrade Panel
+	if (overlay === "upgrade") {
+		const panelWidth = Math.min(termCols - 4, 80);
+		const { display: upgradeCmdDisplay } = buildUpgradeCommand(upgradeManager, "latest");
+		const feedbackColor =
+			upgradeFeedback?.tone === "success" ? "green" : upgradeFeedback?.tone === "error" ? "red" : "yellow";
+		const installActionLabel = upgradeCheck?.updateAvailable ? "立即升级" : "强制重新安装";
+
+		return (
+			<Box flexDirection="column" height={termRows} justifyContent="center" alignItems="center" paddingX={2}>
+				<Box
+					flexDirection="column"
+					borderStyle="round"
+					borderColor="cyan"
+					paddingX={3}
+					paddingY={1}
+					width={panelWidth}
+				>
+					<Text bold color="cyan">
+						版本检查与升级 · rssctl
+					</Text>
+					<Text> </Text>
+
+					<Text>当前版本：v{APP_VERSION}</Text>
+					<Text>
+						最新版本：
+						{upgradeChecking
+							? "检查中..."
+							: upgradeCheck?.latestVersion
+								? `v${upgradeCheck.latestVersion}${upgradeCheck.updateAvailable ? " (有可用更新)" : " (已是最新)"}`
+								: "获取失败"}
+					</Text>
+
+					<Box marginTop={1} gap={1}>
+						<Text>包管理器：</Text>
+						{PACKAGE_MANAGERS.map((pm) => {
+							const active = pm === upgradeManager;
+							return (
+								<Text key={pm} inverse={active} bold={active} color={active ? "cyan" : "gray"}>
+									{` ${pm} `}
+								</Text>
+							);
+						})}
+					</Box>
+					<Text dimColor>执行命令：{upgradeCmdDisplay}</Text>
+
+					{upgradeFeedback && (
+						<Box marginTop={1}>
+							<Text color={feedbackColor}>{truncate(upgradeFeedback.text, panelWidth - 8)}</Text>
+						</Box>
+					)}
+
+					{upgradeLogs.length > 0 && (
+						<Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} marginTop={1}>
+							{upgradeLogs.slice(-5).map((line, idx) => (
+								<Text key={`${idx}-${line.slice(0, 12)}`} dimColor>
+									{truncate(line, panelWidth - 10)}
+								</Text>
+							))}
+						</Box>
+					)}
+
+					<Box marginTop={1} justifyContent="space-between">
+						{upgradeDone ? (
+							<Text color="green">Enter / q 退出并重启 rssctl · Esc 返回当前会话</Text>
+						) : (
+							<Text dimColor>
+								Enter {installActionLabel} · ←/→ 或 m 切包管理器 · r 重新检查 · Esc 返回
+							</Text>
+						)}
+					</Box>
+				</Box>
+			</Box>
+		);
+	}
+
 	// Render first-run friendly onboarding screen when DB has 0 feeds
 	if (onboarding) {
 		return (
@@ -581,7 +1131,7 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 					</Text>
 					{updateVersion && (
 						<Text color="yellow">
-							发现新版本 v{updateVersion}，退出后可运行 `rssctl upgrade` 一键升级
+							发现新版本 v{updateVersion}，按 u 一键升级（或退出后运行 `rssctl upgrade`）
 						</Text>
 					)}
 					<Text> </Text>
@@ -617,7 +1167,7 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 					)}
 
 					<Box marginTop={1} justifyContent="space-between">
-						<Text dimColor>↑/↓ 或 j/k 选择 · Enter 或 1/2/3 确认 · q 退出</Text>
+						<Text dimColor>↑/↓ 或 j/k 选择 · Enter 或 1-4 确认 · c 云同步 · u 更新 · q 退出</Text>
 						<Text dimColor>Agent 指南: rssctl skill</Text>
 					</Box>
 				</Box>
@@ -655,7 +1205,10 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 					{activeSearch ? ` · /${activeSearch}` : ""}
 				</Text>
 				<Box gap={2}>
-					{updateVersion && <Text color="yellow">↑ v{updateVersion} (rssctl upgrade)</Text>}
+					{updateVersion && <Text color="yellow">↑ v{updateVersion} (u:升级)</Text>}
+					<Text color={stats.syncConfigured ? "green" : "gray"}>
+						{stats.syncConfigured ? "☁ cloud" : "local"}
+					</Text>
 					<Text dimColor>
 						unread:{stats.unread} ★:{stats.starred} ai:{stats.annotated} digests:{stats.digests}
 					</Text>
@@ -730,10 +1283,15 @@ export function TuiApp({ service, starterOpmlLoader }: TuiAppProps) {
 				) : overlay === "add-feed" ? (
 					<Text color="yellow">Add RSS URL: {promptInput}▌ (Enter to subscribe, Esc to cancel)</Text>
 				) : (
-					<Text color={busy ? "yellow" : "green"}>{truncate(statusMsg, Math.floor(termCols * 0.42))}</Text>
+					<Text color={busy ? "yellow" : "green"}>{truncate(statusMsg, Math.floor(termCols * 0.36))}</Text>
 				)}
 				<Text dimColor>
-					j/k:nav J/K:scroll m:read s:star e:arch g:full a:add r:sync 1-4/d/f:view /:find R:reload q:quit
+					{truncate(
+						termCols >= 130
+							? "j/k:nav J/K:scroll m:read s:star e:arch g:full a:add r:sync c:cloud u:update 1-4/d/f:view /:find R:reload q:quit"
+							: "j/k:nav m:read s:star g:full a:add r:sync c:cloud u:update 1-4/d/f /:find q:quit",
+						Math.max(20, termCols - Math.floor(termCols * 0.36) - 4),
+					)}
 				</Text>
 			</Box>
 		</Box>

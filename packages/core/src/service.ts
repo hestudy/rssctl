@@ -21,7 +21,7 @@ import {
 	normalizeTrackingUrl,
 	parseOpml,
 } from "@rssctl/shared";
-import { type ResolvedConfig, resolveConfig } from "./config.js";
+import { type ResolvedConfig, resolveConfig, saveConfigFile } from "./config.js";
 import { getMeta, openDatabase, setMeta } from "./db.js";
 import { decodeFeedResponse, parseFeedText } from "./feed-parser.js";
 import { fetchFulltext, shouldAttemptFulltext } from "./fulltext.js";
@@ -752,6 +752,92 @@ export class RssService {
 			timeoutMs: this.config.fetchTimeoutMs,
 			fetchImpl: this.fetchFn,
 		});
+	}
+
+	private normalizeSyncUrl(raw: string): string {
+		const trimmed = raw.trim();
+		if (!trimmed) return "";
+		const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+		let parsed: URL;
+		try {
+			parsed = new URL(withScheme);
+		} catch {
+			throw new Error(`Invalid sync URL: ${raw}`);
+		}
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+			throw new Error(`Unsupported sync URL protocol: ${parsed.protocol}`);
+		}
+		return withScheme.replace(/\/+$/, "");
+	}
+
+	updateSyncConfig(input: { syncUrl?: string | null; syncToken?: string | null }): ResolvedConfig {
+		const patch: { syncUrl?: string; syncToken?: string } = {};
+		let nextSyncUrl = this.config.syncUrl;
+		let nextSyncToken = this.config.syncToken;
+
+		if (input.syncUrl !== undefined) {
+			const normalized = input.syncUrl ? this.normalizeSyncUrl(input.syncUrl) : "";
+			patch.syncUrl = normalized;
+			nextSyncUrl = normalized || null;
+		}
+		if (input.syncToken !== undefined) {
+			const trimmed = input.syncToken ? input.syncToken.trim() : "";
+			patch.syncToken = trimmed;
+			nextSyncToken = trimmed || null;
+		}
+
+		if (Object.keys(patch).length > 0) {
+			saveConfigFile(patch, this.config.configPath);
+			this.config.syncUrl = nextSyncUrl;
+			this.config.syncToken = nextSyncToken;
+		}
+
+		return { ...this.config };
+	}
+
+	async testSyncConnection(input?: {
+		syncUrl?: string | null;
+		syncToken?: string | null;
+	}): Promise<{ ok: boolean; service?: string; cursor?: number; error?: string }> {
+		const rawUrl = input?.syncUrl !== undefined ? input.syncUrl : this.config.syncUrl;
+		const rawToken = input?.syncToken !== undefined ? input.syncToken : this.config.syncToken;
+
+		let baseUrl: string;
+		try {
+			baseUrl = rawUrl ? this.normalizeSyncUrl(rawUrl) : "";
+		} catch (err) {
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
+		const token = rawToken ? rawToken.trim() : "";
+
+		if (!baseUrl) {
+			return { ok: false, error: "Sync URL is required" };
+		}
+		if (!token) {
+			return { ok: false, error: "Sync Token is required" };
+		}
+
+		const client = new CloudSyncClient({
+			baseUrl,
+			token,
+			timeoutMs: Math.min(this.config.fetchTimeoutMs, 8000),
+			fetchImpl: this.fetchFn,
+		});
+
+		try {
+			const health = await client.health();
+			const pull = await client.pull(Number.MAX_SAFE_INTEGER);
+			return {
+				ok: true,
+				service: health.service,
+				cursor: pull.cursor,
+			};
+		} catch (err) {
+			return {
+				ok: false,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
 	}
 
 	private applyPulledFolders(folders: SyncFolderRecord[]): void {
