@@ -170,3 +170,4 @@ dist
 wrangler.local.jsonc
 packages/cli/README.md
 *.tgz
+*.tsbuildinfo
