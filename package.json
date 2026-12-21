@@ -1,46 +1,29 @@
 {
-	"name": "cf-rss",
+	"name": "rssctl-monorepo",
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
 	"packageManager": "pnpm@10.29.2",
+	"engines": {
+		"node": ">=22.5.0"
+	},
 	"scripts": {
-		"dev": "vite",
-		"dev:remote": "CF_REMOTE_BINDINGS=true vite",
-		"build": "vite build",
-		"preview": "vite preview",
-		"deploy": "vite build && wrangler deploy",
-		"typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.app.json --noEmit",
+		"build": "pnpm --filter @rssctl/shared build && pnpm --filter @rssctl/core build && pnpm --filter rssctl build",
+		"typecheck": "pnpm -r typecheck",
 		"test": "vitest run",
 		"test:watch": "vitest",
-		"cf-typegen": "wrangler types",
-		"db:migrate:local": "wrangler d1 migrations apply cf-rss-db --local -y",
-		"db:migrate:remote": "wrangler d1 migrations apply cf-rss-db --remote"
-	},
-	"dependencies": {
-		"@mozilla/readability": "^0.6.0",
-		"@tanstack/react-query": "^5.108.4",
-		"fast-xml-parser": "^5.12.1",
-		"highlight.js": "^11.12.0",
-		"hono": "^4.13.23",
-		"linkedom": "^0.18.15",
-		"lucide-react": "^1.85.0",
-		"postal-mime": "^4.2.1",
-		"react": "^19.3.1",
-		"react-dom": "^19.3.1"
+		"cli": "node --no-warnings=ExperimentalWarning packages/cli/dist/index.js",
+		"pack:cli": "pnpm --filter rssctl pack",
+		"worker:dev": "pnpm --filter @rssctl/sync-worker dev",
+		"worker:deploy": "pnpm --filter @rssctl/sync-worker deploy",
+		"worker:types": "pnpm --filter @rssctl/sync-worker cf-typegen",
+		"worker:migrate:local": "pnpm --filter @rssctl/sync-worker db:migrate:local",
+		"worker:migrate:remote": "pnpm --filter @rssctl/sync-worker db:migrate:remote"
 	},
 	"devDependencies": {
-		"@cloudflare/vite-plugin": "^1.70.2",
-		"@cloudflare/vitest-plugin": "^1.4.3",
-		"@tailwindcss/vite": "^4.3.5",
-		"@types/node": "^26.6.11",
-		"@types/react": "^19.3.3",
-		"@types/react-dom": "^19.3.0",
-		"@vitejs/plugin-react": "^6.3.0",
-		"tailwindcss": "^4.3.5",
-		"typescript": "^5.5.2",
-		"vite": "^8.4.0",
-		"vitest": "~5.0.3",
-		"wrangler": "^4.170.0"
+		"@types/node": "^25.0.0",
+		"esbuild": "^0.25.5",
+		"typescript": "^5.8.3",
+		"vitest": "^3.1.4"
 	}
 }

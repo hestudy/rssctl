@@ -165,3 +165,8 @@ dist
 .env*
 !.env.example
 .wrangler/
+
+# rssctl local / release artifacts
+wrangler.local.jsonc
+packages/cli/README.md
+*.tgz

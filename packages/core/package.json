@@ -1,0 +1,25 @@
+{
+	"name": "@rssctl/core",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit"
+	},
+	"dependencies": {
+		"@mozilla/readability": "^0.6.0",
+		"@rssctl/shared": "workspace:*",
+		"fast-xml-parser": "^5.12.1",
+		"linkedom": "^0.18.15",
+		"postal-mime": "^4.2.1"
+	}
+}

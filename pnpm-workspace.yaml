@@ -1,10 +1,8 @@
 packages:
-  - "."
+  - "packages/*"
+  - "apps/*"
 
-# Pre-approve build scripts for the packages C3 itself installs that need
-# them: `workerd` downloads the platform binary and `esbuild` downloads/
-# builds native bindings. Without these, pnpm 10/11+ aborts the install with
-# ERR_PNPM_IGNORED_BUILDS.
+# Pre-approve build scripts required by Cloudflare wrangler/workerd/esbuild
 allowBuilds:
   esbuild: true
   workerd: true

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Verify standalone npm tarball
+        run: |
+          cd packages/cli
+          TARBALL=$(npm pack --silent)
+          TMPDIR=$(mktemp -d)
+          cd "$TMPDIR"
+          npm init -y >/dev/null 2>&1
+          npm install "$GITHUB_WORKSPACE/packages/cli/$TARBALL" >/dev/null 2>&1
+          ./node_modules/.bin/rssctl --help | grep -q "Agent Quickstart"
+          ./node_modules/.bin/rssctl skill | grep -q "name: rssctl"
+          ./node_modules/.bin/rssctl --db "$TMPDIR/test.db" --json init --starter | grep -q '"ok": true'

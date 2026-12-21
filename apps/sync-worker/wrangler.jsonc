@@ -1,0 +1,35 @@
+/**
+ * Minimal Cloudflare Sync Worker template for rssctl
+ * Syncs subscriptions, lightweight article read/star states, and queues incoming newsletters.
+ *
+ * Setup:
+ *   1. npx wrangler d1 create rssctl-sync-db   (paste database_id below)
+ *   2. (Optional, for large newsletter emails) npx wrangler r2 bucket create rssctl-inbox
+ *   3. npx wrangler d1 migrations apply rssctl-sync-db --remote
+ *   4. npx wrangler secret put SYNC_API_TOKEN
+ *   5. npx wrangler deploy
+ */
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "rssctl-sync",
+	"main": "src/index.ts",
+	"workers_dev": true,
+	"compatibility_date": "2026-11-30",
+	"observability": {
+		"enabled": true
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "rssctl-sync-db",
+			"database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+			"migrations_dir": "migrations"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "BUCKET",
+			"bucket_name": "rssctl-inbox"
+		}
+	]
+}

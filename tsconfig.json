@@ -1,7 +1,9 @@
 {
+	"extends": "./tsconfig.base.json",
 	"files": [],
 	"references": [
-		{ "path": "./tsconfig.worker.json" },
-		{ "path": "./tsconfig.app.json" }
+		{ "path": "./packages/shared" },
+		{ "path": "./packages/core" },
+		{ "path": "./packages/cli" }
 	]
 }

@@ -1,0 +1,59 @@
+{
+	"name": "rssctl",
+	"version": "0.1.0",
+	"description": "Local-first, Agent-first RSS & Newsletter CLI + TUI reader with optional minimal Cloudflare sync.",
+	"license": "MIT",
+	"type": "module",
+	"keywords": [
+		"rss",
+		"atom",
+		"newsletter",
+		"cli",
+		"tui",
+		"ai-agent",
+		"local-first",
+		"sqlite",
+		"fts5",
+		"cloudflare"
+	],
+	"homepage": "https://github.com/hestudy/rssctl#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/hestudy/rssctl.git"
+	},
+	"bugs": {
+		"url": "https://github.com/hestudy/rssctl/issues"
+	},
+	"engines": {
+		"node": ">=22.5.0"
+	},
+	"bin": {
+		"rssctl": "./dist/index.js"
+	},
+	"files": [
+		"dist",
+		"assets",
+		"README.md"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"typecheck": "tsc -p tsconfig.json --noEmit"
+	},
+	"dependencies": {
+		"@mozilla/readability": "^0.6.0",
+		"commander": "^13.1.0",
+		"fast-xml-parser": "^5.12.1",
+		"ink": "^6.0.1",
+		"linkedom": "^0.18.15",
+		"postal-mime": "^4.2.1",
+		"react": "^19.1.0"
+	},
+	"devDependencies": {
+		"@rssctl/core": "workspace:*",
+		"@rssctl/shared": "workspace:*",
+		"@types/react": "^19.1.2"
+	}
+}

@@ -1,80 +1,136 @@
-# cf-rss · 基于 Cloudflare 生态的个人 AI RSS & Newsletter 阅读器
+# rssctl · Local-First & Agent-First RSS CLI / TUI
 
-单仓库、单 Worker 部署的个人全栈阅读器（React + Vite + Hono + Tailwind CSS），原生集成 Cloudflare **D1 + R2 + Workflows + Workers AI / AI Gateway + Browser Run + Email Routing + Workers Cache**。
+面向 **AI Agent + 终端用户** 的本地优先、零侵入 RSS & Newsletter 阅读器：
 
-## 核心特性
+- **纯本地高性能**：基于 Node.js 内置 `node:sqlite`（WAL + FTS5，无 C++ 编译），20 并发拉取 RSS / Atom / JSON Feed（支持 ETag/304）、按需本地 Readability 全文提取、干净 Markdown 输出，239 个源 4,700+ 篇文章不到 8 秒完成冷启动。
+- **纯 CLI-First，对所有 AI Agent 零配置开箱即用**：
+  - 无需折腾各家差异化的 MCP 配置，平时 **0 上下文 Token 税**；
+  - `rssctl --help` 自带 *Agent Quickstart*，`rssctl skill` 只读输出完整工作流（绝不偷偷写入你的 `~/.claude` / `~/.codex` / `~/.gemini`）；
+  - 内建 `--json`、`--compact`、`--min-words`、`--exclude-feed`、`--dedup` 与 stdin 管道，支持 Agent 回写 `annotate`（TL;DR / 评分 / 标签 / 摘要）与 `digest`（每日/专题简报）。
+- **交互式终端阅读器（`rssctl tui`）**：基于 Ink 的双栏 TUI，直接查看 Agent 筛好、打好分、总结好的内容流与简报。
+- **可选的极薄 Cloudflare 同步层（`apps/sync-worker`，~18.7 KiB gzip）**：不配云端也能 100% 本地使用；需要多台电脑同步订阅与已读/收藏状态，或用 **Cloudflare Email Routing** 接收 Newsletter 邮件时，2 分钟即可部署到自己的 Cloudflare Free 账号。
 
-- **RSS / Atom / JSON Feed 订阅**：支持分批 Cron 定时拉取、`ETag` / `If-Modified-Since` 304 跳过、自适应抓取周期与错误指数退避、OPML 2.0 导入导出。
-- **三级全文抓取**：RSS 原生正文判断 → 轻量 `fetch` + `linkedom` / Readability 提取 → **Cloudflare Browser Run**（原生 Worker Binding `env.BROWSER.quickAction("content")`）兜底渲染抓取。
-- **AI 摘要 / 评分 / 按需双语翻译**：
-  - 默认优先使用 **Workers AI 免费额度**，并支持在 Web UI 设置中一键切换至外部 OpenAI 兼容模型 / Cloudflare AI Gateway（如 DeepSeek、Gemini Flash）。
-  - 入库自动生成中文标题、TL;DR、核心要点、标签与 1~5 推荐度评分；阅读时支持**按需 SSE 流式双语对照翻译**并缓存至 R2。
-  - 支持每日定时生成 **Daily Digest（每日简报）**。
-- **Newsletter 邮件转 RSS**：基于 **Cloudflare Email Routing + `email()` Worker + `postal-mime`**，将发往专属邮箱的 Newsletter 自动剥离 1×1 追踪像素、归档原始 `.eml` 至 R2、归类为虚拟订阅源并进入同一条 AI 摘要管线。
-- **安全与体验**：基于流式 `HTMLRewriter` 的 XSS 清洗、HMAC 签名防盗链图片代理（配合 Cache API）、SQLite FTS5 全文搜索、三栏响应式 PWA 与键盘快捷键（`j/k/m/s/o/`）。
+> 注：旧版全栈 Cloudflare Web + Workers AI 架构已完整归档在 `archive/web-v1` 分支。
 
 ---
 
-## 本地开发
+## 快速安装与使用（需要 Node.js >= 22.5）
+
+### 零侵入试用（不安装全局包、无后台守护进程）
 
 ```bash
-# 1. 安装依赖
+# 1. 初始化本地库（加 --starter 一键导入内置 239 个精选订阅，不加则为空库）
+npx rssctl init --starter
+
+# 2. 本机并发抓取全部订阅源
+npx rssctl sync --local-only
+
+# 3. 打开交互式 TUI 阅读器
+npx rssctl tui
+```
+
+### 全局安装
+
+```bash
+npm i -g rssctl
+# 或
+pnpm add -g rssctl
+```
+
+数据仅存于 `~/.config/rssctl/config.json` 与 `~/.local/share/rssctl/rss.db`（也可通过 `--db <path>` 或 `RSSCTL_DB` 放到任意目录），删除即可彻底无残留。
+
+---
+
+## 给 AI Agent 使用（零配置）
+
+所有终端 Agent（Claude Code / Codex / OpenCode / Antigravity / Cursor）无需安装任何插件，只要你提到 `rssctl`，Agent 运行 `rssctl --help` 或 `rssctl skill` 即可完整掌握工作流：
+
+```bash
+# 查看内置 Agent 工作流指南（纯只读 stdout）
+rssctl skill
+
+# 如需显式导出 SKILL.md 到指定技能目录（CLI 绝不自动扫描或写入用户目录）
+rssctl skill --write ~/.claude/skills/rssctl
+
+# Agent 低 Token 初筛：跳过短快讯、排除高频噪音源、轻量跨源去重
+rssctl list --unread --unannotated --since 24h --min-words 300 --exclude-feed "V2EX,IT之家" --dedup --json
+
+# 按需本地提取全文并输出带章节大纲预算的 Markdown
+rssctl read <id-prefix> --full --max-chars 12000 --json
+
+# Agent 写回摘要、评分、标签（TUI 按 4 按评分查看，按 R 实时重载）
+rssctl annotate <id-prefix> \
+  --title-zh "中文标题" \
+  --tldr "一句话核心总结" \
+  --score 5 \
+  --tags "ai,infra" \
+  --summary-file - <<'EOF'
+- 核心观点 1
+- 核心观点 2
+EOF
+
+# Agent 写入每日/专题简报（TUI 按 d 查看）
+rssctl digest save --title "2026-12-21 早报" --kind daily --file ./digest.md
+
+# 本地 SQLite FTS5 全文搜索 & 定期清理压缩
+rssctl search "Cloudflare" --compact
+rssctl prune --older-than 90d
+```
+
+---
+
+## 可选：部署极薄 Cloudflare 同步层（多机同步 + Newsletter 邮件收件箱）
+
+如果你希望多台电脑同步订阅源/已读收藏状态，或把 Newsletter 邮件自动转入本地阅读库：
+
+```bash
+cd apps/sync-worker
+
+# 1. 创建 D1 数据库（把输出的 database_id 填入 wrangler.jsonc）与可选 R2 桶
+npx wrangler d1 create rssctl-sync-db
+npx wrangler r2 bucket create rssctl-inbox
+
+# 2. 初始化云端同步表与鉴权密钥
+npx wrangler d1 migrations apply rssctl-sync-db --remote
+npx wrangler secret put SYNC_API_TOKEN
+
+# 3. 部署 Worker（~18.7 KiB gzip，轻松跑在 Free 套餐）
+npx wrangler deploy
+```
+
+然后在本机绑定同步地址与 Token：
+
+```bash
+rssctl config set --sync-url https://rssctl-sync.<your-subdomain>.workers.dev --sync-token <你的 SYNC_API_TOKEN>
+rssctl sync
+```
+
+---
+
+## TUI 快捷键
+
+| 按键 | 功能 |
+| :--- | :--- |
+| `j` / `k` / `↑` / `↓` | 上下选择文章 / 订阅源 / 日报 |
+| `J` / `K` / `Space` | 滚动右侧阅读区 |
+| `1` / `2` / `3` / `4` | 切换视图：未读 / 全部 / 收藏 / 已标注（按评分排序） |
+| `d` / `f` | 切换至 Agent 日报列表 / 订阅源列表 |
+| `m` / `s` / `e` | 切换已读 / 收藏 / 归档 |
+| `g` | 对当前文章触发本机 Readability 全文提取 |
+| `r` | 执行同步（云端同步 + 邮件拉取 + 本地抓源） |
+| `R` | 重新加载本地 SQLite（立刻看到 Agent 刚写入的标注与日报） |
+| `/` / `Esc` | FTS5 全文搜索 / 清除筛选 |
+| `q` | 退出 |
+
+---
+
+## 本地开发与发版
+
+```bash
 pnpm install
-
-# 2. 初始化本地秘密变量（用于图片代理 HMAC 签名等）
-cp .dev.vars.example .dev.vars
-
-# 3. 执行本地 D1 数据库迁移
-pnpm db:migrate:local
-
-# 4. 启动本地前后端热更新（Vite + @cloudflare/vite-plugin workerd 运行时）
-pnpm dev
+pnpm build
+pnpm typecheck
+pnpm test
 ```
 
-打开浏览器访问 `http://localhost:5173`：
-- 点击左上角 `+` 添加任意 RSS 源，或点击左下角 `OPML` 批量导入。
-- 点击左下角 `设置 & 邮件` → **发送一封测试 Newsletter**，可直接在本地联调完整的邮件解析 + R2 归档 + 虚拟源入库流程。
-
----
-
-## 生产部署到 Cloudflare
-
-### 1. 创建 D1 数据库与 R2 存储桶
-
-```bash
-pnpm wrangler login
-pnpm wrangler d1 create cf-rss-db
-pnpm wrangler r2 bucket create cf-rss-content
-```
-
-将命令输出的 `database_id` 填入 `wrangler.jsonc` 中的 `d1_databases[0].database_id`，然后执行远程迁移：
-
-```bash
-pnpm db:migrate:remote
-```
-
-### 2. 配置 Secrets
-
-```bash
-# 必填：图片代理 URL HMAC 签名密钥（随便生成一段随机字符串）
-pnpm wrangler secret put IMAGE_PROXY_SECRET
-
-# 可选：若后续在设置里切换到外部 OpenAI 兼容模型 / AI Gateway
-pnpm wrangler secret put EXTERNAL_AI_API_KEY
-```
-
-### 3. 构建并部署
-
-```bash
-pnpm run deploy
-```
-
-### 4. 配置自定义域名、Cloudflare Access 与 Email Routing
-
-1. **自定义域名**：在 Cloudflare Dashboard → Workers & Pages → `cf-rss` → Settings → Domains & Routes 绑定你的域名（如 `rss.yourdomain.com`）。
-2. **个人零代码登录保护（Cloudflare Access）**：在 Cloudflare Zero Trust → Access → Applications 新增 Self-hosted 应用指向 `rss.yourdomain.com`，策略仅放行你自己的邮箱即可，无需任何用户系统代码。
-3. **Newsletter 邮件转 RSS（Email Routing）**：
-   - 在域名 Dashboard 开启 **Email Routing**。
-   - 新增路由规则（如 `news@yourdomain.com` 或 Catch-all），Action 选择 **Send to a Worker** → 选择 `cf-rss`。
-   - 以后订阅任何 Newsletter 时填写该邮箱即可自动进入阅读器（连同首次订阅确认邮件也能在阅读器里直接点开确认）。
-4. **Workers Paid 升级建议**：开发验证阶段 Free 套餐即可跑通；当订阅源接近 100~200 个且开启高频全文抓取/邮件解析时，建议升级 Workers Paid（\$5/月）以解除 Free 套餐单次 10ms CPU 时间限制。
+发版由 `.github/workflows/release.yml` 自动驱动：推送 `v*` tag（如 `git tag v0.1.0 && git push --tags`）后自动运行测试、单包打包、通过 npm Trusted Publishing（OIDC）发布 `rssctl` 并创建 GitHub Release。
